@@ -380,7 +380,9 @@ class TheReasoningLevel(unittest.TestCase):
         catalog = dict(model_catalog.load())
         with self.assertRaises(model_catalog.CatalogRefusal) as refused:
             model_catalog.resolve("codex", "claude-opus-5-5", catalog)
-        self.assertIn('name a model of vendor "openai" with --model', str(refused.exception))
+        # 09Y: a worker names no model, so the fix is no `--model`: compose it again without the recorded one.
+        self.assertIn("compose this worker again without its recorded model", str(refused.exception))
+        self.assertNotIn("--model", str(refused.exception))
         self.assertNotIn("<", str(refused.exception))
 
     def test_a_legacy_workers_vendor_is_read_without_the_catalog_file(self):

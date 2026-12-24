@@ -217,11 +217,13 @@ class CodexServiceTier(unittest.TestCase):
                 "--worker-id", "w", "--role", "implementation", "--participant", "p",
                 "--image-reference", "i", "--image-digest", "sha256:" + "0" * 64, "--cli-build", "0.169.0",
                 "--network", "n", "--credential-sources", "/synthetic/registry", "--credential", "codex=operator-file:synthetic-only",
-                "--provider", "codex", "--requested-model", "fixture-selector", "--reported-identity", "fixture-reported",
+                "--provider", "codex",
                 "--workspace-group", "1", "--task-document", "/synthetic/task.md", "--record", "/synthetic/record",
-                "--legacy-verifier-layout", "--reasoning-level", "medium"]
-        for extra, expected in (([], dict(SELECTED, reasoning_level="medium")),
-                                (["--service-tier", "fast"], dict(TIERED, reasoning_level="medium"))):
+                "--legacy-verifier-layout"]
+        # 09Y: a worker's selection names its provider and CLI build (and a service tier); the tier map names the
+        # model, level and identity each assignment runs.
+        worker = {"provider": "codex", "cli_build": "0.169.0"}
+        for extra, expected in (([], worker), (["--service-tier", "fast"], dict(worker, service_tier="fast"))):
             with self.subTest(extra=extra), mock.patch.object(pool, "compose") as compose:
                 try:
                     pool.main(base + extra)
@@ -250,11 +252,14 @@ class ReasoningLevel(unittest.TestCase):
             for level in (None, 1, ["max"]):
                 with self.subTest(level=level), self.assertRaises(policy.PolicyRefusal):
                     policy.selection(dict(SELECTED, reasoning_level=level))
+        # 09Y: the one spelling rule is the tier-map entry's (`choice_problem`, `pool set-tier`); a worker's own
+        # level is history the tier map supersedes, never checked or run.
         whole = dict(provider="codex", reported_identity="r", requested_model="m")
         for level in ("2-high", "a" * 33):
-            next_run_bindings.provider_choice("implementation", dict(whole, reasoning_level=level))
+            self.assertEqual(next_run_bindings.choice_problem(dict(whole, reasoning_level=level)), ([], None))
         for level in ("MAX", "max ", "-c", 'x"y', "a--b"):
-            with self.subTest(level=level), self.assertRaises(next_run_bindings.BindingRefusal):
+            with self.subTest(level=level):
+                self.assertIsNotNone(next_run_bindings.choice_problem(dict(whole, reasoning_level=level))[1])
                 next_run_bindings.provider_choice("implementation", dict(whole, reasoning_level=level))
         self.assertEqual(policy.selection(dict(self.CLAUDE, reasoning_level="high"))["reasoning_level"], "high")
 
@@ -303,34 +308,24 @@ class ReasoningLevel(unittest.TestCase):
                                     tool_policy_digest=policy.digest(policy.POLICY), authority_uuid="a", job_id="j",
                                     worker_id="w", attempt_id="t")
 
-    def test_compose_worker_operand_is_optional_and_forwarded(self):
-        from unittest import mock
-        base = ["compose-worker", "--deployment", "/synthetic/deployment.json", "--into", "/synthetic/worker.json",
-                "--worker-id", "w", "--role", "implementation", "--participant", "p",
-                "--image-reference", "i", "--image-digest", "sha256:" + "0" * 64, "--cli-build", "0.169.0",
-                "--network", "n", "--credential-sources", "/synthetic/registry", "--credential", "codex=operator-file:synthetic-only",
-                "--provider", "codex", "--requested-model", "fixture-selector", "--reported-identity", "fixture-reported",
-                "--workspace-group", "1", "--task-document", "/synthetic/task.md", "--record", "/synthetic/record",
-                "--legacy-verifier-layout", "--reasoning-level", "max"]
-        with mock.patch.object(pool, "compose") as compose:
-            pool.main(base)
-            self.assertEqual(compose.call_args.kwargs["provider_selection"], LEVELED)
-
-
-    def test_compose_worker_passes_a_level_the_catalog_does_not_list(self):
-        """06D (owner 2026-12-18): Baton never validates a level against its
-        catalog; Codex 0.178.0's bundled `persistent` is passed verbatim."""
+    def test_compose_worker_refuses_a_level_and_the_policy_passes_one_verbatim(self):
+        """09Y (DESIGN SCH-3c, Job 084 item 1): compose-worker takes no --reasoning-level (nor a model or identity),
+        so nothing is composed; an assignment's level, from the tier map, is still passed verbatim, even one the
+        catalog does not list (06D: Codex 0.178.0's bundled `persistent`)."""
         from unittest import mock
         argv = ["compose-worker", "--deployment", "/synthetic/deployment.json", "--into", "/synthetic/worker.json",
                 "--worker-id", "w", "--role", "implementation", "--participant", "p",
                 "--image-reference", "i", "--image-digest", "sha256:" + "0" * 64, "--cli-build", "0.169.0",
                 "--network", "n", "--credential-sources", "/synthetic/registry", "--credential", "codex=operator-file:synthetic-only",
-                "--provider", "codex", "--requested-model", "gpt-6.3-astra", "--reported-identity", "fixture-reported",
-                "--workspace-group", "1", "--task-document", "/synthetic/task.md", "--record", "/synthetic/record",
-                "--legacy-verifier-layout", "--reasoning-level", "persistent"]
-        with mock.patch.object(pool, "compose") as compose:
-            self.assertEqual(pool.main(argv, stream=io.StringIO()), 0)
-        self.assertEqual(compose.call_args.kwargs["provider_selection"]["reasoning_level"], "persistent")
+                "--provider", "codex", "--workspace-group", "1", "--task-document", "/synthetic/task.md",
+                "--record", "/synthetic/record", "--legacy-verifier-layout"]
+        for removed in (["--reasoning-level", "persistent"], ["--requested-model", "gpt-6.3-astra"],
+                        ["--reported-identity", "fixture-reported"]):
+            said = io.StringIO()
+            with self.subTest(removed=removed), mock.patch.object(pool, "compose") as compose:
+                self.assertEqual(pool.main(argv + removed, stream=said), 2)
+                compose.assert_not_called()
+                self.assertIn("takes no " + removed[0] + ": a worker is a provider account", said.getvalue())
         with fixture.simulated(policy):
             selected = dict(SELECTED, requested_model="gpt-6.3-astra", reasoning_level="persistent")
             self.assertEqual(policy.argv(policy.adapter(selected, network="bridge"), selected, "work")[-5:],

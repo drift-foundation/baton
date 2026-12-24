@@ -4,7 +4,7 @@ It maps a model to its identity (vendor, family). Adding a model is an edit of t
 worker's identity is resolved when its pool is activated and frozen in that pool generation, so an edit takes effect
 at the next activation and never rewrites a recorded one.
 
-Matching: each entry's `pattern` is a glob tried in order against the worker's `--model` with any trailing `[...]`
+Matching: each entry's `pattern` is a glob tried in order against a model name with any trailing `[...]`
 suffix stripped (`claude-fable-5[1m]` is `claude-fable-5`); the first match wins. An unmatched model has no identity
 (ranked as the same as any author).
 
@@ -318,9 +318,9 @@ def _same_vendor(entry, provider, requested_model, catalog):
                                  "correct that entry's vendor to " + json.dumps(vendor) + " (or narrow its pattern so "
                                  "it does not match this model) in " + place + ", then run "
                                  + refresh_line(_overlay_destination(catalog.get("overlay"))) if overlaid else
-                                 "name a model of vendor " + json.dumps(vendor) + " with --model when composing this "
-                                 "worker (no command can be printed here: which model to use instead is the owner's "
-                                 "choice, and this check does not hold the worker's other operands)"))
+                                 "compose this worker again without its recorded model (09Y: a worker names no model; "
+                                 "the tier map, `pool set-tier`, names each assignment's model@level; no command can "
+                                 "be printed here: this check does not hold the worker's other operands)"))
     return entry
 
 

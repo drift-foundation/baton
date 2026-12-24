@@ -620,8 +620,7 @@ class ComposingCase(PoolCase):
                 "--image-reference", "baton-v12-worker:test",
                 "--image-digest", self.IMAGE, "--cli-build", "2.1.247",
                 "--network", self.config["network"],
-                "--provider", "claude", "--requested-model", "claude-sonnet-5-5",
-                "--reported-identity", "claude-sonnet-5-5", "--reasoning-level", "medium",
+                "--provider", "claude",
                 "--credential-sources",
                 os.path.join(self.root, "credential-sources.json"),
                 "--credential", "claude=operator-file:w202663-development",
@@ -884,10 +883,11 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         self.assertIn("already exists", said)
         self.assertEqual(target.read_text(), "arrived first")
 
-    def test_a_worker_without_a_level_prints_its_own_command_as_a_template_that_runs(self):
-        """06D A1: refused by the composer's one check; the template is the
-        owner's own command (`--job`, not the wire `--work-id`) plus
-        `--reasoning-level <level>`, and completed it composes the worker."""
+    def test_the_removed_model_flags_are_refused_naming_the_tier_map_and_the_command_without_them(self):
+        """09Y (DESIGN SCH-3c, owner rulings 2026-12-20/21, Job 084 item 1): compose-worker's --requested-model,
+        --reasoning-level and --reported-identity are refused by one structured refusal through the installed
+        dispatcher: the tier map chooses each assignment's model; the exits are the same command without them (which
+        composes a worker naming no model), `pool models` and the `pool set-tier` template. Nothing is written."""
         import contextlib
         import shlex
         from tools import stack_command
@@ -896,24 +896,38 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         argv = ["pool", pool.VERB_COMPOSE, "--deployment", self.place, "--worker-id", "impl-c", "--role", "implementation",
                 "--participant", "baton.impl-c", "--image-reference", "baton-v12-worker:test", "--image-digest", self.IMAGE,
                 "--cli-build", "2.1.247", "--network", self.config["network"], "--provider", "claude",
-                "--requested-model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
                 "--credential-sources", os.path.join(self.root, "credential-sources.json"),
                 "--credential", "claude=operator-file:w202663-development",
                 "--workspace-group", str(self.config["workspace_group"]), "--task-document", self.task_file(),
                 "--record", self.RECORD, "--checkout", self.checkout, "--job", self.held["authority_uuid"][:8] + "-W1",
                 "--into", into, "--legacy-verifier-layout", "--template", "implementation-review/1"]
+        removed = ["--requested-model", "claude-sonnet-5-5", "--reported-identity=claude-sonnet-5-5",
+                   "--reasoning-level", "high"]
         said = io.StringIO()
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(stack_command.cli(argv), 2)
-        self.assertIn("this one names no level", said.getvalue())
-        template = said.getvalue().split("Template, not runnable as shown; first replace <level>: ")[1].splitlines()[0]
-        self.assertEqual(template, shlex.join(["baton-v12-stack", *argv, "--reasoning-level", "<level>"]))
+            self.assertEqual(stack_command.cli(argv[:12] + removed + argv[12:]), 2)
+        text = said.getvalue()
+        self.assertIn("refused: `pool compose-worker` takes no --requested-model, no --reported-identity, no "
+                      "--reasoning-level: a worker is a provider account in an image, and the instance's tier map "
+                      "chooses the model@level", text)
+        self.assertIn("Run exactly as shown: " + shlex.join(["baton-v12-stack", *argv]) + "\n", text)
+        self.assertIn("first replace <instance>: baton-v12-stack pool models --instance '<instance>'\n", text)
+        self.assertIn("first replace <provider> and <tier> and <model>@<level> and <identity> and <instance>: "
+                      "baton-v12-stack pool set-tier '<provider>' '<tier>' '<model>@<level>' --reported-identity "
+                      "'<identity>' --instance '<instance>'\n", text)
+        self.assertFalse(os.path.lexists(into))
+        # Review r1: a bare removed flag (no value, here before another option and last) gets the same refusal.
+        for bare in (argv[:12] + ["--requested-model"] + argv[12:], argv + ["--reasoning-level"]):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(stack_command.cli(bare), 2)
+            self.assertIn("refused: `pool compose-worker` takes no --", said.getvalue())
+            self.assertIn("Run exactly as shown: " + shlex.join(["baton-v12-stack", *argv]) + "\n", said.getvalue())
         self.assertFalse(os.path.lexists(into))
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(stack_command.cli([word.replace("<level>", "high") for word in shlex.split(template)[1:]]), 0,
-                             said.getvalue())
-        self.assertEqual(json.loads(Path(into).read_text())["deployment"]["provider_contract"]["selection"]
-                         ["reasoning_level"], "high")
+            self.assertEqual(stack_command.cli(argv), 0, said.getvalue())
+        selection = json.loads(Path(into).read_text())["deployment"]["provider_contract"]["selection"]
+        self.assertEqual(selection, {"provider": "claude", "cli_build": "2.1.247"})
 
     def test_096_a_job_of_another_authority_this_one_never_recorded_is_refused(self):
         """096 (review r1 finding 2): the composed manifest no longer relates a Work id to its Authority, so the Work
@@ -935,9 +949,9 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         self.refused_foreign(lambda: self.composing())
 
     def test_a_compose_naming_no_provider_selection_prints_every_missing_flag_and_runs_filled(self):
-        """06DS r5 A1: through the installed dispatcher, compose-worker naming
-        no provider, identity, model or level is refused with one template
-        naming all four (computed from the shared check), and filled it composes."""
+        """06DS r5 A1, 09Y: through the installed dispatcher, compose-worker
+        naming no provider is refused with one template naming it (computed
+        from the shared check), and filled it composes a worker naming no model."""
         import contextlib
         import shlex
         from tools import stack_command
@@ -954,28 +968,18 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         said = io.StringIO()
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(stack_command.cli(argv), 2)
-        self.assertIn("this one names no provider and no identity and no model and no level", said.getvalue())
+        self.assertIn("names its provider, and this one names none", said.getvalue())
         # 07U: and naming no template, the same one refusal names --template too, so the filled command runs once.
-        template = said.getvalue().split("first replace <provider> and <identity> and <model> and <level> and <template>: "
-                                         )[1].splitlines()[0]
-        self.assertEqual(template, shlex.join(["baton-v12-stack", *argv, "--provider", "<provider>", "--reported-identity",
-                                               "<identity>", "--requested-model", "<model>", "--reasoning-level", "<level>",
+        template = said.getvalue().split("first replace <provider> and <template>: ")[1].splitlines()[0]
+        self.assertEqual(template, shlex.join(["baton-v12-stack", *argv, "--provider", "<provider>",
                                                "--template", "<template>"]))
         self.assertFalse(os.path.lexists(into))
-        filled = {"<provider>": "claude", "<identity>": "claude-sonnet-5-5", "<model>": "claude-sonnet-5-5", "<level>": "high",
-                  "<template>": "implementation-review/1"}
+        filled = {"<provider>": "claude", "<template>": "implementation-review/1"}
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(stack_command.cli([filled.get(word, word) for word in shlex.split(template)[1:]]), 0,
                              said.getvalue())
         selection = json.loads(Path(into).read_text())["deployment"]["provider_contract"]["selection"]
-        self.assertEqual((selection["provider"], selection["requested_model"], selection["reasoning_level"]),
-                         ("claude", "claude-sonnet-5-5", "high"))
-        # A blank or whitespace-only model names no model.
-        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
-            blank = dict(filled, **{"<model>": "   ", into: into + ".blank"})
-            self.assertEqual(stack_command.cli([blank.get(word, word) for word in shlex.split(template)[1:]]), 2)
-        self.assertFalse(os.path.lexists(into + ".blank"))
-        self.assertIn("this one names no model;", said.getvalue())
+        self.assertEqual(selection, {"provider": "claude", "cli_build": "2.1.247"})
 
     def test_a_role_guard_never_hides_the_complete_template(self):
         """06DS r6: the shared check runs before the design and research role
@@ -987,12 +991,10 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         from baton_v12.job_manager import role_contract
         from tools import stack_command
         self.record_in(self.checkout)
-        cases = (("design", ["--template", role_contract.DESIGN_TEMPLATE_2], ["provider", "identity", "model", "level"]),
-                 ("research", ["--requested-model", "claude-sonnet-5-5", "--reported-identity", "claude-sonnet-5-5",
-                               "--reasoning-level", "high", "--template", "baton.v12.manual-research/1"], ["provider"]))
-        filled = {"<provider>": "claude", "<identity>": "claude-sonnet-5-5", "<model>": "claude-sonnet-5-5", "<level>": "high"}
-        flag = {"provider": "--provider", "identity": "--reported-identity", "model": "--requested-model",
-                "level": "--reasoning-level"}
+        cases = (("design", ["--template", role_contract.DESIGN_TEMPLATE_2], ["provider"]),
+                 ("research", ["--template", "baton.v12.manual-research/1"], ["provider"]))
+        filled = {"<provider>": "claude"}
+        flag = {"provider": "--provider"}
         for role, extra, missing in cases:
             with self.subTest(role=role):
                 into = os.path.join(self.root, "composed", role + "-g.json")
@@ -1007,7 +1009,7 @@ class ComposingAWorkerForThisInstance(ComposingCase):
                 said = io.StringIO()
                 with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(stack_command.cli(argv), 2)
-                self.assertIn("this one names no " + " and no ".join(missing), said.getvalue())
+                self.assertIn("names its provider, and this one names none", said.getvalue())
                 self.assertNotIn("requires", said.getvalue())
                 placeholders = ["<" + one + ">" for one in missing]
                 template = said.getvalue().split("first replace " + " and ".join(placeholders) + ": ")[1].splitlines()[0]
@@ -1031,22 +1033,24 @@ class ComposingAWorkerForThisInstance(ComposingCase):
         worker = self.composing(worker_id="design-c", role="design", participant="baton.design-c",
                                 template_version=role_contract.DESIGN_TEMPLATE_2,
                                 resource_bounds={"cpu_millis": 1000, "memory_bytes": 2 * 1024**3})["worker"]
-        worker["deployment"]["provider_contract"]["selection"].pop("reasoning_level")
+        # 09Y: the repair is of a worker naming no provider; its recorded model and level are not carried.
+        worker["deployment"]["provider_contract"]["selection"].pop("provider")
         exit = pool.recompose_template(worker, self.place, "/inst/instance.json")
-        self.assertEqual(exit["fill"], ["<image-reference>", "<checkout>", "<into>", "<level>"])
+        self.assertEqual(exit["fill"], ["<image-reference>", "<provider>", "<checkout>", "<into>"])
         line = shlex.join(exit["command"])
         for needed in ("--template design-code/2", "--cpu-millis 1000", "--memory-bytes 2147483648",
                        "--job " + worker["deployment"]["input_manifest"]["work_ref"]["work_id"], "--legacy-verifier-layout"):
             self.assertIn(needed, line)
         self.assertIn("pool remove-worker design-c --instance /inst/instance.json --request-id '<remove-request-id>'", exit["text"])
         into = os.path.join(self.root, "composed", "design-c.json")
-        filled = {"<image-reference>": "baton-v12-worker:test", "<checkout>": self.checkout, "<into>": into, "<level>": "high"}
+        filled = {"<image-reference>": "baton-v12-worker:test", "<checkout>": self.checkout, "<into>": into, "<provider>": "claude"}
         said = io.StringIO()
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(stack_command.cli([filled.get(word, word) for word in exit["command"][1:]]), 0, said.getvalue())
         again = json.loads(Path(into).read_text())["deployment"]
-        self.assertEqual((again["provider_contract"]["selection"]["reasoning_level"], again["resource_bounds"]),
-                         ("high", {"cpu_millis": 1000, "memory_bytes": 2 * 1024**3}))
+        self.assertEqual((again["provider_contract"]["selection"], again["resource_bounds"]),
+                         ({"provider": "claude", "cli_build": worker["deployment"]["provider_contract"]["selection"]["cli_build"]},
+                          {"cpu_millis": 1000, "memory_bytes": 2 * 1024**3}))
 
     def test_the_command_line_writes_one_fresh_file_and_refuses_a_second(self):
         self.record_in(self.checkout)
@@ -1057,8 +1061,7 @@ class ComposingAWorkerForThisInstance(ComposingCase):
                 "--image-reference", "baton-v12-worker:test",
                 "--image-digest", self.IMAGE, "--cli-build", "2.1.247",
                 "--network", self.config["network"],
-                "--provider", "claude", "--requested-model", "claude-sonnet-5-5",
-                "--reported-identity", "claude-sonnet-5-5", "--reasoning-level", "medium",
+                "--provider", "claude",
                 "--credential-sources", os.path.join(self.root, "credential-sources.json"),
                 "--credential", "claude=operator-file:w202663-development",
                 "--workspace-group", str(self.config["workspace_group"]),
@@ -1548,8 +1551,7 @@ class ComposingAWorkerThatSelectsTheVerifierLayout(ComposingCase):
                 "--image-reference", "baton-v12-worker:test",
                 "--image-digest", self.IMAGE, "--cli-build", "2.1.247",
                 "--network", self.config["network"],
-                "--provider", "claude", "--requested-model", "claude-sonnet-5-5",
-                "--reported-identity", "claude-sonnet-5-5", "--reasoning-level", "medium",
+                "--provider", "claude",
                 "--credential-sources", os.path.join(self.root, "credential-sources.json"),
                 "--credential", "claude=operator-file:w202663-development",
                 "--workspace-group", str(self.config["workspace_group"]),
@@ -1811,13 +1813,15 @@ class ExplicitProviderPolicy(ComposingCase):
         with self.assertRaises(pool.PoolRefusal):
             self.composing(provider_selection=self.selected(provider="unqualified-provider"))
 
-    def test_the_composer_refuses_a_worker_without_its_model_or_level(self):
-        """06D A2: the one check, in the composer every path calls."""
-        for selection, said in ((None, "names no provider and no identity and no model and no level"),
-                                (self.selected(reasoning_level=None), "names no level")):
-            with self.subTest(said=said), self.assertRaises(pool.PoolRefusal) as refused:
-                self.composing(provider_selection=selection)
-            self.assertIn(said, str(refused.exception))
+    def test_the_composer_refuses_a_worker_without_its_provider_and_needs_no_model(self):
+        """06D A2, 09Y: the one check, in the composer every path calls: a worker names its provider; its model,
+        level and identity are the tier map's, so a selection naming none composes."""
+        with self.assertRaises(pool.PoolRefusal) as refused:
+            self.composing(provider_selection=None)
+        self.assertIn("names its provider, and this one names none", str(refused.exception))
+        bare = {key: value for key, value in self.selected().items() if key in ("provider", "cli_build")}
+        self.assertEqual(self.composing(provider_selection=bare)["worker"]["deployment"]["provider_contract"]
+                         ["selection"], bare)
 
     def test_adapter_digest_and_implements_binding_tamper_refuse(self):
         from baton_v12 import provider_policy

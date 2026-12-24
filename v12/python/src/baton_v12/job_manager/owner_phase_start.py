@@ -25,12 +25,46 @@ def recovered_producer(store, job_id, key):
     of it works on: the stage itself when it produces, the producer it judges when it is a review (`stage_roles.pair`),
     else `None`. One reader for the Start selection and the owner's failed-input recovery."""
     from . import stage_roles
-    stages = stage_roles.job_stages(store, job_id)
+    return producer_of(stage_roles.job_stages(store, job_id), key)
+
+
+def producer_of(stages, key):
+    """`recovered_producer` over frozen stage records STAGES."""
+    from . import stage_roles
     selected = stage_roles.stage_of(stages, key)
     if selected is None:
         return None, None
     return selected, (selected if stage_roles.is_producer(selected) else
                       stage_roles.pair(stages, selected) if stage_roles.is_review(selected) else None)
+
+
+def start_inputs(stages, kind):
+    """09V: THE ONE answer to which owner inputs a Start of phase KIND takes, from the Job's frozen stage records
+    STAGES (`stage_roles.job_stages`): `candidate`, an exact retained candidate (a producer's prepared correction, a
+    review's adoption or re-review pin), and `verification`, an owner-verification document as a review's input.
+    The pair an owner approval follows (`design_approval.retried_pair_of`: design-code/2's design and design review)
+    retries against its own pinned checkpoint and takes no candidate. Start refuses by it (`require_inputs`) and a
+    printed Start exit offers only what it takes (`start_words`)."""
+    from . import design_approval, stage_roles
+    frozen = stage_roles.stage_of(stages, kind)
+    return dict(candidate=kind not in design_approval.retried_pair_of(stages),
+                verification=frozen is not None and stage_roles.is_review(frozen))
+
+
+def require_inputs(stages, kind, *, candidate):
+    """Refuse a Start of phase KIND given an input it does not take (`start_inputs`)."""
+    if candidate is not None and not start_inputs(stages, kind)['candidate']:
+        refuse(f"{kind} Start takes no candidate: it retries against its own pinned checkpoint")
+
+
+def start_words(stages, job_id, kind, selector, *, body):
+    """The words of an owner Start of phase KIND for a printed exit: `--request-id` and `--body` (BODY its
+    placeholder), with a review's re-review inputs exactly as `start_inputs` says the phase takes them."""
+    takes = start_inputs(stages, kind)
+    words = ["run", "start-phase", job_id, "--instance", selector, "--phase", kind, "--request-id", "<fresh-uuid>"]
+    if takes["verification"]:
+        words += (["--candidate", "<candidate.json>"] if takes["candidate"] else []) + ["--verification", "<verification.json>"]
+    return words + ["--body", body]
 
 
 def selections(store, job_id):
@@ -132,6 +166,7 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
         frozen = stage_roles.stage_of(stages, stage['kind']) or stage_roles.key_stage(stage['kind'])
         if not (stage_roles.is_producer(frozen) or stage_roles.is_review(frozen)):
             refuse('this Start contract serves a template\'s produce and review stages')
+        require_inputs(stages, stage['kind'], candidate=candidate)
         designing, approval_review = design_approval.retried_pair(store, job_id)
         if stage['kind'] == design_approval.approved_producer(store, job_id):
             # The retry ruling: the approved producer resumes its draft against the original
@@ -185,7 +220,7 @@ def request(store, authority, job_id, phase, *, operation_id, actor, body=None, 
             # Owner ruling 2026-12-07: a reviewer interrupted AFTER launch and
             # settled (`cleanup-retained`) retries exactly as a pre-launch
             # failure does; both releases are the reviewer's own positive ending.
-            if (not design_input or candidate is not None or producer is None
+            if (not design_input or producer is None
                     or producer['attempt_id'] != design_input['producer'] or design_approval.continuation(store, job_id)
                     or not allocation or allocation['allocation_state'] != 'released'
                     or allocation['release_reason'] not in ('launch-failed-before-runtime', 'cleanup-retained')):
@@ -266,7 +301,7 @@ def admit(store, custody, authority, selection):
 
     from . import manual_direction
     adoption = None
-    if manual_direction.adopting(selection['candidate']):
+    if manual_direction.recovering(custody, selection['candidate']):
         row = custody.operation_record(implementation_recovery.REVIEW_KIND + ':' + operation)
         if row is None or row['state'] != 'committed':
             refuse('manual adoption has no validated retained custody')

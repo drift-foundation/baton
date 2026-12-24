@@ -26,6 +26,16 @@ class HomeRefusal(ValueError):
     pass
 
 
+class TranscriptUnproved(HomeRefusal):
+    """Why a resume's proof failed: `check` is the failed check (`source HOME`,
+    `holder cessation`, `transcript location`, `transcript`), the message the
+    detail."""
+
+    def __init__(self, check, detail):
+        super().__init__(detail)
+        self.check = check
+
+
 class HomePending(HomeRefusal):
     """Retry after ordinary runtime settlement; no owner decision needed."""
 
@@ -208,7 +218,7 @@ def _acquire(root, *, authority_uuid, job_id, worker_id, attempt_id,
 def start_guard(root, *, authority_uuid, job_id, worker_id, excluded=()):
     """Job 05K (review r3 F4): hold this per-Job HOME's place lock -- the one
     `_acquire` runs `prepared` under -- for the duration of the caller's
-    `start-requested` transition. Blocking: a carry in flight finishes first.
+    `start-requested` transition. Blocking: what `prepared` places finishes first.
     A HOME that does not exist yet has nothing to serialize with."""
     place = location(check_placement(root, excluded), identity(authority_uuid, job_id, worker_id))
     try:
@@ -372,7 +382,7 @@ def _home_snapshot(home):
     mtime cannot pass as unchanged. No symlink, special file or unbounded walk.
     The caller excludes runtime writers and holds the home-owner lock.
     """
-    from ..provider_policy.home import _open_home
+    from ..provider_policy.home import private_directory
     entries = []
     def visit(fd, prefix):
         info = os.fstat(fd)
@@ -396,7 +406,7 @@ def _home_snapshot(home):
                     raise HomeRefusal("credential recovery requires a bounded unchanged home")
             else:
                 raise HomeRefusal("credential recovery refuses special entries")
-    fd = _open_home(home)
+    fd = private_directory(home)
     try:
         visit(fd, "")
     finally:
@@ -498,14 +508,14 @@ def status_of(root, bound):
 
 
 
-# Job 05K (owner ruling 2026-12-16; review r1 R2): a same-vendor worker change
-# on one Job line carries the conversation it continues. POSITIVE INCLUSION of
-# exactly one provider transcript, named by its session id and nothing else:
-# never a credential, never another session, never a directory copy (CTX-5).
-# Proof or nothing: both HOMEs locked (non-blocking) and identity-verified, the
-# source holder's runtime provably ceased, every step opened no-follow under
-# the HOME owner, one regular single-link file whose every line is a JSON
-# object of that session, and the copied bytes equal to the decided digest.
+# Job 05K (owner ruling 2026-12-16; review r1 R2): the next attempt of a stage
+# on the same worker resumes the conversation in place (owner ruling
+# 2026-12-24: a session is never copied to another worker or stage). POSITIVE
+# INCLUSION of exactly one provider transcript, named by its session id and
+# nothing else. Proof or nothing: the HOME locked (non-blocking) and
+# identity-verified, the holder's runtime provably ceased, every step opened
+# no-follow under the HOME owner, one regular single-link file meeting the
+# transcript proof rule, whose digest the decision carries.
 TRANSCRIPT_BYTES = 256 << 20
 TRANSCRIPT_LINE = 16 << 20
 TRANSCRIPT_DEPTH = {"claude": (".claude", "projects"), "codex": ("codex", "sessions")}
@@ -540,7 +550,7 @@ def _held_home(root, bound, holder, excluded, previous_runtime=None):
                     or record.get("holder") != holder):
                 raise HomeRefusal("provider home identity or holder disagrees")
             if previous_runtime is not None and not ceased(previous_runtime(holder), holder):
-                raise HomeRefusal("provider home holder's runtime cessation is unproved")
+                raise TranscriptUnproved("holder cessation", "provider home holder's runtime cessation is unproved")
             home = os.open("home", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             try:
                 _private(home)
@@ -608,85 +618,42 @@ def _opened_transcript(home_fd, parts):
     finally:
         os.close(fd)
     state = os.fstat(reader)
-    if (not stat.S_ISREG(state.st_mode) or state.st_nlink != 1 or state.st_uid != owner
-            or state.st_size > TRANSCRIPT_BYTES):
+    if not stat.S_ISREG(state.st_mode) or state.st_nlink != 1 or state.st_uid != owner:
         os.close(reader)
         raise HomeRefusal("a transcript is one regular single-link file of the HOME owner")
+    if state.st_size > TRANSCRIPT_BYTES:
+        os.close(reader)
+        raise TranscriptUnproved("transcript", "the transcript exceeds its size bounds")
     return reader
 
 
-# Record shapes a transcript may carry (reviews r2 F5, r3 F5, r6). POSITIVE
-# AND PROVIDER-SPECIFIC: every record is a JSON object -- parsed refusing any
-# duplicate member name at any depth -- whose `type` is one this provider's
-# transcript is known to carry, in that type's own shape. And recursively, at
-# every depth of every record: every member name is on this provider's
-# allowlist (`ALLOWED_MEMBERS`), and every session-bearing member names
-# exactly this session. A transcript this build cannot fully vouch for is
-# never carried and never resumed: the attempt runs fresh, which is always
-# correct.
-CLAUDE_CONVERSATION = ("user", "assistant", "system")
-CLAUDE_BOUND = CLAUDE_CONVERSATION + ("attachment", "progress")
-CLAUDE_OTHER = ("summary", "file-history-snapshot", "queue-operation", "custom-title", "ai-title",
-                "last-prompt", "tag", "agent-name", "mode", "content-replacement")
-CODEX_TYPES = ("session_meta", "response_item", "event_msg", "turn_context", "compacted")
-SESSION_FIELDS = ("sessionId", "session_id")
+# THE TRANSCRIPT PROOF RULE (owner rulings 2026-12-24; supersede the earlier
+# record-type and member-name allowlists, which refused EVERY real Claude and
+# Codex transcript on line 1 -- PushCoin saw every round start fresh -- and
+# every content scan for secrets). One rule (`_transcript_verdict`). It proves CORRECTNESS only:
+#
+#   1. every physical line is exactly one strict JSON object (`_record_of`),
+#      within TRANSCRIPT_BYTES and TRANSCRIPT_LINE, each record nested at most
+#      TRANSCRIPT_NESTING deep and holding at most TRANSCRIPT_MEMBERS members
+#      (every object member and every array item counted once);
+#   2. every STRING at one of the provider's CURRENT-CONVERSATION POSITIONS
+#      (`IDENTITY_POSITIONS`, owner ruling 2026-12-24) names THIS session.
+#      Identity is matched by POSITION, never by member name: every other
+#      member -- a fork's parent id, a thread id, a command or shell session
+#      id, any id nested in a payload or tool data -- is content and is not
+#      compared, whatever it is called;
+#   3. at least one record binds the session (`_binds`): holds this session
+#      at one of those positions.
+#
+# Unknown record types and member names are accepted. A transcript holds
+# whatever the session saw, secrets included, and Baton does NOT filter it:
+# no scan of names or values could, since any encoding defeats one. The
+# boundary is where it may go: it is resumed only in place, in the HOME of
+# the worker whose stage made it, and never copied to another worker or stage
+# (`session_continuity.decide`). Anything short of the rule runs FRESH, and
+# the reason names the failed check (`TranscriptUnproved`).
 TRANSCRIPT_NESTING = 64
 TRANSCRIPT_MEMBERS = 200000
-# Compared by normalized name (case folded, `_` and `-` removed), so every
-# spelling of a credential member is one entry. Only the broker modules name a
-# refresh token literally (`test_broker_root`), hence "refresh" + "token".
-CREDENTIAL_MEMBERS = frozenset((
-    "accesstoken", "refresh" + "token", "idtoken", "apikey", "claudeaioauth", "oauthaccount", "primaryapikey",
-    "openaiapikey", "anthropicapikey", "tokens", "credentials", "password", "secret", "clientsecret",
-    "authorization", "bearer", "bearertoken", "authtoken", "sessiontoken", "sessionkey", "privatekey",
-    "cookie", "setcookie", "xapikey"))
-
-
-# Review r5 F5: CREDENTIAL EXCLUSION IS ONE RULE, RECURSIVE AND
-# PROVIDER-NEUTRAL. Since review r6 it is the SECOND line, behind the
-# allowlist (`ALLOWED_MEMBERS`): a name must be listed before this rule is
-# even asked, and no listed name may match it. It is applied to every member
-# of every record of either provider's transcript, at every depth
-# (`_record_safe`):
-#
-#   * a member whose normalized name is in `CREDENTIAL_MEMBERS` is a
-#     credential whatever it holds;
-#   * a member whose name is credential-SHAPED -- it is, or ends in, a word
-#     for a token, key, secret or password (`token`, `GITHUB_TOKEN`,
-#     `chatgpt_access_token`, `OPENAI_API_KEY`, `auth`, ...), or contains one
-#     of the unmistakable ones -- is a credential when it holds anything but
-#     a number, a boolean or null (token COUNTS are numbers and stay).
-#
-# Names are compared normalized: case folded, `_`, `-`, `.` and spaces
-# removed. Anything ambiguous is a credential: the attempt runs fresh.
-CREDENTIAL_WORDS = ("token", "auth", "key", "secret", "password", "passwd", "passphrase", "credential", "credentials",
-                    "bearer", "cookie", "authorization")
-CREDENTIAL_ENDINGS = ("token", "apikey", "secretkey", "accesskey", "privatekey", "signingkey", "sshkey", "authkey",
-                      "sessionkey", "masterkey", "encryptionkey", "secret", "password", "passwd", "passphrase",
-                      "credential", "credentials", "cookie", "auth")
-CREDENTIAL_PARTS = ("accesstoken", "refresh" + "token", "idtoken", "bearertoken", "authtoken", "sessiontoken",
-                    "apikey", "secret", "password", "authorization", "credential", "privatekey", "cookie", "bearer")
-
-
-def _folded(name):
-    return name.casefold().replace("_", "").replace("-", "").replace(".", "").replace(" ", "")
-
-
-def _credential_shaped(name, value):
-    """Whether one member is a credential by the rule above."""
-    if type(name) is not str:
-        return True
-    folded = _folded(name)
-    if folded in CREDENTIAL_MEMBERS:
-        return True
-    if value is None or type(value) in (bool, int, float):
-        return False
-    return folded in CREDENTIAL_WORDS or folded.endswith(CREDENTIAL_ENDINGS) \
-        or any(part in folded for part in CREDENTIAL_PARTS)
-
-
-def _credential_member(one):
-    return any(_credential_shaped(key, value) for key, value in one.items())
 
 
 def _unique_members(pairs):
@@ -708,12 +675,11 @@ def _record_of(line):
     Review r8 item 3: `json.loads` is permissive by default -- given bytes it
     guesses UTF-16 and UTF-32 and skips a byte-order mark, and it reads `NaN`,
     `Infinity` and `-Infinity` as numbers. A transcript is admitted (its
-    digest decided) and transferred only when every line is what the provider
+    digest decided) only when every line is what the provider
     writes: UTF-8 and nothing else, decoded here and never guessed; no
     byte-order mark; exactly one JSON value with nothing after it; no
-    non-JSON constant; and no repeated member name at any depth. Both the
-    digest admission and the transfer read through this one function
-    (`_validated_transcript`)."""
+    non-JSON constant; and no repeated member name at any depth. The digest
+    admission reads through this one function (`_transcript_verdict`)."""
     if type(line) is not bytes:
         raise ValueError("a transcript record is read as bytes")
     # Review r9 B1: A PHYSICAL LINE IS EXACTLY ONE JSON OBJECT. Its bytes, less
@@ -729,306 +695,117 @@ def _record_of(line):
     return value
 
 
-IDENTITY_FIELDS = ("threadid", "conversationid", "sessionid")
+# THE POSITIONS THAT NAME THE CURRENT CONVERSATION, per provider, and nothing
+# else: `(record type or None for every record, member path)`. Reviewed
+# against the captured real transcripts (tests/fixtures/transcripts,
+# 2026-12-24).
+#   claude: every record's top-level `sessionId` -- Claude appends each record
+#           of a conversation to its session file stamped with that session's
+#           id, and `--resume <id>` continues exactly that file.
+#   codex:  `session_meta`'s `payload.id` -- the rollout's own thread id,
+#           the one `codex exec resume <id>` resumes; a forked or resumed
+#           rollout names its PARENT elsewhere (`forked_from_id`), which is
+#           history, not identity.
+IDENTITY_POSITIONS = {
+    "claude": ((None, ("sessionId",)),),
+    "codex": (("session_meta", ("payload", "id")),),
+}
 
 
-# Review r6 (owner ruling 2026-12-16, tactic T1): AN ALLOWLIST, NOT A DENYLIST.
-#
-# What a resumed attempt receives of an earlier attempt's provider state is
-# POSITIVELY INCLUDED, for both providers, at two levels:
-#
-#   FILES   exactly one file: the decided session's transcript
-#           (Claude  `.claude/projects/<cwd>/<session>.jsonl`,
-#            Codex   `codex/sessions/YYYY/MM/DD/rollout-<time>-<session>.jsonl`).
-#           Nothing else of a HOME is ever copied to another HOME
-#           (`_carry_transcript`): no settings, no cache, no credential file.
-#   MEMBERS every member name of every record of that transcript, AT EVERY
-#           DEPTH, is one of `ALLOWED_MEMBERS[provider]` below: the names this
-#           build knows the provider's own transcript to carry, none of which
-#           is a credential. A name that is not listed -- `AZURE_STORAGE_KEY`,
-#           `HMAC_KEY`, an `env` map, a tool this build has never seen -- is
-#           not judged by what it looks like: it is simply not on the list.
-#
-# A transcript cannot be edited (the provider resumes the file, and its digest
-# is what the worker confirms), so a record holding an unlisted member is not
-# "cleaned": the whole transcript is not vouched for, it is neither carried
-# nor resumed, and the attempt runs FRESH. Dropping is what happens to files;
-# falling back fresh is what happens to an unknown shape.
-#
-# Three rules ride on the list and none widens it: a listed name is still
-# refused when it is credential-shaped (`_credential_shaped`; the two lists
-# are kept disjoint by test); a token COUNTER (a name ending in `tokens`)
-# holds a number; and a member of `KEYED_MEMBERS` is a map whose KEYS are data
-# (file paths) -- its keys are not names, so each of its values must be an
-# object, judged by the list, and never a bare value.
-#
-# The list is maintained with the provider builds this release supports
-# (docs/PROVIDER-SELECTION.md). A provider version that adds a member makes
-# its sessions run fresh until the name is reviewed and listed.
-_CLAUDE_RECORD = (
-    "type", "uuid", "parentUuid", "logicalParentUuid", "sessionId", "timestamp", "version", "cwd", "gitBranch",
-    "slug", "userType", "isSidechain", "isMeta", "isCompactSummary", "isVisibleInTranscriptOnly",
-    "isApiErrorMessage", "requestId", "message", "toolUseResult", "toolUseID", "parentToolUseID",
-    "sourceToolUseID", "sourceToolAssistantUUID", "level", "subtype", "content", "summary", "leafUuid",
-    "messageId", "snapshot", "isSnapshotUpdate", "trackedFileBackups", "backupFileName", "backupTime",
-    "operation", "customTitle", "aiTitle", "lastPrompt", "tag", "agentName", "agentId", "mode",
-    "permissionMode", "thinkingMetadata", "disabled", "triggers", "todos", "compactMetadata", "trigger",
-    "preTokens", "postTokens", "attachment", "data", "durationMs", "stopReason", "hookCount", "hookInfos",
-    "hookErrors", "hookName", "hookEvent", "preventedContinuation", "hasOutput", "cause", "error",
-    "retryInMs", "retryAttempt", "maxRetries", "entrypoint", "promptId", "origin", "planContent")
-_CLAUDE_MESSAGE = (
-    "id", "role", "model", "stop_reason", "stop_sequence", "stop_details", "usage", "container",
-    "context_management", "input_tokens", "output_tokens", "cache_creation_input_tokens",
-    "cache_read_input_tokens", "cache_creation", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens",
-    "service_tier", "server_tool_use", "web_search_requests", "web_fetch_requests", "inference_geo",
-    "iterations", "speed", "text", "thinking", "signature", "name", "input", "tool_use_id", "is_error",
-    "source", "media_type", "cache_control", "citations", "caller", "title", "context")
-_CLAUDE_TOOLS = (
-    # The inputs and results of the tools a Baton worker's Claude runs.
-    "command", "description", "timeout", "run_in_background", "file_path", "offset", "limit", "pages",
-    "old_string", "new_string", "replace_all", "pattern", "path", "glob", "output_mode", "head_limit",
-    "multiline", "-A", "-B", "-C", "-i", "-n", "url", "prompt", "query", "allowed_domains", "blocked_domains",
-    "subagent_type", "notebook_path", "cell_id", "new_source", "cell_type", "edit_mode", "plan", "skill",
-    "args", "status", "activeForm", "priority", "stdout", "stderr", "interrupted", "isImage",
-    "returnCodeInterpretation", "noOutputExpected", "backgroundTaskId", "file", "filePath", "numLines",
-    "startLine", "totalLines", "oldString", "newString", "originalFile", "structuredPatch", "oldStart",
-    "oldLines", "newStart", "newLines", "lines", "userModified", "replaceAll", "filenames", "numFiles",
-    "truncated", "appliedLimit", "appliedOffset", "oldTodos", "newTodos", "totalDurationMs", "totalTokens",
-    "totalToolUseCount", "bytes", "code", "codeText", "result", "results", "exitCode")
-_CODEX_RECORD = (
-    "timestamp", "type", "payload", "id", "cwd", "originator", "cli_version", "instructions", "source",
-    "model_provider", "git", "commit_hash", "branch", "repository_url", "base_instructions", "text",
-    "role", "content", "name", "arguments", "call_id", "output", "success", "status", "summary",
-    "encrypted_content", "action", "timeout_ms", "working_directory", "user", "phase", "message", "info",
-    "total_token_usage", "last_token_usage", "input_tokens", "cached_input_tokens", "output_tokens",
-    "reasoning_output_tokens", "total_tokens", "model_context_window", "rate_limits", "primary", "secondary",
-    "used_percent", "window_minutes", "resets_in_seconds", "resets_at", "kind", "images", "image_url",
-    "approval_policy", "sandbox_policy", "network_access", "exclude_tmpdir_env_var", "exclude_slash_tmp",
-    "writable_roots", "model", "effort", "truncation_policy", "mode", "limit", "turn", "turn_id",
-    "command", "replacement_history",
-    # Every spelling Codex gives a thread's identity: listed so that it can be
-    # HELD TO THIS SESSION (`_codex_payload_safe`), never to be accepted as is.
-    "thread_id", "threadId", "conversation_id", "conversationId", "session_id", "sessionId", "rollout_id",
-    "resumed_from", "forked_from_id")
-ALLOWED_MEMBERS = {"claude": frozenset(_CLAUDE_RECORD + _CLAUDE_MESSAGE + _CLAUDE_TOOLS),
-                   "codex": frozenset(_CODEX_RECORD)}
-KEYED_MEMBERS = {"claude": frozenset(("trackedFileBackups",)), "codex": frozenset()}
+def _identities(value, provider):
+    """The values this record holds at the provider's current-conversation positions (`IDENTITY_POSITIONS`)."""
+    found = []
+    for kind, path in IDENTITY_POSITIONS.get(provider, ()):
+        if kind is not None and value.get("type") != kind:
+            continue
+        held = value
+        for member in path:
+            held = held.get(member) if type(held) is dict else None
+        if held is not None:
+            found.append(held)
+    return found
 
 
-def _record_safe(value, session_id, provider):
-    """Every member of this record, AT ANY DEPTH, is on this provider's
-    allowlist, is not credential-shaped, and names no other session, thread
-    or conversation (review r6, tactic T1). `False` for anything else, an
-    unknown provider included: the transcript is then not vouched for and the
-    attempt runs fresh."""
-    allowed, keyed = ALLOWED_MEMBERS.get(provider), KEYED_MEMBERS.get(provider)
-    if allowed is None:
-        return False
-    pending, seen = [(value, 0)], 0
+def _record_refusal(value, provider, session_id):
+    """Why one record breaks rules 1 and 2, or None: its nesting and member
+    count (every object member and array item, counted once), and every
+    STRING at a current-conversation position (`IDENTITY_POSITIONS`) naming
+    this session. A non-string value there names no conversation."""
+    if provider not in TRANSCRIPT_DEPTH:
+        return "a transcript of an unknown provider"
+    if any(type(held) is str and held != session_id for held in _identities(value, provider)):
+        return "a record names another session"
+    pending, members = [(value, 0)], 0
     while pending:
         one, depth = pending.pop()
-        seen += 1
-        if depth > TRANSCRIPT_NESTING or seen > TRANSCRIPT_MEMBERS:
-            return False
-        if type(one) is list:
-            pending.extend((below, depth + 1) for below in one if type(below) in (dict, list))
-            continue
-        for name, below in one.items():
-            if type(name) is not str or name not in allowed or _credential_shaped(name, below):
-                return False
-            if _folded(name).endswith("tokens") and below is not None and type(below) not in (int, float):
-                return False
-            if (name in SESSION_FIELDS or _folded(name) in IDENTITY_FIELDS) and below != session_id:
-                return False
-            if name in keyed:
-                if type(below) is not dict or any(type(inner) is not dict for inner in below.values()):
-                    return False
-                pending.extend((inner, depth + 2) for inner in below.values())
-            elif type(below) in (dict, list):
-                pending.append((below, depth + 1))
-    return True
+        if depth > TRANSCRIPT_NESTING:
+            return "a record nested beyond the bounds"
+        members += len(one)
+        if members > TRANSCRIPT_MEMBERS:
+            return "a record holds more members than the bounds"
+        below = one.values() if type(one) is dict else one
+        pending.extend((inner, depth + 1) for inner in below if type(inner) in (dict, list))
+    return None
 
 
-def _claude_record(value, session_id):
-    kind = value["type"]
-    if kind in CLAUDE_BOUND:
-        if value.get("sessionId") != session_id or "session_id" in value:
-            return False
-    elif kind not in CLAUDE_OTHER:
-        return False
-    if kind in ("user", "assistant"):
-        message = value.get("message")
-        if type(value.get("uuid")) is not str or type(message) is not dict or message.get("role") != kind \
-                or type(message.get("content")) not in (str, list):
-            return False
-    return True
+def _binds(value, provider, session_id):
+    """Rule 3: this record holds this session at a current-conversation
+    position -- a Claude record's `sessionId`, Codex's `session_meta` id."""
+    return session_id in _identities(value, provider)
 
 
-CODEX_THREAD_FIELDS = ("thread_id", "threadId", "conversation_id", "conversationId", "session_id", "sessionId",
-                       "rollout_id", "resumed_from", "forked_from_id")
-
-def _codex_payload_safe(value, session_id):
-    """Review r4 F5: a Codex payload names no OTHER thread and carries no
-    credential, at any depth: the shared rule (`_record_safe`), and every
-    spelling Codex gives a thread's identity must be this session's."""
-    if not _record_safe(value, session_id, "codex"):
-        return False
-    pending, seen = [(value, 0)], 0
-    while pending:
-        one, depth = pending.pop()
-        seen += 1
-        if depth > TRANSCRIPT_NESTING or seen > TRANSCRIPT_MEMBERS:
-            return False
-        if type(one) is list:
-            pending.extend((below, depth + 1) for below in one if type(below) in (dict, list))
-            continue
-        for name, below in one.items():
-            if name in CODEX_THREAD_FIELDS and below != session_id:
-                return False
-            if type(below) in (dict, list):
-                pending.append((below, depth + 1))
-    return True
-
-
-def _codex_record(value, session_id, first):
-    payload = value.get("payload")
-    if value["type"] not in CODEX_TYPES or type(payload) is not dict \
-            or not set(value) <= {"timestamp", "type", "payload"} \
-            or ("timestamp" in value and type(value["timestamp"]) is not str):
-        return False
-    if not _codex_payload_safe(payload, session_id):
-        return False
-    if first or value["type"] == "session_meta":
-        return first and value["type"] == "session_meta" and payload.get("id") == session_id
-    # An item or event names its kind with one word; a later record carries
-    # no identity of its own (only the opening `session_meta` does).
-    if "type" in payload and type(payload["type"]) is not str:
-        return False
-    return "id" not in payload or value["type"] in ("response_item", "event_msg")
-
-
-def _record_valid(value, provider, session_id, first):
-    if type(value) is not dict or type(value.get("type")) is not str or not _record_safe(value, session_id, provider):
-        return False
-    if provider == "claude":
-        return _claude_record(value, session_id)
-    return _codex_record(value, session_id, first)
-
-
-def _validated_transcript(reader, provider, session_id, sink=None):
-    """The digest of a transcript whose every record is valid for this
-    session (`_record_valid`), streamed to `sink` as read; None when any
-    record disagrees, any physical line is not exactly one strict JSON object
-    (`_record_of`; a blank line included), or no record names the session."""
-    digest_of, total, seen, first = hashlib.sha256(), 0, False, True
+def _transcript_verdict(reader, provider, session_id):
+    """`(digest, None)` for a transcript that meets the rule; `(None, reason)` otherwise, `reason` naming the failed
+    check. The one reader of the digest a decision admits (`_transcript_digest`)."""
+    digest_of, total, bound, number = hashlib.sha256(), 0, False, 0
     with os.fdopen(os.dup(reader), "rb") as stream:
         while True:
             line = stream.readline(TRANSCRIPT_LINE + 1)
             if not line:
                 break
+            number += 1
             total += len(line)
             if total > TRANSCRIPT_BYTES or len(line) > TRANSCRIPT_LINE:
-                return None
+                return None, "the transcript exceeds its size bounds at line " + str(number)
             digest_of.update(line)
-            if sink is not None:
-                sink.write(line)
             # Review r9 B1: no line is skipped. A blank or whitespace-only
             # line is not a record, and a transcript holding one is refused.
             try:
                 value = _record_of(line)
             except (ValueError, UnicodeError, RecursionError):
-                return None
-            if not _record_valid(value, provider, session_id, first):
-                return None
-            seen = seen or (value["type"] in CLAUDE_BOUND if provider == "claude" else first)
-            first = False
-    return "sha256:" + digest_of.hexdigest() if seen else None
+                return None, "line " + str(number) + " is not exactly one strict JSON object"
+            refused = _record_refusal(value, provider, session_id)
+            if refused is not None:
+                return None, refused + " at line " + str(number)
+            bound = bound or _binds(value, provider, session_id)
+    if not bound:
+        return None, "no record binds the session"
+    return "sha256:" + digest_of.hexdigest(), None
 
 
 def _transcript_digest(root, bound, *, provider, session_id, holder, previous_runtime, excluded=()):
-    """The validated transcript's digest in a ceased holder's HOME, or None."""
-    _session_name(provider, session_id)
-    with _held_home(root, bound, holder, excluded, previous_runtime) as home:
-        parts = _located(home, provider, session_id)
-        if parts is None:
-            return None
-        reader = _opened_transcript(home, parts)
-        try:
-            return _validated_transcript(reader, provider, session_id)
-        finally:
-            os.close(reader)
-
-
-CARRY_STAGING = ".carry-"
-
-
-def _carry_transcript(root, *, place, source, target, source_holder, provider,
-                      session_id, expected, previous_runtime, excluded=()):
-    """Carry ONE session transcript into a per-Job HOME whose place directory
-    `place` the caller already holds LOCKED (`_acquire`'s `prepared`), from
-    another worker's HOME of the same Job, locked here without waiting.
-
-    Design K (review r7): THE DESTINATION HOME RECEIVES ONLY A COMPLETE,
-    VALIDATED, DIGEST-EQUAL TRANSCRIPT, AND NOTHING ELSE EVER TOUCHES IT. The
-    one file -- a regular single-link file of the source HOME's owner, opened
-    no-follow, its size bounded -- is read once into a staging file in the
-    PLACE directory, beside `home` and never inside it: the place is this
-    manager's own, is not mounted into any container, and is on the HOME's
-    filesystem. Every record is validated and the digest taken on those same
-    bytes. Only when the whole file validated AND equals the decided digest
-    are the transcript's directories made in the HOME and the staged file
-    renamed in (one atomic rename of the bytes that were validated; an older
-    copy is replaced, never trusted). A transcript that is invalid, of
-    another session, oversized or different from the decision leaves the HOME
-    exactly as it was -- no directory, no file, no residue -- whatever happens
-    to the staging file, which a later carry removes.
-
-    True only when the target HOME holds exactly the `expected` bytes
-    afterwards. The source is never changed."""
+    """The validated transcript's digest in a ceased holder's HOME; raises
+    `TranscriptUnproved` naming the failed check otherwise."""
     from contextlib import ExitStack
     _session_name(provider, session_id)
-    source, target = identity(**source), identity(**target)
-    if (source["authority_uuid"], source["job_id"]) != (target["authority_uuid"], target["job_id"]) \
-            or source == target:
-        raise HomeRefusal("a transcript is carried between two workers of one Job")
-    if type(expected) is not str or not expected.startswith("sha256:"):
-        raise HomeRefusal("a carried transcript names the digest it must equal")
-    # Staging an earlier carry left behind (a cut, or an unlink that failed)
-    # is this manager's own file in its own locked place: removed first.
-    for name in os.listdir(place):
-        if name.startswith(CARRY_STAGING):
-            os.unlink(name, dir_fd=place)
     with ExitStack() as stack:
-        held = stack.enter_context(_held_home(root, source, source_holder, excluded, previous_runtime))
-        parts = _located(held, provider, session_id)
-        if parts is None:
-            return False
-        reader = _opened_transcript(held, parts)
-        stack.callback(os.close, reader)
-        staging = CARRY_STAGING + uuid.uuid4().hex
-        entry = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=place)
         try:
-            with os.fdopen(entry, "wb") as out:
-                found = _validated_transcript(reader, provider, session_id, sink=out)
-                out.flush()
-                os.fsync(out.fileno())
-            if found is None or found != expected:
-                return False
-            # VALIDATED. Only now is the destination HOME opened at all.
-            home = os.open("home", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=place)
-            stack.callback(os.close, home)
-            _private(home)
-            owner = os.fstat(home).st_uid
-            directory = os.dup(home)
-            stack.callback(lambda: os.close(directory))
-            for part in parts[:-1]:
-                below = _below(directory, part, owner, create=True)
-                os.close(directory)
-                directory = below
-            durable.move(staging, parts[-1], source_directory=place, target_directory=directory)
-            return True
-        finally:
-            try:
-                os.unlink(staging, dir_fd=place)
-            except FileNotFoundError:
-                pass
+            home = stack.enter_context(_held_home(root, bound, holder, excluded, previous_runtime))
+        except TranscriptUnproved:
+            raise
+        except (ValueError, OSError) as failed:
+            raise TranscriptUnproved("source HOME", str(failed) or type(failed).__name__) from failed
+        try:
+            parts = _located(home, provider, session_id)
+            if parts is None:
+                raise TranscriptUnproved("transcript location", "no single transcript of the session in the source HOME")
+            reader = _opened_transcript(home, parts)
+        except TranscriptUnproved:
+            raise
+        except (ValueError, OSError) as failed:
+            raise TranscriptUnproved("transcript location", str(failed) or type(failed).__name__) from failed
+        stack.callback(os.close, reader)
+        found, reason = _transcript_verdict(reader, provider, session_id)
+        if found is None:
+            raise TranscriptUnproved("transcript", reason)
+        return found

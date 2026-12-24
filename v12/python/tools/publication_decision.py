@@ -562,7 +562,7 @@ def main(argv, *, clock=None, stream=None):
                         help="the deployment's state root, whose own layout "
                              "and emitted configuration say which stores, "
                              "which Authority and which workspace storage it "
-                             "owns")
+                             "owns (default: this command's own instance)")
     parser.add_argument("--owners",
                         default="tools.publication_decision:owners",
                         help="the deployment's owner-port factory as "
@@ -665,6 +665,12 @@ def main(argv, *, clock=None, stream=None):
         if taken.decision_id is None:
             parser.error("publication-status needs --decision-id")
     else:
+        if taken.instance is not None:
+            # 09K (owner 2026-12-23): the instance (given, or this command's own as the dispatcher hands it over) names
+            # its root (`instance.destination_of`) and, omitted, the Authority its layout holds.
+            from tools import instance
+            taken.instance = instance.destination_of(taken.instance)
+            taken.authority = taken.authority or instance.layout(taken.instance)["authority_store"]
         absent = sorted(flag for flag, value in (
             ("--authority", taken.authority), ("--instance", taken.instance),
             ("--job", taken.job), ("--stage", taken.stage),

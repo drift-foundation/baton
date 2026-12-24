@@ -95,9 +95,10 @@ def _claude_resume_valid(raw, resume, requested, phase, ledger):
     """Job 05K: a Claude resume claim bound to the manager's decision and to
     the worker's durable per-invocation ledger (review r3 F9).
 
-    `requested` is the session this attempt was delivered to resume. A review,
-    or an attempt delivered a fresh decision, claims nothing (or that it did
-    not attempt). One container per attempt (option C), so the retained
+    `requested` is the session this attempt was delivered to resume, whatever
+    its stage (owner ruling 2026-12-24: a review resumes like any stage). An
+    attempt delivered a fresh decision claims nothing (or that it did not
+    attempt). One container per attempt (option C), so the retained
     stream holds this attempt's own invocations and nothing of another's.
     Resumed: the ledger settled `resumed` and the first result is a complete
     success in the requested session. Not attempted: the ledger dispatched no
@@ -105,8 +106,8 @@ def _claude_resume_valid(raw, resume, requested, phase, ledger):
     dispatched and failed claims nothing at all: its attempt is discarded."""
     if not _resume_shape(resume):
         return False
-    if requested is None or phase not in ("implementation", "design"):
-        return resume is None or (resume["outcome"] == "not-attempted" and phase in ("implementation", "design"))
+    if requested is None:
+        return resume is None or resume["outcome"] == "not-attempted"
     if resume is None or not _ledger_shape(ledger):
         return False
     if raw is None:
@@ -124,18 +125,18 @@ def _claude_resume_valid(raw, resume, requested, phase, ledger):
 def _codex_resume_valid(invocation, requested, phase, delivery, ledger):
     """Job 05K: a Codex launch record's resume member bound to the manager's
     decision and the worker's ledger. `resumed_session` (the vector resumed)
-    must be the requested session of an implementation or design attempt whose
-    ledger settled `resumed`. A review never carries it; catch-up within its
-    own fresh session is unaffected."""
+    must be the requested session of an attempt (any stage's, owner ruling
+    2026-12-24) whose ledger settled `resumed`; catch-up within its own fresh
+    session is unaffected."""
     if type(invocation) is not dict or invocation.get("schema") != "baton.codex-launch/1":
         return True
     resumed = "resumed_session" in invocation
     if "probe" in invocation:
         return False
     if not resumed:
-        return requested is None or phase not in ("implementation", "design") or (
+        return requested is None or (
             _ledger_shape(ledger) and ledger["outcome"] == "fresh" and ledger["probe"] is None)
-    if requested is None or phase not in ("implementation", "design") or not _ledger_shape(ledger):
+    if requested is None or not _ledger_shape(ledger):
         return False
     return invocation["resumed_session"] == requested and ledger["outcome"] == "resumed"
 
@@ -253,7 +254,7 @@ def validate(value, delivery, *, phase, raw, invocation_raw=None, resume=None, l
         except (ValueError, TypeError, UnicodeError, RecursionError) as failure:
             raise PolicyRefusal("model-attribution-invalid") from failure
     # Job 05K: `resume` is the session the manager decided this attempt
-    # resumes (None for a review, a fresh decision or an older attempt).
+    # resumes (None for a fresh decision or an older attempt).
     claimed = value.get("resume") if permitted == SCHEMA else None
     if permitted == SCHEMA:
         try:
@@ -317,13 +318,17 @@ def invocation_record(delivery, phase, argv, environment, status, *, expected_ho
     This is adapter-recorded evidence, not independent host observation.
     """
     from . import digest, context_record
+    from .conversation import carried
     if type(argv) is not list or not argv or any(type(x) is not str for x in argv):
         return None
     prompt = argv[-1].encode("utf-8")
+    # 09S: `argv_digest` NAMES THE VECTOR THE PROCESS ACTUALLY RAN -- under the shared prompt transport (`carried`) a
+    # prompt one argument cannot carry travels on stdin, with no prompt operand (Codex: `-`) -- as the context
+    # receipt's does. `argv_prefix` stays the selected policy's prefix and the prompt its own digest and size.
     expected_home = delivery["contract"]["adapter"]["home"] if expected_home is None else expected_home
     return {"selection_digest": digest(delivery), "phase": phase, "evidenced_cli_build": evidenced_build,
             "argv_prefix": argv[:-1], "prompt_digest": "sha256:" + hashlib.sha256(prompt).hexdigest(),
-            "prompt_bytes": len(prompt), "argv_digest": digest(argv),
+            "prompt_bytes": len(prompt), "argv_digest": digest(carried(argv)[0]),
             "environment_policy": delivery["contract"]["adapter"]["environment_policy"],
             "environment_validated": (set(environment) == set(delivery["contract"]["adapter"]["environment_policy"])
                 and environment.get("PATH") == delivery["contract"]["adapter"]["environment_policy"]["PATH"]

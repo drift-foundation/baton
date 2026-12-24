@@ -510,8 +510,11 @@ class TheAccountNoun(AccountCase):
             "credential_profile": {"claude": {"provider": provider, "reference": reference}}}}
 
     def mapping(self):
+        """Each worker's accounts and unresolved references (owner ruling 2026-12-24: its `logins` are asserted where
+        the shared-login listing is, `test_pool_apply`)."""
         from tools import account_identities
-        return account_identities.of_instance(str(self.selector))
+        return {worker: {key: value for key, value in one.items() if key != "logins"}
+                for worker, one in account_identities.of_instance(str(self.selector)).items()}
 
     def test_the_remedy_an_unresolved_mapping_names_is_proven_by_running_it(self):
         """A worker selects `operator-file:claude-ghost`, which the one
@@ -607,7 +610,9 @@ class TheAccountNoun(AccountCase):
                 self.assertEqual(self.mapping()["impl-1"], dict(accounts=["claude-ghost"], unresolved=[]))
                 # The registry change re-froze the mapping, so the scheduler's pause filter (which reads the journal,
                 # never the file) stops holding this worker as unresolved without a restart.
-                self.assertEqual(account_pause.identities(jobs)["impl-1"], dict(accounts=["claude-ghost"], unresolved=[]))
+                frozen = account_pause.identities(jobs)["impl-1"]
+                self.assertEqual([login[0] for login in frozen.pop("logins")], ["claude-ghost"])  # owner ruling 2026-12-24
+                self.assertEqual(frozen, dict(accounts=["claude-ghost"], unresolved=[]))
                 self.assertEqual(account_pause.unresolved(jobs), {})
                 self.assertEqual(gate("attempt-1", job_id="job-1")["accounts"], ["claude-ghost"])
                 self.assertEqual(account_pause.held_attempts(jobs), [])
@@ -922,6 +927,24 @@ class TheAccountNoun(AccountCase):
         code, out, err = self.account("add", "claude-a", "--instance", str(self.selector))
         self.assertEqual(code, 2)
         self.assertIn("--request-id", err)
+
+
+
+class NextLogin(unittest.TestCase):
+    """Owner ruling 2026-12-24: the one suggested name of another login of a subscription."""
+
+    def test_the_first_free_numbered_name_within_the_57_character_label(self):
+        root = tempfile.mkdtemp(prefix="next-login-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        self.assertEqual(account_command.next_login("claude-team", root), "claude-team-2")
+        os.mkdir(os.path.join(root, "claude-team-2"))
+        self.assertEqual(account_command.next_login("claude-team", root), "claude-team-3")
+        self.assertEqual(account_command.next_login("claude-team-2", root), "claude-team-3")  # its own -N is replaced
+        longest = "codex-" + "a" * 57
+        named = account_command.next_login(longest, None)
+        self.assertEqual((named, len(named) - len("codex-")), ("codex-" + "a" * 55 + "-2", 57))
+        self.assertTrue(account_command.NAME.fullmatch(named))
+        self.assertIsNone(account_command.next_login("not an account", root))
 
 
 if __name__ == "__main__":

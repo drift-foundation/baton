@@ -267,8 +267,9 @@ def exchange(store, control, job_id):
     """`{job_id, stages: [{stage_id, kind, review, producer, judges, attempts: [...]}]}`: every attempt of every phase of one
     Run, oldest first, with what it handed in (`report`; a reviewer's also its `verdicts`; `problem` when its
     records refuse). `review`, `producer` and `judges` (the key of the producer a review judges) are `stage_roles`'
-    answers."""
-    from . import stage_roles
+    answers. 09R: each attempt's `yielded` (it handed the phase off, `native_handoffs.yield_of`) and `delivered`, the
+    mail message ids its launch delivery carried (`mail_delivery.launch_delivered`; None when unreadable)."""
+    from . import mail_delivery, native_handoffs, stage_roles
     from .episodes import episodes_of
     from .scheduler import stage_record
     from .submission import stages_of
@@ -281,7 +282,12 @@ def exchange(store, control, job_id):
         attempts = []
         for row in episodes_of(store, stage["stage_id"]):
             attempt = {"attempt_id": row["attempt_id"], "episode": row["episode"], "opened_at": row["opened_at"],
-                       "ended_at": row["ended_at"], "ending": row["ended_state"], "problem": None}
+                       "ended_at": row["ended_at"], "ending": row["ended_state"], "problem": None, "delivered": None,
+                       "yielded": native_handoffs.yield_of(store, stage["stage_id"], row["episode"]) is not None}
+            try:
+                attempt["delivered"] = mail_delivery.launch_delivered(control, row["attempt_id"]) if row["attempt_id"] else []
+            except (sqlite3.Error, ContractRefusal, ValueError, TypeError, KeyError):
+                pass        # unreadable, never a guess: no delivery is claimed
             try:
                 if review:
                     attempt["verdicts"] = _verdicts(control, row["attempt_id"])

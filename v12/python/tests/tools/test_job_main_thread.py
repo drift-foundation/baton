@@ -126,9 +126,9 @@ class MainConversation(fixture.HandoffCase):
             session._reader.join(5)
             self.assertTrue(session.poll())
             # 094 (owner 2026-12-22): opening Details started that Run's rounds read, and the inbox key coalesced
-            # into it (single flight); the thread it did not read is due at once, and is read next.
-            self.assertIsNone(session.view.thread)
-            self.assertTrue(session.due())
+            # into it (single flight). 09R: that read already carried the Run's main thread (the Details' Messages
+            # tab reads it), so the inbox has it at once; the next read refreshes it.
+            self.assertEqual(session.view.thread, expected)
             tui_fixture.read(session)
             self.assertIsNone(session.view.thread_failure)
             self.assertEqual(session.view.thread, expected)

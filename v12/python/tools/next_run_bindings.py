@@ -167,35 +167,26 @@ CHOICE_WORDS = {"provider": "provider", "identity": "reported identity", "model"
 
 
 def provider_choice(role, selection, refusing=BindingRefusal):
-    """06D (owner 2026-12-18): THE ONE CHECK of a worker's model and level,
-    which live only in its selection. `deployment_identities` runs it for
-    every caller naming the worker's role -- the installed pool's composer
-    (`pool compose-worker`/`add-worker`); add-worker `--worker` and `pool
-    check` call it directly. The next-run candidate harness names no role and
-    is outside 06D (owner 2026-12-18 18:40). Every role but publication
-    names all of CHOICE (a blank value names nothing), with no default; the
-    refusal (a `refusing`) carries `missing`, so the refused command prints
-    itself completed."""
+    """06D, 09Y (DESIGN SCH-3c, owner rulings 2026-12-20/21, Job 084 item 1): THE ONE CHECK of a worker's selection.
+    A worker is a provider account in an image: every role but publication names its provider, and nothing else of
+    CHOICE -- the tier map names the model@level and reported identity each assignment runs, so a model, level or
+    identity an older worker records is history, neither required nor read here. `deployment_identities` runs it
+    for every caller naming the worker's role -- the installed pool's composer (`pool compose-worker`/`add-worker`);
+    add-worker `--worker` and `pool check` call it directly. The next-run candidate harness names no role. The
+    refusal (a `refusing`) carries `missing`, so the refused command prints itself completed."""
     if role == "publication":
         return
-    missing, misspelt = choice_problem(selection)
-    if missing:
-        said = ("every " + str(role) + " worker names its provider, reported identity, model and reasoning level, and "
-                "this one names no " + " and no ".join(missing) + "; Baton passes the "
-                "model and level to the provider CLI on every start and supplies no default (the CLI decides which "
-                "levels it accepts)")
-    elif misspelt:
-        said = misspelt
-    else:
+    if str((selection or {}).get(CHOICE["provider"]) or "").strip():
         return
-    refusal = refusing(said + ". Nothing was changed.")
-    refusal.missing = missing
+    refusal = refusing("every " + str(role) + " worker names its provider, and this one names none. Nothing was "
+                       "changed.")
+    refusal.missing = ["provider"]
     raise refusal
 
 
 def choice_problem(selection):
-    """06D: THE ONE role-independent check of a selection's provider, reported identity, model and level (a worker's,
-    `provider_choice`; a tier-map entry's, `pool set-tier`): `(missing kinds of CHOICE, level diagnostic or None)`.
+    """06D: THE ONE role-independent check of a selection's provider, reported identity, model and level (09Y: a
+    tier-map entry's, `pool set-tier`): `(missing kinds of CHOICE, level diagnostic or None)`.
     A blank value names nothing; a named level is checked whatever else is missing, so a caller can name every
     correction at once."""
     missing = [kind for kind in CHOICE if not str((selection or {}).get(CHOICE[kind]) or "").strip()]
@@ -467,9 +458,12 @@ def deployment_identities(*, image_reference, image_digest, cli_build,
         runtime_profile = dict(runtime_profile,
             schema="baton.single-implementation-runtime-profile/2",
             name=selected["provider"] + "-fresh-implementation",
-            model=selected["requested_model"],
-            reported_identity=selected["reported_identity"],
             provider=selected["provider"])
+        # 084B1c, 09Y: the model pair when the selection names one (a worker composed before 09Y); a model-free
+        # worker's profile names none until its assignment does (`attribution.assigned`).
+        runtime_profile.pop("model")
+        if "requested_model" in selected:
+            runtime_profile.update(model=selected["requested_model"], reported_identity=selected["reported_identity"])
         if "service_tier" in selected:
             runtime_profile["service_tier"] = selected["service_tier"]
         if "reasoning_level" in selected:

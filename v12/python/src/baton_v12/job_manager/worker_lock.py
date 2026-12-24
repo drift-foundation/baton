@@ -88,7 +88,7 @@ def leave(selector, *, job, run, reason, request, tier=None):
         return None
     from . import job_words
     command = lambda words: shlex.join([executable(), *[str(word) for word in words]])
-    return dict(cancel=command(["job", "cancel", job, "--run", run, "--instance", selector, "--reason", reason]),
+    return dict(cancel=command(job_words.cancel_run(job, run, selector, reason=reason)),
                 replace=command(job_words.replace_run(job, run, selector, request=request, reason=reason, tier=tier)))
 
 

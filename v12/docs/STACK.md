@@ -85,7 +85,7 @@ review rounds is not active, so the last finished phase shows); a phase that has
 with nothing started shows a blank cell, and an ended Run shows its last
 finished phase. A host Run shows `host/<phase>` for its open host phase, or
 `host`. `?` marks only a contradiction or damaged part, for example two phases
-active at once or `review/?/0`, never zero. The TUI's `?` key shows this legend. A review round is a recorded changes-requested verdict or finding request;
+active at once or `review/?/0`, never zero. The TUI's `?` key opens Help, which ends with this legend. A review round is a recorded changes-requested verdict or finding request;
 its correction/continuation is not counted a second time. Acceptance resets the
 round count. A replacement Run starts its own counts; earlier Run counters remain
 in Job detail. Counts are observations, not an automatic escalation rule. The
@@ -151,7 +151,12 @@ stage no configured worker serves is refused, naming `pool add-worker`
 "$INSTANCE/distro/baton-v12-stack" job status J --instance "$INSTANCE/instance.json"
 ```
 
-`--instance` may be omitted when the installed command's own instance is meant.
+`--instance` may be omitted when the installed command's own instance is meant:
+every installed verb (`status`, `monitor` and `tui` included) then runs on the
+instance whose `distro/` holds the command. A command with no instance of its
+own (an unpacked release's) refuses, naming `--instance`; `status`, `monitor`
+and `tui` never fall back to `BATON_V12_STACK_ROOT` or the XDG state root. A
+stack verb takes its `--instance` after the verb: `baton-v12-stack tui --instance I`.
 `baton-v12-stack` reads `--instance` once, before the command runs: it resolves
 the path as the kernel does (a project link such as `~/baton-instances/baton`,
 or `..`) to the instance's real path and hands the command that path. It refuses
@@ -330,10 +335,11 @@ version lives in ONE place, the plain text file `v12/python/VERSION` (one
 line): a patch release changes that file and nothing else, and `just
 release` takes no version -- it releases what that file says. The package
 metadata reads it, the build embeds it in the stamp the bundle carries, and
-`--version` and every TUI page title (`baton-v12-stack tui`, at the end of
-the title) print that exact string. On a narrow terminal the title keeps its
-own words whole and the version line gives way: first its commit detail,
-then the commit, then itself. The commit and the dirty flag beside it are
+`--version` and every TUI page header (`baton-v12-stack tui`, at the right
+end of the header's first row, after the tabs and the host's load and memory)
+print that exact string. On a narrow terminal the host part goes first, then
+the version line gives way: first its commit detail, then the commit, then
+itself; the tabs, and the page's own words on the second row, stay whole. The commit and the dirty flag beside it are
 **captured when the bundle is packaged** and travel inside it, so `--version`
 answers on a host with neither this checkout nor a repository tool, and later
 edits here cannot change what an installed build reports. A build made where
@@ -1069,7 +1075,9 @@ export BATON_V12_AUTHORITY_UUID="<32 lowercase hex>"
 export BATON_V12_STAGE_EXECUTION_CONFIG="$HOME/.config/baton-v12/deployment.json"
 
 # Optional. Where this stack keeps its own process records, published
-# snapshot and logs. Defaults to $XDG_STATE_HOME/baton-v12-stack.
+# snapshot and logs. A source start or stop defaults it to the XDG state
+# directory; a source status, monitor or tui reads it only when exported,
+# and says on stderr which root it reads.
 export BATON_V12_STACK_ROOT="$HOME/.local/state/baton-v12-stack"
 ```
 
@@ -2055,15 +2063,18 @@ stopped, add the worker in one command (04S S4):
 
 ```sh
 "$INSTANCE/distro/baton-v12-stack" pool add-worker claude-implementer-2 --instance "$INSTANCE/instance.json" \
-  --request-id <new-uuid> --role implementation --account <account> --model <model> --reasoning-level <level> --reported-identity <identity> \
+  --request-id <new-uuid> --role implementation --account <account> \
   --template implementation-review/4
 ```
 
-Every worker names its model (05C). The model must be in the model catalog
+A worker names no model (owner rulings 2026-12-20/21, Job 084): the tier map
+(`pool set-tier`) names the `model@level` each assignment runs, and `pool
+add-worker` and `pool compose-worker` refuse `--model`, `--requested-model`,
+`--reasoning-level` and `--reported-identity`, naming `pool models` and `pool
+set-tier`. The model catalog
 (`v12/python/src/baton_v12/job_manager/model-catalog.json`, bundled with the
-release), which gives its vendor, family and cost tier; an unknown model is
-refused, naming the entry to add to the instance overlay below. `pool check` lists each worker's
-`vendor/family/model`.
+release) gives a mapped model's vendor and family as a hint. `pool check` lists
+each worker's provider and account, then the tier map.
 
 The release catalog is part of the installed runtime and is never edited in
 place (an edited `distro/` makes every command refuse). To add or re-tier a
@@ -2112,19 +2123,16 @@ only the Job's tier number (tiers are per Job; owner 2026-12-20, Job 083); the
 Job detail lists, per phase (implementation, review, ...), the worker that
 served it: provider and `model@level`.
 
-Every provider worker names its model and its reasoning level (`pool add-worker
-… --model MODEL --reasoning-level LEVEL`; owner ruling 2026-12-18, Job 06D).
-There is no default: a worker without either is refused with the same command
-and the missing flag as a template. Baton passes the level verbatim and does
-not check it against the catalog; the provider CLI decides which levels it
-accepts and its refusal is reported at start. A worker's tier follows the
-`model@level` it names: the instance's tier map (`pool set-tier`) says which
-tier runs it, and the release places none (Job 084T). `pool models` lists
-Baton's recommended choices (Fable, recommended start high, and Opus; Astra
-and Sol), a recommendation only: any `model@level` may be mapped. A
-worker added before this rule without a level is NOT READY in `pool check`,
-which prints the commands that recompose it; nothing is stopped
-([Provider selection](PROVIDER-SELECTION.md#reasoning-level)). The tiers are those
+Every assignment runs a model at a reasoning level, the `model@level` the
+instance's tier map (`pool set-tier`) names for its provider and tier; the
+release places none (Job 084T), and a worker names neither (owner rulings
+2026-12-20/21, Job 084, superseding 06D's worker flags). Baton passes the level
+verbatim and does not check it against the catalog; the provider CLI decides
+which levels it accepts and its refusal is reported at start. `pool models`
+lists Baton's recommended choices (Fable, recommended start high, and Opus;
+Astra and Sol), a recommendation only: any `model@level` may be mapped. A model
+and level a worker recorded under an earlier release run only while no tier map
+is set ([Provider selection](PROVIDER-SELECTION.md#reasoning-level)). The tiers are those
 the frozen tier map names; the catalog's tier placements are no longer read, and
 the catalog keeps model identity, vendor, family and level evidence as hints that
 gate no tier-map entry (Job 084T). Untiered and unknown workers no longer exist:

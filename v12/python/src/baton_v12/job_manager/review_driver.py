@@ -239,6 +239,11 @@ _EVIDENCE_REFUSALS = ("refused", "integrity", "policy", "stale-assignment",
 # supersession of a confirmed contract, which is the more useful half of the
 # correction.
 
+# 09V: the outcome of a review ending that delivered an explicit uncertainty to its owner; its ATTEMPT settled
+# like a verdict ending, while its review stage stays without a verdict (`answered`, never completed, opening no
+# dependency: `projection._observed_state`) until the owner's Start or cancel answers the item.
+UNCERTAIN_OUTCOME = "uncertain"
+
 # Which dispositions are held rather than driven, and why each one is.
 _HELD_REASONS = {"rejected": "a rejected checkpoint is a decision about the "
                              "Work and not a round to schedule"}
@@ -259,7 +264,7 @@ def held_account(answered):
         return None
     if answered.get("outcome") != "held" and answered.get("cleaned_up") is not False:
         return None
-    if answered.get("owner_item") is not None:
+    if answered.get("owner_item") is not None and answered.get("cleaned_up") is not False:
         return None
     detail = answered.get("held_reason") or answered.get("reason") or "the ending did not finish"
     refusal = answered.get("held_refusal")
@@ -271,10 +276,10 @@ def held_account(answered):
     elif type(answered.get("model_attribution")) is dict and answered.get("outcome") == "held":
         category, code = "attribution", answered["model_attribution"].get("cause") or detail
         detail = code
-    elif answered.get("uncertainty") is not None:
-        category, code = "uncertainty", "owner-routing"
     elif answered.get("cleaned_up") is False and detail == "runtime cleanup has not positively settled":
         category, code = "cleanup", "unsettled"
+    elif answered.get("uncertainty") is not None:
+        category, code = "uncertainty", "owner-routing"
     elif answered.get("verdict") in _HELD_REASONS:
         category, code = "verdict", answered["verdict"]
     else:
@@ -1886,8 +1891,16 @@ def end_review_from_result(control, port, adapter, *, attachment_id,
                            disposition, terminal, profile,
                            retention_disposition, retention_policy_digest,
                            govern=None, recovery_digest=None,
-                           reviewer_verification=None):
+                           reviewer_verification=None, on_verdict=None, on_uncertain=None):
     """End one review attempt on the verdict its own frozen output carries.
+
+    09V: `on_uncertain`, when given, delivers an explicit review uncertainty to its owner (`_ended_review`).
+
+    092 M3 (plan 3.3), 09T: `on_verdict`, when given, is called with no operand right before the verdict's own
+    transaction opens (`review_cycles.record_verdict(cutoff=...)`, DB-1), under the mail intake lock it takes and this
+    releases once that transaction ended; its answer, the mail cutoff, is committed with the verdict, so the
+    acceptance itself separates what was recorded before it from what was recorded after it. A replay or a recovery
+    re-entering the ending reads the recorded cutoff and never asks again.
 
     W110772. THE PRODUCTION ENTRY POINT, and the whole of its difference from
     `end_review` is where the verdict comes from: nowhere in this process. The
@@ -1950,7 +1963,8 @@ def end_review_from_result(control, port, adapter, *, attachment_id,
         retention_policy_digest=retention_policy_digest, govern=govern,
         resolve=lambda _frozen: review_verdict_from_result(
             control, attachment_id=attachment_id, recovery_digest=recovery_digest,
-            reviewer_verification=reviewer_verification, _allow_uncertain=True))
+            reviewer_verification=reviewer_verification, _allow_uncertain=True),
+        on_verdict=on_verdict, on_uncertain=on_uncertain)
 
 
 @_cancel_retiring
@@ -2009,6 +2023,8 @@ def end_response_from_result(control, port, adapter, *, attachment_id,
         retention_disposition=retention_disposition,
         retention_policy_digest=retention_policy_digest)
     attempt_id = custody["attempt_id"]
+    if custody.get("resume_discarded") is not None:
+        return {"attempt_id": attempt_id, "outcome": RESUME_DISCARDED, "resume_discarded": custody["resume_discarded"]}
     frozen, receipt = custody["frozen"], custody["receipt"]
     held, decided = custody["held"], custody["decided"]
     response = None
@@ -2138,6 +2154,20 @@ def _review_custody(control, port, adapter, *, attachment_id, disposition,
                 "historical": True, "frozen": {}, "receipt": {}, "held": [],
                 "decided": {"disposition": retention_disposition}}
     _quiesced(control, adapter, attempt_id)
+    # Owner ruling 2026-12-24: A REVIEW RESUMES LIKE ANY STAGE, and its failed
+    # resume is decided exactly where an implementation's is (`end_implementation`):
+    # positively quiescent, before the disposition is observed or anything is
+    # frozen or read. A review writes no line, so nothing is restored; the
+    # composition abandons the attempt and owes one fresh successor.
+    from ..worker_manager import session_continuity
+    abandoned = None if session_continuity.requested_of(control, attempt_id) is None and \
+        session_continuity.abandoned_of(control, attempt_id) is None else (
+            session_continuity.abandon(control, attempt_id)
+            or session_continuity.abandon_rejected(control, attempt_id, attachment["assignment_generation"],
+                                                   workspace=adapter.assignment_roots["workspace"]))
+    if abandoned is not None:
+        return {"attachment": attachment, "attempt_id": attempt_id, "historical": False,
+                "resume_discarded": abandoned["reason"]}
     observe(control, attempt_id=attempt_id, axis="worker_disposition",
             value=disposition)
     frozen = request_freeze(control, port, adapter, attempt_id=attempt_id,
@@ -2190,9 +2220,17 @@ def _cancelled_cleanup(control, port, adapter, *, attempt_id, retention_policy_d
 
 def _ended_review(control, port, adapter, *, attachment_id, disposition,
                   terminal, profile, retention_disposition,
-                  retention_policy_digest, resolve, govern=None):
+                  retention_policy_digest, resolve, govern=None, on_verdict=None, on_uncertain=None):
     """The ordered core both review endings run, and the ONE thing that
     differs between them is `resolve`.
+
+    09V: AN EXPLICIT UNCERTAINTY ENDS ON THIS SAME PATH ONCE ITS OWNER HOLDS IT. `on_uncertain(held)` delivers
+    the owner item and answers `{"owner_item": ...}` (or a hold of its own, which is returned as it is); then the
+    reviewer's assignment is fenced exactly as a verdict fences it (`finalize_quiescent_assignment`, carried as
+    `uncertainty_record.fence`), and the cleanup below and the composition's settlement are the verdict's. Before
+    this the uncertain answer returned here, held with nothing cleaned up, so its attempt stayed owed (runtime
+    quiescent, cleanup pending) and an owner Start refused until `run settle-attempt`. Without `on_uncertain` the
+    answer is still held, unchanged.
 
     W110772: written as one body rather than two because every step in it is a
     ruling -- the positive quiescence, the freeze before the read, intake and
@@ -2211,6 +2249,8 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
         retention_policy_digest=retention_policy_digest)
     attachment = custody["attachment"]
     attempt_id = custody["attempt_id"]
+    if custody.get("resume_discarded") is not None:
+        return {"attempt_id": attempt_id, "outcome": RESUME_DISCARDED, "resume_discarded": custody["resume_discarded"]}
     historical = custody["historical"]
     frozen, receipt = custody["frozen"], custody["receipt"]
     held, decided = custody["held"], custody["decided"]
@@ -2224,6 +2264,7 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
     report_observation = review_report_of(control, attempt_id)
     report_sentence = review_report_sentence(report_observation)
     verdict = None
+    uncertain = None
     try:
         # 02K: A RECORDED ATTRIBUTION HOLD IS ANSWERED FIRST on a historical
         # re-entry, so the recorded reason does not change into a historical
@@ -2261,21 +2302,29 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
                 attribution_hold["held_reason"] = attribution_hold.get("held_reason", attribution_hold.get("cause", "attribution hold")) + "; " + report_sentence
             return attribution_hold
         resolved = resolve(frozen)
-        if type(resolved) is dict and resolved.get("outcome") == "uncertain":
-            return {"attempt_id": attempt_id, "attachment_id": attachment_id,
-                    "verdict": None, "verdict_id": None, "verdict_record": None,
-                    "line_id": attachment["line_id"], "checkpoint_id": attachment["checkpoint_id"],
-                    "result_id": frozen["result_id"], "manifest_digest": frozen["manifest_digest"],
-                    "receipt_digest": receipt["receipt_digest"],
-                    "artifacts": sorted(one["artifact_id"] for one in held),
-                    "retention": decided["disposition"], "outcome": "held",
-                    "review_report": report_observation,
-                    "held_reason": "reviewer uncertainty requires an owner decision; no verdict or automatic retry",
-                    "uncertainty": resolved, "cleaned_up": False}
-        verdict = resolved["verdict"] if type(resolved) is dict else resolved
-        recorded = review_cycles.record_verdict(
-            control, attachment_id=attachment_id, disposition=verdict,
-            profile=profile, port=port)
+        if type(resolved) is dict and resolved.get("outcome") == UNCERTAIN_OUTCOME:
+            uncertain = {"attempt_id": attempt_id, "attachment_id": attachment_id,
+                         "verdict": None, "verdict_id": None, "verdict_record": None,
+                         "line_id": attachment["line_id"], "checkpoint_id": attachment["checkpoint_id"],
+                         "result_id": frozen["result_id"], "manifest_digest": frozen["manifest_digest"],
+                         "receipt_digest": receipt["receipt_digest"],
+                         "artifacts": sorted(one["artifact_id"] for one in held),
+                         "retention": decided["disposition"], "outcome": "held",
+                         "review_report": report_observation,
+                         "held_reason": "reviewer uncertainty requires an owner decision; no verdict or automatic retry",
+                         "uncertainty": resolved, "cleaned_up": False}
+        else:
+          verdict = resolved["verdict"] if type(resolved) is dict else resolved
+          # 09T: `on_verdict` is asked just before the verdict's transaction and its answer is recorded in it; the mail
+          # intake lock it takes (`mail_delivery.at_verdict`) is released once that transaction has ended.
+          try:
+            recorded = review_cycles.record_verdict(
+                control, attachment_id=attachment_id, disposition=verdict,
+                profile=profile, port=port, cutoff=on_verdict)
+          finally:
+            if on_verdict is not None:
+                from . import mail_delivery
+                mail_delivery.release_intake()
         if verdict == "accepted" and hasattr(profile, "reviewed"):
             # 06R FILE-7: the accepted Baton commit carries its reviewer.
             noted = review_cycles.line_of(control, attachment["line_id"])
@@ -2307,6 +2356,19 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
                                f"{refusal.category}/{refusal.code} -- "
                                f"{refusal}",
                 "cleaned_up": False}
+    if uncertain is not None:
+        # 09V: delivered to its owner first (a hold of the delivery's own is returned as it is), then fenced as a
+        # verdict is; a historical re-entry replays both the delivery and the fence.
+        delivered = None if on_uncertain is None else on_uncertain(uncertain)
+        if type(delivered) is not dict:
+            return uncertain
+        if delivered.get("owner_item") is None:
+            return dict(uncertain, **delivered)
+        fence = attempts.finalize_quiescent_assignment(
+            control, port, attempt_id=attempt_id,
+            reason="independent checkpoint review ended uncertain; held for the owner's decision")
+        review_cycles.end_uncertain_review(control, attempt_id=attempt_id)
+        uncertain = dict(uncertain, **delivered, uncertainty_record={"fence": fence})
     cleaned_up = True
     if not historical:
         # W275774: AND THE REVIEW WORKER'S RESOURCE IS RETURNED TOO. A reviewer's
@@ -2317,6 +2379,10 @@ def _ended_review(control, port, adapter, *, attachment_id, disposition,
                                     govern=govern)
         cleaned_up = (type(cleanup) is dict and cleanup.get("state") == "absent"
                       and cleanup.get("cleanup") in ("retained", "complete"))
+    if uncertain is not None:
+        return dict(uncertain, cleaned_up=cleaned_up, **(
+            {"outcome": UNCERTAIN_OUTCOME, "held_reason": None} if cleaned_up else
+            {"outcome": "held", "held_reason": "runtime cleanup has not positively settled"}))
     if not cleaned_up:
         outcome, reason = "held", "runtime cleanup has not positively settled"
     elif verdict == "accepted":

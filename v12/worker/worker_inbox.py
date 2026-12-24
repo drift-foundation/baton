@@ -16,8 +16,14 @@ INSTRUCTIONS = ('Use python3 /opt/baton/worker_inbox.py --after SEQUENCE to fetc
                 'a candidate or verdict, check for newer entries with this fetch. Continue '
                 'from last_sequence until no entries are returned. The recorded cursor is '
                 'delivery evidence only; it does not imply comprehension or action. Notes '
-                'have no scheduling effect. '
+                'have no scheduling effect. Entries of kind mail.message are messages from another team about this '
+                'Job (cross-team mail), not owner guidance: handle them like any other entry. '
                 'Read standing owner rulings with python3 /opt/baton/worker_inbox.py --rulings. Apply active rulings; superseded rulings remain readable as history. If active rulings conflict without an explicit replacement, ask the owner before proceeding.')
+
+
+# The closed origins of a Work post entry: (its members, the entry kind it is delivered as).
+ORIGINS = {'work-thread': ({'kind', 'work_id', 'thread'}, 'main.ruling'),
+           'mail': ({'kind', 'work_id', 'thread', 'team', 'message_id'}, 'mail.message')}
 
 
 _channel = contextvars.ContextVar('worker_inbox_channel', default=None)
@@ -89,9 +95,11 @@ def _entries(command_root, binding, after):
             raise ValueError('invalid inbox entry')
         if 'origin' in entry:
             origin = entry['origin']
-            if (type(origin) is not dict or set(origin) != {'kind', 'work_id', 'thread'}
-                    or origin['kind'] != 'work-thread' or entry['kind'] != 'main.ruling'
-                    or any(type(origin[key]) is not str or not origin[key] for key in ('work_id', 'thread'))):
+            # An owner post on a Work thread is a ruling; 092 M3: a cross-team mail post is a message from
+            # another team (kind mail.message), never owner guidance.
+            shape = ORIGINS.get(origin.get('kind')) if type(origin) is dict else None
+            if (shape is None or set(origin) != shape[0] or entry['kind'] != shape[1]
+                    or any(type(origin[key]) is not str or not origin[key] for key in shape[0])):
                 raise ValueError('invalid inbox origin')
         yield entry
 
@@ -168,12 +176,16 @@ def fetch(after=0, *, command_root=None, event_root=None):
     return page
 
 
-def prompt():
+def prompt(conversation=False):
+    """The inbox addendum of a turn's prompt. CONVERSATION (092 M3): the turn's prompt already carries the Job's whole
+    mail conversation, so the phase-start page's mail.message entries are not repeated in it (they stay delivered)."""
     try:
         document = _read(roots()[0], '.inbox-start.json')
     except FileNotFoundError:
         document = None
     page = None if document is None else {key: document[key] for key in ('entries', 'last_sequence')}
+    if page is not None and conversation:
+        page['entries'] = [entry for entry in page['entries'] if entry.get('kind') != 'mail.message']
     return '\n\n' + INSTRUCTIONS + CATCHUP_INSTRUCTIONS + ('\nPhase-start inbox: ' + json.dumps(page) if page else '')
 
 

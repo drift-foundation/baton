@@ -36,12 +36,12 @@ def parser():
             one.add_argument("file", metavar="FILE", help="the template file (JSON, at most 64 KiB)")
         if verb == "show":
             one.add_argument("template", metavar="NAME/N", help="the template, e.g. implementation-review/4")
-        one.add_argument("--instance", required=False, metavar="I",
-                         help="the instance's instance.json" + (" (default: this command's own instance)"
-                                                                if verb == "add" else
-                                                                "; names it in the install command printed"
-                                                                if verb == "check" else
-                                                                "; adds the templates installed there"))
+        # 09K (owner 2026-12-23): every verb reads one instance -- installed, this command's own (the dispatcher
+        # hands it over, `command_errors.own_instance`); a release's command names it or is refused.
+        one.add_argument("--instance", required=True, metavar="I",
+                         help="the instance's instance.json (default: this command's own instance)" + (
+                             "" if verb == "add" else "; names it in the install command printed" if verb == "check"
+                             else "; adds the templates installed there"))
     return held
 
 
@@ -136,8 +136,7 @@ def cmd_check(args, stream):
 def cmd_add(args, stream):
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager import templates
-    from tools import instance as instances
-    selector = args.instance or instances.own_selector()
+    selector = args.instance
     instance, installed = _instance(selector)
     place = os.path.abspath(args.file)
     # READ ONCE: the bytes checked are the bytes installed.
@@ -170,11 +169,16 @@ def cmd_add(args, stream):
     return 0
 
 
-def cmd_list(args, stream):
+def listed(installed):
+    """THE TEMPLATES `template list` NAMES: (NAME/N, origin, the checked template) of each built-in, then of each
+    template INSTALLED in the instance (`templates.installed_templates`; 09J: `job load --template` takes one)."""
     from baton_v12.job_manager import templates
-    rows = [(name, "built-in", held) for name, held in sorted(templates.BUILTINS.items())]
-    if args.instance:
-        rows += [(name, "installed", held) for name, held in sorted(_instance(args.instance)[1].items())]
+    return ([(name, "built-in", held) for name, held in sorted(templates.BUILTINS.items())]
+            + [(name, "installed", held) for name, held in sorted(installed.items())])
+
+
+def cmd_list(args, stream):
+    rows = listed(_instance(args.instance)[1] if args.instance else {})
     for name, origin, held in rows:
         print(name + "  " + origin + "  " + held["digest"] + "  " + " -> ".join(
             one["id"] + " (" + one["role"] + ", " + one["kind"] + ")" for one in held["stages"]), file=stream)

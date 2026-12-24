@@ -293,7 +293,12 @@ def discard_resumed(store, custody, *, stage_id, attempt_id):
     based on (`review_cycles.abandoned_correction_of`) -- or, for a resume
     whose manager died before the attempt started (round 9), the committed
     never-started settlement that returned the line untouched
-    (`intake.unstarted_settlement_of`). Both, because the
+    (`intake.unstarted_settlement_of`). A review writes no line (owner ruling
+    2026-12-24: it resumes like any stage): for an attempt attached read-only
+    to a frozen checkpoint with no line writer (`session_continuity.reads_only`)
+    the proof is the abandonment's own discharged gate
+    (`intake.abandoned_gate_discharge_of`) and its ended attachment
+    (`review_cycles.end_discarded_review`). Both, because the
     successor this ending lets the sweep open is granted that line: an
     episode ended before the restore completed would open a writer over
     whatever the failed resume left. IT OPENS NOTHING: like
@@ -317,9 +322,12 @@ def discard_resumed(store, custody, *, stage_id, attempt_id):
     found, recorded = store.replay(operation_id, signature, kind=RESUME_DISCARD_KIND)
     if found:
         return recorded
-    if review_cycles.abandoned_correction_of(
-            custody, attempt_id=attempt_id, generation=assignment_of(custody, attempt_id)["generation"]) is None \
-            and intake.unstarted_settlement_of(custody, attempt_id=attempt_id) is None:
+    generation = assignment_of(custody, attempt_id)["generation"]
+    if review_cycles.abandoned_correction_of(custody, attempt_id=attempt_id, generation=generation) is None \
+            and intake.unstarted_settlement_of(custody, attempt_id=attempt_id) is None \
+            and not (session_continuity.reads_only(custody, attempt_id, generation)
+                     and intake.abandoned_gate_discharge_of(custody, attempt_id) is not None
+                     and review_cycles.review_for_attempt(custody, attempt_id=attempt_id, generation=generation)["state"] == "ended"):
         raise ContractRefusal(
             "refused", "precondition",
             f"attempt {name_value(attempt_id)}'s resume was discarded and its line is not yet "

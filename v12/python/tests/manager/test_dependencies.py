@@ -1038,10 +1038,9 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         "settle", "start",
         # 09I: 084C3/084D1 (DESIGN "Execution"): facts the Job owner reads from the Run's frozen records and hands
         # the Worker Manager, never state it carries. `stage_class` is the selected stage's frozen kind
-        # (`implementation_recovery.prepare`); `lane` the worker lane the attempt ran in, derived from that kind
-        # (`session_continuity.resumes`); `advancing` and `intermediate` that the writer's producer follows the
+        # (`implementation_recovery.prepare`); `advancing` and `intermediate` that the writer's producer follows the
         # line's current checkpoint and is not the delivering one (`review_cycles.grant_writer`).
-        "stage_class", "lane", "advancing", "intermediate",
+        "stage_class", "advancing", "intermediate",
     }
 
     # Names that are BOOKKEEPING whatever they are attached to. This is the
@@ -1148,6 +1147,9 @@ class NoPublicOperationTakesInternalState(unittest.TestCase):
         # given to read. Both are facts the caller supplies, not traversal bookkeeping.
         'durable',
         'row',
+        # `cutoff` is the caller's callable a verdict asks, once, for the mail acceptance cutoff it records in the
+        # verdict's own transaction (`review_cycles.record_verdict`): caller-supplied, like `validate` and `verifier`.
+        'cutoff',
     })
     OBSERVATION_OPERANDS = {("private_verifier.py:completed_failure", "seen"),
                             ("private_verifier.py:bind_failure", "seen")}

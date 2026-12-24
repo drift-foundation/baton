@@ -340,7 +340,7 @@ def discharge_review_gate(store, authority, selection, route, retention_policy_d
         attempt = prior['attempt_id']
         runtime = attempts.attempt_runtime_of(store, attempt)
         fixed = None if runtime is None else runtime['assignment']
-        if fixed is None or work['gate']['token'] != 'runtime-quiescence:' + str(fixed['generation']):
+        if not intake._holds_quiescence_gate(work, fixed):
             continue
         attachment = review_cycles.review_for_attempt(store, attempt_id=attempt, generation=fixed['generation'])
         if attachment is None:

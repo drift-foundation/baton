@@ -59,7 +59,7 @@ def selection_of(control, attempt):
     if held is None:
         return None
     from ..job_manager import native_handoffs
-    return dict(held, delivery=attribution.assigned(held["delivery"], native_handoffs.delivered_stage(control, attempt)))
+    return dict(held, delivery=attribution.assigned(held["delivery"], native_handoffs.delivered_selection(control, attempt)))
 
 
 def turn_attribution(selection, *, job, run):

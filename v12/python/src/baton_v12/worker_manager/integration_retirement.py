@@ -413,17 +413,7 @@ def _discharge(store, port, operands, operation, answer):
             _refuse("refused", "precondition", "integration never-started proof is absent", attempt_id)
     elif answer.get("state") != "absent":
         _refuse("refused", "precondition", "integration runtime absence is unproved", attempt_id)
-    expect = operands["assignment"]
-    gate = intake._quiescence_gate_token(expect)
-    evidence = {"kind": intake.RUNTIME_ABSENT, "runtime": runtime_id or "never-started:" + operands["attempt_id"]}
-    kind = KIND + ".discharge"
-    identity = operation["operation_id"] + ":discharge"
-    signature = manager_signature(kind, dict(operands, cleanup_operation=operation, gate=gate, evidence=evidence))
-    found, prior = store.replay(identity, signature, kind=kind)
-    if found:
-        return prior
-    intake._same_authority(port, expect, operands["attempt_id"])
-    receipt = port.satisfy_gate(expect["work_ref"]["work_id"], identity, gate, evidence)
-    if receipt["kind"] != intake.RUNTIME_ABSENT:
-        _refuse("integrity", "schema", "integration discharge answered another evidence kind", attempt_id)
-    return store.transact(identity, kind, signature, lambda _: dict(operands, gate=gate, evidence=evidence, authority_receipt=receipt))
+    return intake._carry_absence(store, port, attempt_id=attempt_id, expect=operands["assignment"],
+                                runtime=runtime_id or "never-started:" + operands["attempt_id"], kind=KIND + ".discharge",
+                                identity=operation["operation_id"] + ":discharge", operands=operands,
+                                signed={"cleanup_operation": operation})

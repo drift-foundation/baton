@@ -124,6 +124,10 @@ def _run(row, rest):
         _refuse("`" + said + "` needs the Job ID first: `" + said + " J ...` (a display ID such as 0AB, or the full "
                 "<8 hex>-W<n> identity). List Jobs with `" + cli_renames.spelled(["status", "--instance", "<instance.json>"]) + "`")
     item, rest = rest[0], rest[1:]
+    # 09K (owner 2026-12-23): every J verb runs on this command's own instance when none is named, resolved before
+    # the Job is looked up; a command with none of its own is refused by `_opened`, naming --instance.
+    from tools import job_finish
+    rest = job_finish.with_own_instance(rest, required=False)
     opened, selector = _opened(rest)
     if item_selector.looks_like_run(item) and selector is not None:
         owner = cli_renames._job_of_run(["--instance", selector["path"]], item)

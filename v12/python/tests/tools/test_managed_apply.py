@@ -349,6 +349,11 @@ class AnOrdinaryManagedIntegration(unittest.TestCase):
             if published is False:
                 self.assertIsNone(reconciliation.publication_of(deployment.integration, result_id, "apply"))
                 self.assertEqual(effects, [])
+        # PUBLISHED OR NOT, the Work is not left held by this attempt's runtime-quiescence gate: its own recovery
+        # carried it across (published), or the cancellation's settlement discharged it (nothing published).
+        from baton_v12.worker_manager import attempts as runtime_attempts, intake
+        fixed = runtime_attempts._fixed_assignment(runtime_attempts._require_attempt(held.control, attempt))
+        self.assertFalse(intake._holds_quiescence_gate(deployment.authority.project_work(fixed["work_ref"]["work_id"]), fixed))
         before = len(seen)
         report = sweep(held.job, held.composed, now=fixtures.NOW)
         self.assertEqual(cleaned(report), [])

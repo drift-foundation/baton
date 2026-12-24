@@ -11,12 +11,11 @@ derived from this one, so nothing is half loaded and an exact retry replays.
 """
 import hashlib
 import json
-from uuid import UUID
 
 from . import capture, discussion, job_archive, prerequisites, satisfied_elsewhere, tags
 from .catalog import _owner, _uuid
 from .errors import Refusal
-from .identity import check_text, check_timestamp, check_work_id, signature_of
+from .identity import check_text, check_timestamp, check_work_id, derived, signature_of
 
 SCHEMA = 'baton.v12.job-load/1'
 
@@ -25,12 +24,6 @@ def jobs_sha256(jobs):
     """THE digest of exported Job documents (06C review P): the load's request binding and its act sign this."""
     text = json.dumps(jobs, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
-
-
-def derived(operation_id, *parts):
-    """A stable UUIDv4-shaped operation id for one step of one load."""
-    digest = hashlib.sha256('\n'.join((operation_id,) + tuple(str(part) for part in parts)).encode()).digest()
-    return str(UUID(bytes=digest[:16], version=4))
 
 
 def stored_rationale(job):

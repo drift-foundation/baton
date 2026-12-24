@@ -161,9 +161,10 @@ class TheCommandIsBundledAndItsVocabularyIsItsOwn(WorkCommandCase):
         # repository, upgrade-runtime, bootstrap) under `instance`.
         # 04S S2 added the `account` noun (owner approval 2026-12-15).
         # 084A1 added the `template` noun (DESIGN SCH-1c, owner-approved 2026-12-21: `template add/check/list/show`).
+        # The `mail` noun added the team mailbox (set up, send, list and show messages to other teams).
         self.assertEqual(set(stack_command.COMMANDS) - {"tui", "snapshot", "upgrade", "catalog",
                                                         "scheduler", "instance", "admin", "attempt", "job", "run",
-                                                        "account", "template"},
+                                                        "account", "template", "mail"},
                          BEFORE - {"logs", "attempt-diagnostics", "record", "disposition",
                                    "start", "stop", "publish", "repository", "bootstrap"})
 

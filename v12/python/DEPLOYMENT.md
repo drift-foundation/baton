@@ -1266,6 +1266,30 @@ interactive login during the run, and confirm subsequent worker requests succeed
 No worker-image or provider-policy change is needed for the source-reader change;
 install the reviewed host runtime before selecting the new registry format.
 
+### One broker login per running worker (owner ruling 2026-12-24)
+
+A brokered login (`claude-oauth-broker`, `codex-oauth-broker`) is refreshed by the
+host broker when a delivery needs a fresher token, and a refresh revokes the
+access token delivered before it. So every delivery takes a lease in the login's
+account directory (`<source>.broker-leases`, beside the source, under its lock):
+the credential root the token went into and the token's expiry. While another
+holder's lease is live (its credential root still exists and its token has not
+expired), a delivery that would refresh the login waits, and its Job says
+`waits: login <account> is in use by attempt A` with the
+`account add` of another login. This holds across every instance that shares the
+broker root, and for judges and preparation children too. A crashed holder's lease
+ends at its token's own expiry (for Codex its JWT `exp`, not the broker's earlier
+eight-day refresh age). The lease file holds no secret; if it cannot be read the
+delivery says so. Remove it only once every attempt delivered from that login has
+ended: removing it forgets the live holders, and a refresh would then revoke their
+tokens.
+
+Give each worker that may run at the same time as another its own login:
+`account add claude-<label>` (it logs the new login in), then add the worker with
+`--account claude-<label>`. Several logins may belong to one subscription; usage
+limits belong to the subscription, not to the login. `pool check` lists workers
+that share a login as `SHARED LOGIN`.
+
 ### Removing the shared `/run/baton/credentials` staging
 
 **A deployment no longer stages credential material into a shared host

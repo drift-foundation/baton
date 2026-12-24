@@ -19,7 +19,7 @@ from ..contracts.errors import name_value, sample_of
 from . import (attempts, boundaries, custody, intake, manifests, output, schema,
                source_boundary, workspaces)
 from .attempts import assignment_of
-from .store import _recorded, manager_signature
+from .store import _recorded, manager_signature, replayed_as_signed
 
 __all__ = ["ABANDONED_CORRECTION", "ABANDONED_CORRECTION_SCHEMA",
            "ATTACH_KIND", "DISPOSITIONS", "GRANT_KIND", "LINE_HOME",
@@ -58,6 +58,8 @@ NO_CANDIDATE = ("unable", "plan-rejected", "cancelled")
 # journal shape -- which is exactly what the readers exist to stop.
 ATTACH_KIND = "review-line.attach-review"
 VERDICT_KIND = "review-line.verdict"
+# 09T: the cutoff a verdict's caller recorded in the verdict's own transaction (`record_verdict(cutoff=...)`).
+VERDICT_CUTOFF_KIND = "review-line.verdict-cutoff"
 # W124331: the writer grant's kind, named beside the other two for the reason
 # they are named -- the readers below cross-bind a materialized row against
 # the act that wrote it, and a consumer spelling this for itself would be
@@ -3739,8 +3741,15 @@ def record_response(store, *, attachment_id, disposition, response_digest,
     return store.transact(operation_id, RESPOND_KIND, signature, act)
 
 
-def record_verdict(store, *, attachment_id, disposition, profile, port):
-    """Bind one disposition to all immutable checkpoint and reviewer evidence."""
+def record_verdict(store, *, attachment_id, disposition, profile, port, cutoff=None):
+    """Bind one disposition to all immutable checkpoint and reviewer evidence.
+
+    09T: `cutoff`, when given, is called with no operand once, right BEFORE the verdict's transaction opens (DB-1:
+    it reads other stores under the caller's lock, which the caller holds through the commit), and its answer
+    (`_cutoff`: the caller's Authority position at the acceptance and whether it held a mailbox, 092 M3's mail
+    cutoff) is journalled IN that transaction as its own signed record, so the acceptance and its cutoff are one
+    durable fact (`verdict_cutoffs_for_attempt`). A replay, a historical re-entry and a recovery find the committed
+    verdict first and never ask again."""
     profile_name = _profile(profile, ("validate",))
     if disposition not in DISPOSITIONS:
         raise ContractRefusal("integrity", "schema",
@@ -3819,6 +3828,10 @@ def record_verdict(store, *, attachment_id, disposition, profile, port):
             or line["current_checkpoint_id"] != checkpoint["checkpoint_id"]:
         raise ContractRefusal("refused", "precondition",
                               "a verdict applies only to the active current review")
+    # 09T (DB-1): the cutoff is sampled BEFORE the transaction opens -- it reads other stores and may wait on the
+    # caller's lock, which the caller holds through this commit -- and only its answer enters the transaction.
+    sampled = None if cutoff is None else _cutoff(cutoff())
+
     def act(connection):
         _completed_review(store, attachment)
         current_attachment = _attachment(store, attachment_id)
@@ -3861,10 +3874,38 @@ def record_verdict(store, *, attachment_id, disposition, profile, port):
                 "INSERT INTO integration_eligibility (checkpoint_id, line_id, "
                 "verdict_id, eligible_at) VALUES (?, ?, ?, ?)",
                 (checkpoint["checkpoint_id"], line["line_id"], verdict_id, now))
+        if sampled is not None:
+            # 09T: THE CUTOFF IS JOURNALLED IN THIS VERY TRANSACTION, as its own signed record (a verdict's result
+            # stays exactly its signed operands), so the acceptance and its cutoff commit or vanish together.
+            marked = {"attachment_id": attachment_id, "verdict_id": verdict_id, "cutoff": sampled}
+            store._record(VERDICT_CUTOFF_KIND + ":" + attachment_id, VERDICT_CUTOFF_KIND,
+                          manager_signature(VERDICT_CUTOFF_KIND, marked), "committed", _recorded(marked), None)
         return dict(operands)
 
     return store.transact(operation_id,
                           "review-line.verdict", signature, act)
+
+
+def _cutoff(value):
+    """A verdict's cutoff: exactly {position: a whole number, mailbox: a boolean} (`record_verdict(cutoff=...)`)."""
+    if type(value) is not dict or set(value) != {"position", "mailbox"} or type(value["position"]) is not int \
+            or value["position"] < 0 or type(value["mailbox"]) is not bool:
+        raise ContractRefusal("integrity", "schema", "a verdict's cutoff is exactly a whole-number position and whether "
+                              "a mailbox was held")
+    return dict(value)
+
+
+def verdict_cutoffs_for_attempt(store, attempt_id):
+    """09T: the cutoff each committed verdict of review attempt `attempt_id` recorded in its own transaction
+    (`record_verdict(cutoff=...)`), of the proved verdicts `verdicts_for_attempt` answers; a verdict that recorded
+    none, or an attempt with no verdict, contributes nothing. Read from the committed act, never recomputed."""
+    found = []
+    for verdict in verdicts_for_attempt(store, attempt_id):
+        marked = replayed_as_signed(store, VERDICT_CUTOFF_KIND + ":" + verdict["attachment_id"], VERDICT_CUTOFF_KIND,
+                                    what="the verdict cutoff of attempt " + name_value(attempt_id))
+        if marked is not None and marked["verdict_id"] == verdict["verdict_id"]:
+            found.append(_cutoff(marked["cutoff"]))
+    return found
 
 
 def _restore_operation_id(kind, attempt_id, generation):
@@ -5754,11 +5795,38 @@ def hold_design_continuation(store, *, receipt):
 
 def end_retained_review(store, *, attempt_id):
     """Release only this stopped attachment; do not author a review verdict."""
+    return _end_review_without_verdict(store, attempt_id, "review-line.end-retained-review", lambda: (
+        intake.owner_start_cleanup_of(store, attempt_id=attempt_id) is not None, "review retirement requires committed Start custody"))
+
+
+def end_uncertain_review(store, *, attempt_id):
+    """09V: end the attachment of a review that ended UNCERTAIN, its uncertainty held for the owner: no verdict
+    is authored and the line returns to `review-ready` on the same checkpoint, exactly as `end_retained_review` leaves
+    it, so the owner's Start (another round, or a re-review of the candidate) proceeds from it. Authorized by the
+    committed finalization of the reviewer's exact assignment (`finalize_quiescent_assignment`)."""
+    return _end_review_without_verdict(store, attempt_id, "review-line.end-uncertain-review", lambda: (
+        attempts.finalization_record_of(store, attempt_id) is not None,
+        "an uncertain review's attachment ends after its assignment is finalized"))
+
+
+def end_discarded_review(store, *, attempt_id):
+    """Owner ruling 2026-12-24 (a review resumes like any stage): end the attachment of a review whose failed resume
+    this manager abandoned (`session_continuity.abandon`). No verdict is authored and the line returns to
+    `review-ready` on the same checkpoint, exactly as `end_retained_review` leaves it, so the one fresh successor
+    reviews that checkpoint. Authorized by the manager's abandonment record and the committed discharge of the gate
+    its fence installed (`intake.abandoned_gate_discharge_of`)."""
+    from . import session_continuity
+    return _end_review_without_verdict(store, attempt_id, "review-line.end-discarded-review", lambda: (
+        session_continuity.abandoned_of(store, attempt_id) is not None
+        and intake.abandoned_gate_discharge_of(store, attempt_id) is not None,
+        "a discarded review resume's attachment ends after its abandonment is discharged"))
+
+
+def _end_review_without_verdict(store, attempt_id, kind, authorized):
     fixed = attempts.assignment_of(store, attempt_id)
     attachment = review_for_attempt(store, attempt_id=attempt_id, generation=fixed["generation"])
     if attachment is None:
         return None
-    kind = "review-line.end-retained-review"
     operation = kind + ":" + attempt_id
     operands = {key: attachment[key] for key in ("attachment_id", "line_id", "checkpoint_id", "runtime_attempt_id", "assignment_generation")}
     signature = manager_signature(kind, operands)
@@ -5767,8 +5835,9 @@ def end_retained_review(store, *, attempt_id):
         return result
     if attachment["state"] == "ended":
         return None
-    if intake.owner_start_cleanup_of(store, attempt_id=attempt_id) is None:
-        raise ContractRefusal("refused", "precondition", "review retirement requires committed Start custody")
+    allowed, why = authorized()
+    if not allowed:
+        raise ContractRefusal("refused", "precondition", why)
     def act(connection):
         current = review_of(store, attachment["attachment_id"])
         line = line_of(store, attachment["line_id"])

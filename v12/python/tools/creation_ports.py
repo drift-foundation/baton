@@ -204,10 +204,10 @@ def infeasible_exits(pool, records, selector, *, tier=None):
         if provider is not None and provider not in serving:
             one_exit("Worker " + provider, pools.add_worker_words(lane, selector),
                      "add a " + provider + " worker for stage " + one["key"])
-        for each in serving if held_map is not None else ():
-            if model_catalog.serving_tier(held_map, each, at) is None:
-                one_exit("Tier " + each + " " + str(at), model_catalog.set_tier_argv(each, at, selector=selector),
-                         "map tier " + str(at) + " of " + each + " to a model@level (stack stopped)")
+        # The one reader of the entries a stage lacks (`cost_tier.unmapped_needs`), the reservation's too.
+        for each, at in cost_tier.unmapped_needs([one], workers, held_map, default) if held_map is not None else ():
+            one_exit("Tier " + each + " " + str(at), model_catalog.set_tier_argv(each, at, selector=selector),
+                     "map tier " + str(at) + " of " + each + " to a model@level (stack stopped)")
     if not found:
         one_exit("Worker", pools.add_worker_words(stage_roles.KIND_LANES[stage_roles.REVIEW], selector),
                  "add a worker independent of every producer (of another provider when diversity is required)")

@@ -26,7 +26,7 @@ CHECKPOINTS = (INTERMEDIATE, DELIVERING)
 INTERMEDIATE_REASON = "intermediate checkpoint"
 MAX_INSTRUCTIONS = 4096
 # THE MANUAL REPORT OPERATION'S OWN CONTRACT (`job_manager.research.TASK`): an internal operation is keyed by its own
-# identity, never by a stage's role word, and it carries no `stage` member.
+# identity, never by a stage's role word, and it carries no `stage` member (09Y: its selection is `operation`).
 REPORT_TASK_SCHEMA = "baton.v12.research-task/1"
 # A STAGE'S OUTPUT CAPS ARE THE SERVED MANIFEST'S OWN, whatever cap the Job was created with (07V): any positive JSON
 # integer, held here only to its type.
@@ -52,6 +52,31 @@ def is_stage_key(value):
     return is_slug(value)
 
 
+# 09Y (owner ruling 2026-12-24): THE MANUAL REPORT OPERATION'S SELECTION. The operation carries no `stage` member, but
+# it runs the tier map's entry for its worker's provider at the Job's tier, delivered as the assignment context's
+# `operation` member: these members, each by the stage member's own rule (`_selection_members`).
+OPERATION_MEMBERS = ("tier", "provider", "model", "level", "reported_identity")
+
+
+def _selection_members(member):
+    """The selection members of a `stage` or `operation` member: each provider text by the provider selection's own
+    text rule (so any value a selection admits is admitted here), the tier a non-negative integer."""
+    for name in ("provider", "model", "level", "reported_identity"):
+        if member[name] is not None:
+            _text(member[name], "the assignment's " + name)
+    if member["tier"] is not None and (type(member["tier"]) is not int or member["tier"] < 0):
+        raise PolicyRefusal("the assignment's tier is a non-negative integer")
+
+
+def check_operation(operation):
+    """The one validator of an `operation` member: exactly `OPERATION_MEMBERS`. Answers it or raises
+    `PolicyRefusal`."""
+    if type(operation) is not dict or set(operation) != set(OPERATION_MEMBERS):
+        raise PolicyRefusal("the assignment's operation is exactly " + ", ".join(OPERATION_MEMBERS))
+    _selection_members(operation)
+    return operation
+
+
 def check_stage(stage):
     """The one validator of a `stage` member: exactly `STAGE_MEMBERS`, each member's own rule. Answers the member or
     raises `PolicyRefusal` naming the member at fault."""
@@ -69,13 +94,7 @@ def check_stage(stage):
     if stage["instructions"] is not None and (type(stage["instructions"]) is not str or not stage["instructions"]
                                               or len(stage["instructions"].encode("utf-8")) > MAX_INSTRUCTIONS):
         raise PolicyRefusal(f"the stage's instructions are non-empty text of at most {MAX_INSTRUCTIONS} bytes")
-    # THE SELECTION MEMBERS FOLLOW THE PROVIDER SELECTION'S OWN TEXT RULE, so any value a selection admits is
-    # admitted here.
-    for member in ("provider", "model", "level", "reported_identity"):
-        if stage[member] is not None:
-            _text(stage[member], "the assignment's " + member)
-    if stage["tier"] is not None and (type(stage["tier"]) is not int or stage["tier"] < 0):
-        raise PolicyRefusal("the assignment's tier is a non-negative integer")
+    _selection_members(stage)
     produces = stage["produces"]
     if type(produces) is not list or not produces or any(
             type(one) is not dict or set(one) != {"output", "max_bytes"} or type(one["output"]) is not str

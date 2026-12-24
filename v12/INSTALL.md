@@ -385,9 +385,16 @@ strongest pairing and is preferred (required only with `job schedule
 --provider-diversity required`), so the example adds a Claude and a Codex
 worker: register both accounts first (`claude-team` and `codex-team`, as above).
 A Job keeps the worker that holds its context and waits for it while that worker
-is busy with another Job, so add several workers per account (three or four per
-subscription is a good start; they share the one login) to keep those waits
-short; the subscription's limits and the host set the ceiling. The first worker names the
+is busy with another Job, so add several workers per subscription (three or four
+is a good start) to keep those waits short; the subscription's limits and the
+host set the ceiling. Give each worker its own broker login (owner ruling
+2026-12-24): a broker refresh for one worker revokes the token another worker
+holds on the same login, so a worker whose delivery needs a refresh waits while another holds that login (the
+waiting Job says `waits: login ... is in use by attempt A`, and `pool check` lists
+them as `SHARED LOGIN`). Several logins may belong to one subscription, and usage
+limits belong to the subscription, not to the login. For each worker run
+`account add claude-<label>` (it logs the new login in) and add the worker with
+`--account claude-<label>`. The first worker names the
 image state, the worker network, the workspace group and the instance's default
 verification command; later workers inherit them. Each worker is applied on its own by the
 bootstrap repeat; no role or number of workers is required per account.
@@ -396,18 +403,20 @@ review worker: Runs cannot complete review"):
 
 ```sh
 "$baton" pool add-worker claude-team-impl --instance "$selector" --request-id "$(uuidgen)" \
-  --role implementation --account claude-team --model claude-opus-5-5 --reasoning-level medium --reported-identity claude-opus-5-5 \
+  --role implementation --account claude-team \
   --template implementation-review/4 --images "$image_state" \
   --network baton-workers --workspace-group baton-workspace --verification 'sh tests/verify.sh'
 "$baton" pool add-worker codex-team-review --instance "$selector" --request-id "$(uuidgen)" \
-  --role review --account codex-team --model gpt-6.3-astra --reasoning-level medium --reported-identity gpt-6.3-astra \
+  --role review --account codex-team \
   --template implementation-review/4
 "$baton" pool check --instance "$selector"
 ```
 
-Every worker names its model, its reasoning level and its reported identity; a
-worker is a `model@level` pair and a worker without `--reasoning-level` is
-refused (there is no default level). Every worker also names the job template it
+A worker is a provider account in an image and names no model: the instance's
+tier map (below) chooses the `model@level` each assignment runs, and the identity
+its provider reports. `pool add-worker` and `pool compose-worker` refuse
+`--model`, `--requested-model`, `--reasoning-level` and `--reported-identity`,
+naming `pool models` and `pool set-tier` instead. Every worker names the job template it
 is composed for, `--template implementation-review/4` for this release's Runs:
 there is no default template either, and `job create` refuses a template that
 no implementation and review worker of the pool was composed for. Each refusal names its fix; a serving
@@ -421,14 +430,14 @@ instance refuses with `instance stop`.
   when asked. `pool check` asks whether the pool and the tier map can run every
   stage of every installed template.
 
-- **`--reported-identity`** is the model name the provider reports for
-  `--model`. For both providers it is normally the `--model` value itself, as
-  above. It is not checked when the worker is added. A Claude worker's identity
-  is compared with the model Claude Code reports on every turn of each Run: a
-  different name records that Run's model attribution as `conflicting`, and the
-  fix is to remove the worker and add it again with the reported name. Codex
-  reports no model per turn, so a Codex worker's identity is recorded as
-  configured.
+- **The reported identity** of a tier-map entry (`pool set-tier ...
+  --reported-identity`, below) is the model name the provider reports for the
+  entry's model; for both providers it is normally the model itself. It is not
+  checked when the entry is set. On a Claude assignment it is compared with the
+  model Claude Code reports on every turn: a different name records that Run's
+  model attribution as `conflicting`, and the fix is to set the entry again with
+  the reported name. Codex reports no model per turn, so a Codex assignment's
+  identity is recorded as configured.
 - **`--verification`** here takes the whole command as one string, split like a
   shell line: the first worker's seeds the instance's default, the command every
   Job's candidate is verified with unless the Job names its own. For a repository with no tests
@@ -512,9 +521,8 @@ replaces an entry, `"$baton" pool set-tier claude 2 --remove --instance
 "$selector"` removes one, and `"$baton" pool set-tier --instance "$selector"`
 prints the map.
 
-This catalog rule is for workers, not the tier map above: the model a worker
-names with `pool add-worker --model` must be in the release's model catalog,
-which gives its vendor and family. For a model it does not know, write the instance's own
+The release's model catalog gives a mapped model's vendor and family (a hint;
+it never limits what you map). For a model it does not know, write the instance's own
 overlay `<instance>/config/model-catalog.json` (never edit `distro/`):
 
 ```json
@@ -526,8 +534,7 @@ This entry is for a Codex worker: `vendor` must be the release's vendor for
 the worker's provider (`codex` is `openai`, `claude` is `anthropic`); the
 overlay cannot change a vendor and may not carry `providers`. Its entries
 override or extend the release catalog by pattern (family, model,
-`fitted_for`, new models); a `"tier"` in one is not read. Then rerun
-`pool add-worker`; for workers already configured, run
+`fitted_for`, new models); a `"tier"` in one is not read. Then run
 `baton-v12-stack pool refresh --instance I` and restart the stack.
 
 ## A team's own worker image (toolchain)
@@ -742,10 +749,9 @@ done
 [ -n "$rebuilt" ] && "$baton" pool check --instance "$selector"
 ```
 
-A worker composed before reasoning levels existed is refused naming
-`--reasoning-level`; rebuild it with that flag added (`pool add-worker W ...
---template implementation-review/4 --reasoning-level <level>`) and paste the
-block again.
+A model and reasoning level a worker recorded under an earlier release stay
+readable. Once the tier map is set it names each assignment's model@level; only
+a pool with no tier map still runs the worker's recorded one.
 
 ## Register the project and create the first Run
 
@@ -877,9 +883,25 @@ the Runs and evidence the export does not carry. Then, with `baton` and
 see "The team name" above; it refuses while the old instance runs):
 
 ```sh
-"$baton" job load --instance "$selector" --input "$HOME/jobs-export.json" --request-id "$(uuidgen)"
+"$baton" job load --instance "$selector" --input "$HOME/jobs-export.json" --request-id "$(uuidgen)" \
+  --template implementation-review/4
 "$baton" status --instance "$selector"
 ```
+
+There is no default template. A Job that never had a Run is exported with none;
+a closed one needs none (it never runs again), but an open one does: `--template`
+names the template every such open Job runs next (one `template list --instance
+"$selector"` names; install a team template with `template add` first). The
+export's printed next step shows `--template` when the file has such a Job; without
+it the load is refused, naming those Jobs and `--template`. A Job whose entry names
+a template keeps its own.
+
+If your old instance's release left integrated Jobs open -- its `status` still
+shows a Job open after `job record-integration` recorded its commit -- the export
+writes such a Job open and the load parks it. After the load, run `"$baton" job
+finish J --commit <sha>` on the new instance for each of them (`<sha>` is the
+commit its integration recorded). Where integration closes the Job, nothing
+extra is needed.
 
 Every Job keeps its Job ID (`0AB`) and full ID, title, objective, tier, kind,
 labels, tags, prerequisites and threads with their authors and times. A closed

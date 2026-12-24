@@ -43,6 +43,7 @@ MODULES = {
  'publication_decision': (['manager'], []),
  'account_command': (['account'], []),
  'template_command': (['template'], []),
+ 'mail_command': (['mail'], []),
 }
 
 

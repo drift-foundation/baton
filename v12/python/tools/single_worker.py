@@ -1512,8 +1512,11 @@ class _SingleWorker:
                  workload_document_name=None,
                  execution_context=None, job_task=None, activity=None,
                  permission_policy=None,
-                 lifetime_policy=None, worker_id=None):
+                 lifetime_policy=None, worker_id=None, sessions=None):
         self.given = given
+        # Job 05K: WHO DECIDES THIS WORKER'S SESSION RESUME -- its stage composition, or for a worker with none
+        # (a MANUAL operation) the same decision on its own (`worker_operations`).
+        self.sessions = stage if sessions is None else sessions
         self.worker_id = worker_id or getattr(stage, "worker_id", None)
         # W285464: THE PREPARATION OWNERSHIPS THIS COMPOSITION HOLDS, per attempt.
         # The capability lives for as long as this manager composition does, which is
@@ -2086,8 +2089,8 @@ class _SingleWorker:
     def _resume_document(self, stage, *, compose=True):
         """Job 05K: the best-effort resume decision beside the task, or `None`.
 
-        Asked only of a provider-policy implementation or design worker that
-        serves no legacy provider context. The first composition has the stage
+        Asked of every provider-policy worker that serves no legacy provider
+        context: every stage resumes its own session (owner ruling 2026-12-24). The first composition has the stage
         owner journal the decision under the attempt; every later read
         (restart proof, preparation record) replays only the recorded
         decision, so an input root frozen before 05K -- which has none -- is
@@ -2097,7 +2100,7 @@ class _SingleWorker:
             return None
         from baton_v12.worker_manager import session_continuity
         if compose:
-            composer = getattr(self.stage, "resume_document_for", None)
+            composer = getattr(self.sessions, "resume_document_for", None)
             if composer is None:
                 return None
             # The decision is journalled (once) here and read back below, so
@@ -2203,6 +2206,18 @@ class _SingleWorker:
         byte for byte what it always was.
         """
         owner = getattr(self, "stage", None)
+        if stage is not None and owner is None and manual_phase(self.job_task, stage) is not None:
+            # 09Y (owner rule 2026-12-24, no special roles for stages): A MANUAL REPORT has no stage owner; its context
+            # is composed by the stage's composer and journalled by the stage's delivery journal
+            # (`native_handoffs.journalled_context`), so attribution reads it as a stage's.
+            from baton_v12.job_manager import native_handoffs
+            compose = getattr(self.job_task, "assignment_context", None)
+            if compose is None:
+                return None
+            given = self._given_for(stage)
+            return native_handoffs.journalled_context(self.control, stage.get("attempt_id"), lambda: compose(
+                stage, role=given.get("launch_role"), control=self.control, given=given,
+                outputs=self._for_job(stage)[0]["outputs"]))
         if stage is None or owner is None:
             return None
         compose = getattr(owner, "handoff_document_for", None)
@@ -3593,7 +3608,10 @@ class _SingleWorker:
         raises the ordinary `account_pause.Held` when the delivery waits. Any
         other provider is used as it is."""
         bound = getattr(self.credential_provider, "for_attempt", None)
-        return self.credential_provider if bound is None else bound(attempt_id)
+        # Owner ruling 2026-12-24: named with the credential root it delivers into, so a lease this attempt left
+        # behind (a crash between materialization and its runtime start) never blocks its own retry.
+        holder = self.credential_home.volatile_root(attempt_id) if getattr(self, "credential_home", None) is not None else None
+        return self.credential_provider if bound is None else bound(attempt_id, holder=holder)
 
     def _recovered(self, attempt_id, state, roots, launched=None, *,
                    seconds=None):
@@ -4458,6 +4476,12 @@ class _SingleWorker:
                 enforcement = failed
             state = attempt_runtime_of(self.control, attempt_id)
         answered = self._refreshed_runtime(attempt_id, state)
+        if enforce:
+            # 09S: A LAUNCH THE WORKER REFUSED OVER THE MAIL BOUND is held by the stage owner (`mail_refusal`), from
+            # this attempt's own exchange observation, on the serving read that already follows a faulted worker.
+            refused = getattr(getattr(self, "stage", None), "mail_refusal", None)
+            if refused is not None:
+                refused(stage, self.observed_exchange(stage))
         if enforcement is not None:
             raise enforcement
         return answered
@@ -4862,7 +4886,7 @@ class _SingleWorker:
         self._credential_converged(stage["attempt_id"])
         return settled
 
-    def clean_up_cancelled(self, stage, *, reason):
+    def clean_up_cancelled(self, stage, *, reason, keep_gate=None):
         """06A (owner rule, review r1): A FENCED ATTEMPT'S CLEANUP FOLLOWS DOCKER'S ANSWER.
 
         Asked on every tick until it answers `released`, whatever was recorded
@@ -5021,6 +5045,22 @@ class _SingleWorker:
         held = token()
         if held and not held["returned"]:
             return answer("pending", f"its workspace token generation {held['generation']} is not given back yet")
+        # 09S: THE CANCELLATION'S FENCE INSTALLED `runtime-quiescence` and an attempt that never reached its ending
+        # (a worker that faulted -- a launch refused over the mail bound, say) has no ending to carry its absence
+        # proof across. Its runtime is now positively gone and its custody settled by the owner settlement above, so
+        # that settlement's proof is carried here (`discharge_settled_quiescence_gate`), while the Work is held by
+        # exactly this attempt's gate; `job replace-run` is then admitted as for any cancelled Run. KEEP_GATE, asked
+        # only now (the runtime is gone), is the caller's own answer that the gate is still another owner's: a managed
+        # apply whose target carries its publication is concluded by its own recovery (06A H3), whose fenced hand-off
+        # needs the original gate.
+        fixed = current["assignment"]
+        if (fixed is not None and current["runtime_id"] is not None and current["execution_runtime"] == "destroyed"
+                and not (keep_gate is not None and keep_gate()) and intake._holds_quiescence_gate(self.port.project_work(fixed["work_ref"]["work_id"]), fixed)):
+            try:
+                if intake.discharge_settled_quiescence_gate(self.control, self.port, attempt_id=attempt_id) is not None:
+                    acted.append("gate-discharged")
+            except ContractRefusal as refused:
+                return answer("pending", f"its runtime-quiescence gate is not discharged yet ({refused})")
         return answer("released", acted=bool(acted))
 
     def _removed_cancelled(self, stage, attempt_id, adapter):
@@ -6204,11 +6244,12 @@ class _Operations(ManagerOperations):
         """Work 030: the composed worker's own unstarted settlement."""
         return self._worker.settle_unstarted_attempt(stage)
 
-    def clean_up_cancelled(self, stage, job=None, *, reason, release_held=False):
+    def clean_up_cancelled(self, stage, job=None, *, reason, release_held=False, keep_gate=None):
         """06A: the composed worker's own Docker-driven cleanup of a fenced attempt.
-        `release_held` is for a managed apply held for inspection; an ordinary worker holds none."""
+        `release_held` is for a managed apply held for inspection; an ordinary worker holds none. `keep_gate` is the
+        managed apply's own question whether its recovery still needs the runtime-quiescence gate."""
         del job, release_held
-        return self._worker.clean_up_cancelled(stage, reason=reason)
+        return self._worker.clean_up_cancelled(stage, reason=reason, keep_gate=keep_gate)
 
     def abandon_attempt(self, *, attempt_id, reason, stage, seconds=None,
                         reclaim=None):
@@ -6546,6 +6587,18 @@ def job_task_reader(job_store):
     from baton_v12.job_manager import manual, research
     reader.research_decision = lambda job_id, frozen, cause: research.owner_disposition(job_store, job_id, frozen, cause)
     reader.research = lambda job_id: manual.phase_for_execution(job_store, job_id)
+    # 09Y (owner rule 2026-12-24, no special roles for stages): the MANUAL report's assignment context, composed by
+    # the template stage's own composer (`native_handoffs.assignment_context`) from the selection the stage's own
+    # reader names (`stage_execution.assignment_selection`); the operation differs only by its frozen key. A MANUAL
+    # report Job is never handoff-capable, so no Authority is read.
+    def assignment_context(stage, *, role, control, given, outputs):
+        from baton_v12.job_manager import native_handoffs
+        from tools import stage_execution
+        return native_handoffs.assignment_context(
+            job_store, control, None, role=role, job_id=stage["job_id"], stage_id=stage["stage_id"],
+            stage_key=stage.get("kind"), episode=stage["episode"], outputs=outputs,
+            selection=stage_execution.assignment_selection(job_store, stage.get("attempt_id"), given))
+    reader.assignment_context = assignment_context
     from baton_v12.job_manager import scheduler
     reader.stage_record = lambda stage: scheduler.stage_record(job_store, stage)
     reader.delivering = lambda stage: scheduler.delivers(job_store, stage)
@@ -7125,8 +7178,13 @@ def worker_operations(given, control_store, authority, provider, *,
                       workload_document_name=None,
                       execution_context=None, job_task=None, activity=None,
                       permission_policy=None,
-                      lifetime_policy=None, worker_id=None, works=None):
+                      lifetime_policy=None, worker_id=None, works=None, sessions=None):
     """The half that needs an Authority, over one the CALLER owns.
+
+    `sessions` decides a provider-session resume for a worker that has no stage
+    composition (a MANUAL operation's): every stage, an operation by its frozen
+    stage key, takes the one decision path (owner ruling 2026-12-24). It
+    defaults to `stage`.
 
     `works` is the Works this worker is composed to serve, when its composer
     knows them better than the installed manifest does (W386365): a pool whose
@@ -7178,7 +7236,7 @@ def worker_operations(given, control_store, authority, provider, *,
         runtime, control_store, port, credential_provider=provider,
         engine_run=effective_engine_run(engine_run), session=session,
         clock=clock,
-        checkpoint=checkpoint, stage=stage, worker_id=worker_id,
+        checkpoint=checkpoint, stage=stage, worker_id=worker_id, sessions=sessions,
         judgment_document=judgment_document,
         workload_document_name=workload_document_name,
         execution_context=execution_context, job_task=job_task,

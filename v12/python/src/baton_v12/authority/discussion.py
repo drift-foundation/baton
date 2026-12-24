@@ -112,6 +112,23 @@ def post(core, owner, *, work, thread, body, operation_id, recorded=None):
         act, at=now)
 
 
+def work_of_thread(core, thread):
+    """092 M2: the Works holding the thread `thread`, newest first (by opening), as canonical Work IDs. READ-ONLY:
+    one query on `work_thread`. Cross-team mail keys a conversation by its thread name, so this is how a message
+    finds the Job holding its thread, open or closed, wherever that Job was recorded (export and load keep it)."""
+    named = _thread_name(thread)
+
+    def read():
+        held = core._store.get(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='work_thread'")
+        if held is None:
+            return []
+        return [row["work_id"] for row in core._store.all(
+            "SELECT work_id FROM work_thread WHERE thread=? ORDER BY opened_at DESC, rowid DESC", named)]
+
+    return core._store.read_snapshot(read)
+
+
 def discussion(core, work, thread=None):
     """Every thread and post of one Work, in publication order. READ-ONLY.
 

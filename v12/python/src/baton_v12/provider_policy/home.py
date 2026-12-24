@@ -19,7 +19,10 @@ def _parts(path):
     return parts
 
 
-def _open_home(path):
+def private_directory(path):
+    """THE OWNED-PATH CHECK (Job 09M names it for every host caller; the worker images copy this package, so it stays
+    here): `path` is an absolute canonical directory, walked from `/` without following any link, owned by this user
+    with mode exactly 0700. Returns a held read descriptor of it (the caller closes it); a PolicyRefusal otherwise."""
     if not os.path.isabs(path) or os.path.normpath(path) != path:
         raise PolicyRefusal("provider home must be absolute and canonical")
     fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
@@ -41,7 +44,7 @@ def _open_home(path):
 
 
 def checked_home(path):
-    fd = _open_home(path)
+    fd = private_directory(path)
     os.close(fd)
     return path
 
@@ -125,7 +128,7 @@ def credential_state(path, credential_path):
     parts = _parts(credential_path)
     if _overlap(credential_path, CREDENTIAL_STATE):
         raise PolicyRefusal("credential collides with lifecycle metadata")
-    fd = _open_home(path)
+    fd = private_directory(path)
     try:
         return _state(fd, parts)
     finally:
@@ -156,7 +159,7 @@ def mountpoint(path, credential_path, delivered, *, reconcile=False):
     stale secrets being exposed if a mount is absent. Provider state stays put.
     """
     parts = _parts(credential_path)
-    fd = _open_home(path)
+    fd = private_directory(path)
     try:
         parent = _parent(fd, parts, create=reconcile)
         try:
@@ -261,7 +264,7 @@ def prepare(path, *, credential_path, delivered, mode, managed=(), provider_path
                 or any(_overlap(name, other) for other in [credential_path, CREDENTIAL_STATE, *provider_paths, *names])):
             raise PolicyRefusal("managed entry digest or ownership conflicts")
         names.append(name)
-    fd = _open_home(path)
+    fd = private_directory(path)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         seeded = _state(fd, parts) if mode in ("seeded-retained", "seeded-refreshed") else None

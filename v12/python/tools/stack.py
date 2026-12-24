@@ -877,23 +877,31 @@ def _start_admitted(root, settings, environ, *, stream, ready_seconds, sleep,
     return 0
 
 
+def _job_presence(document):
+    """07Z: (Jobs not archived, Jobs archived) of a status document's Job rows (`job_rows`, one per Job, never Runs),
+    or None when it carries none. 09K: `start` and `status` count with it. (Review r2: a Job row says archived=False;
+    whether a Job is archived is the document's `works`/`work_archives`.)"""
+    from baton_v12.job_manager import job_archive
+    rows = document.get("job_rows")
+    if type(rows) is not list:
+        return None
+    gone = job_archive._archived_works(document)
+    archived = sum(1 for row in rows if type(row) is dict and (row.get("archived") or row.get("work_id") in gone))
+    return len(rows) - archived, archived
+
+
 def _started(root, selector, stream):
     """07Z: THE ONE closing summary of every successful start, a repeated one too: what is TRUE -- this start
     submitted nothing, and how many Jobs (`job_rows`, never Runs; archived ones apart) the published snapshot
     holds; the instance as the operator named it, never its resolved directory."""
     print(("instance: " + str(selector)) if selector else ("state root: " + str(root)), file=stream)
-    from baton_v12.job_manager import job_archive
     published = snapshot(root, time.time())
-    document = published.get("document") or {}
-    rows = document.get("job_rows")
-    if type(rows) is not list:
+    presence = _job_presence(published.get("document") or {})
+    if presence is None:
         held = "Jobs present: " + (published["state"] if published["state"] in ("absent", "unreadable") else "unknown "
                                    "(this snapshot carries no Job rows)")
     else:
-        # (review r2: a Job row says archived=False; whether a Job is archived is the snapshot's `works`/`work_archives`)
-        gone = job_archive._archived_works(document)
-        archived = sum(1 for row in rows if type(row) is dict and (row.get("archived") or row.get("work_id") in gone))
-        count = len(rows) - archived
+        count, archived = presence
         held = "%d Job%s present" % (count, "" if count == 1 else "s") + (" (%d archived)" % archived if archived else "")
     print("this start submitted no Job; " + held, file=stream)
 
@@ -1246,8 +1254,15 @@ def _jobs(answer):
     """
     if answer["state"] in ("absent", "unreadable"):
         return {"state": answer["state"], "detail": answer.get("detail")}
-    listed = answer["document"].get("jobs") or []
-    return {"state": "observed", "count": len(listed),
+    # 09K (PushCoin): Jobs, never Runs -- 110 parked Jobs with no Run are 110 observed -- shown under the
+    # document's own visibility filter; a document with no Job rows counts its Runs, as before.
+    document = answer["document"]
+    presence = _job_presence(document)
+    if presence is None:
+        count = len(document.get("jobs") or [])
+    else:
+        count = {"archived": presence[1], "all": sum(presence)}.get(document.get("archive_filter"), presence[0])
+    return {"state": "observed", "count": count,
             "canonical": answer["canonical"]}
 
 
@@ -1278,10 +1293,11 @@ def _print_job_outcomes(published, stream):
     unattached = job_observation.temp_space_unattached_lines(published["document"]) + job_observation.temp_space_unstarted_lines(published["document"])
     for line in unattached:
         print("  " + line, file=stream)
-    # 07D: an open Job whose host Runs all ended has no Run row; it is listed by its own (PARKED) row.
+    # 07D: an open Job whose host Runs all ended has no Run row; it is listed by its own (PARKED) row. 09K (PushCoin):
+    # and so is every other Job with no Run row -- a parked Job that never had a Run (`job load` makes them), a
+    # nomination not yet admitted -- exactly the rows the monitor and the TUI list (`work_views.backlog`).
     from baton_v12.job_manager import work_views
-    ended = job_archive.host_ended_open_jobs(published["document"])
-    parked = [work for work in work_views.backlog(published["document"]) if work.get("work_id") in ended]
+    parked = work_views.backlog(published["document"])
     for work in parked:
         seen = work_views.view(published["document"], work)
         print("Job " + (seen["work_display"] + " " if seen.get("work_display") else "") + seen["job_name"] + " | "
@@ -2322,6 +2338,40 @@ def _refused_with_exits(refusal, stream):
     command_errors.print_exits(refusal, sys.stderr if command_errors.active() else stream)
 
 
+# 09K (owner 2026-12-23, PushCoin): the verbs that read one instance's Jobs; none ever reads a root it was not given.
+READERS = ("status", "monitor", "tui")
+
+
+# 09K (review r2): the verbs a NEW runtime runs on an instance it is not yet installed in: their remedy is this same
+# command naming the instance, never the instance's own (older) command.
+INSTALLING = ("upgrade", "upgrade-runtime")
+
+
+def own_instance(verb, environ, operands=(), stream=None):
+    """09K (owner 2026-12-23): a stack verb that reached its parser with neither --instance nor --root -- the dispatcher
+    had no own instance to hand it (`command_line.OWN`; never resolved here). A source run of a lifecycle verb uses the
+    source state root (`state_root`), and a source reader (`READERS`) the BATON_V12_STACK_ROOT the operator exported,
+    which it says it reads (STREAM): None. Otherwise refused; the exit is the same command, every operand kept, run by
+    the instance's OWN command (`instance.own_argv`: `verify` refuses any other executable) -- or, for `INSTALLING`,
+    by this command naming the instance -- the instance a placeholder."""
+    from baton_v12 import exits
+    from tools import cli_renames, instance, stack_command
+    if not stack_command.frozen() and (environ.get(ROOT_ENV) or verb not in READERS):
+        if verb in READERS:
+            print("state root: " + environ[ROOT_ENV] + " (" + ROOT_ENV + "; no --instance named)", file=stream or sys.stderr)
+        return None
+    # The parser's word for `admin run-store` is its former top-level spelling, which the installed spelling respells.
+    words = [{"run-store": "job-store"}.get(verb, verb), *operands]
+    if verb in INSTALLING:
+        spoken = command_errors.selecting(cli_renames.spoken_by({"cli_spelling": cli_renames.SPELLING}, words), "<instance.json>")
+        argv, fill, by = command_errors.installed_argv(spoken), "<instance.json>", "this command, naming the instance"
+    else:
+        argv, fill, by = instance.own_argv(instance.layout("<instance>"), words), "<instance>", "the instance's own command"
+    raise exits.attach(StackRefusal(
+        instance.NO_OWN.rstrip(".") + "; `" + verb + "` reads no other state root: run it with " + by + ", "
+        + shlex.join(argv)), [exits.exit("run it on the instance", argv, "run " + verb + " with " + by, fill=[fill])])
+
+
 def admin_main(argv, *, prog=None, verb, stream=None, environ=None):
     """`admin run-store|authority-store` (01L S6a; formerly top-level
     `job-store` / `authority-store`). `--instance`/`--root` may precede the step."""
@@ -2330,15 +2380,17 @@ def admin_main(argv, *, prog=None, verb, stream=None, environ=None):
     return main(head + [verb] + operands, stream=sys.stdout if stream is None else stream, environ=environ, prog=prefix)
 
 
-def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
+def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched=True):
     parser = command_errors.ArgumentParser(
         prog=prog, description="Lifecycle for the persistent v12 stack.")
     parser.add_argument("--instance", default=None,
                         help="the instance.json a bootstrap emitted; it names "
-                             "the destination and every path is derived from it")
+                             "the destination and every path is derived from it "
+                             "(default: this command's own instance)")
+    parser.root_selects = True  # 09K: --root is this parser's alternative to --instance (`command_errors.own_instance`)
     parser.add_argument("--root", default=None,
-                        help="the external state root; defaults to "
-                             + ROOT_ENV + " or the XDG state directory")
+                        help="an external state root instead of an instance; a source run "
+                             "without either reads " + ROOT_ENV + " (start and stop: else the XDG state directory)")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("start", "stop", "publish"):
         commands.add_parser(name)
@@ -2406,9 +2458,18 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
         project_views.arguments(surface)
         job_archive.arguments(surface)
     from tools import cli_help
-    cli_help.inherited_options(parser)
+    # 09K (PushCoin): DISPATCHED, the installed command takes the selection after the verb (`_stack`, `selection`);
+    # this module's own run (`__main__`, the source recipes) takes it before.
+    cli_help.inherited_options(parser, after_verb=dispatched)
     taken = parser.parse_args(argv)
     environ = os.environ if environ is None else environ
+    if not taken.instance and not taken.root:
+        try:
+            words = list(sys.argv[1:] if argv is None else argv)
+            taken.instance = own_instance(taken.command, environ, words[words.index(taken.command) + 1:], sys.stderr)
+        except StackRefusal as refusal:
+            _refused_with_exits(refusal, stream)
+            return 2
     if taken.command in ("snapshot", "upgrade"):
         from tools import instance_maintenance as maintenance
         from tools import instance as instances, runtime_upgrade
@@ -2553,4 +2614,4 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack"):
 
 
 if __name__ == "__main__":                                  # pragma: no cover
-    raise SystemExit(main())
+    raise SystemExit(main(dispatched=False))

@@ -25,6 +25,16 @@ def replace_run(job, run, selector, *, request, reason, tier=None):
             "--reason", reason, *(["--tier", tier] if tier is not None else [])]
 
 
+def cancel_run(job, run, selector, *, reason):
+    """`job cancel J --run R`: cancel exactly Run `run` of Job `job` (never "the current Run")."""
+    return ["job", "cancel", job, "--run", run, "--instance", selector, "--reason", reason]
+
+
+def candidate(job, selector, *, diff, draft=False):
+    """`job candidate J --diff FILE [--draft]`: write the accepted (DRAFT: the latest unaccepted) candidate's diff."""
+    return ["job", "candidate", job, "--instance", selector, "--diff", diff, *(["--draft"] if draft else [])]
+
+
 def finish(job, selector, *, message):
     """`job finish J --message TEXT`: record the Job's outcome and archive it (every Run terminal)."""
     return ["job", "finish", job, "--instance", selector, "--message", message]
@@ -35,11 +45,16 @@ def create(selector, *, title, objective, request):
     return ["job", "create", "--instance", selector, "--title", title, "--objective", objective, "--request-id", request]
 
 
+def word_exit(label, words, text):
+    """THE ONE exit of an installed command's WORDS (`baton_v12.exits.exit`): its argv, and its `<placeholder>` words
+    as `fill`, so a reader prints it as a template, never as runnable as shown."""
+    return _exit(label, command_line.argv(words), text, command_line.fill_of(words))
+
+
 def successor_exits(job, selector, run=None):
     """The exits that redo Job `job`'s work: with `run` (its CURRENT Run) the same-text rerun first, then creating
     the Job that supersedes it and finishing this one naming it. Words to replace are `<placeholder>`s, declared as `fill`."""
-    def one(label, words, text):
-        return _exit(label, command_line.argv(words), text, command_line.fill_of(words))
+    one = word_exit
     exits = []
     if run is not None:
         exits.append(one("rerun", replace_run(job, run, selector, request="<new-uuid>", reason="<reason>"),

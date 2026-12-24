@@ -24,9 +24,11 @@ uses); the load records it through the archive owner and mirrors it. 093
 integration is carried closed satisfying on it (`job_archive.integration_closure`).
 084S (owner 2026-12-21, no default template): each Job carries its `template` (`job_template`: its latest Run's in
 the Authority's Run selection, MANUAL's `research.TEMPLATE` included, else the one a load recorded on it; null for a
-Job that never had a Run). `job load` refuses an entry without the member or with null (naming every such Job and
-the member to set), records design-code/1 as design-code/2, refuses a template the destination neither carries nor
+Job that never had a Run). `job load` refuses an OPEN Job's entry without the member or with null (naming every such Job,
+the member to set and, D5 below, `--template T`), records design-code/1 as design-code/2, refuses a template the destination neither carries nor
 has installed (naming `template add`), and records it on the Job in the Job store's journal (`job.template`).
+09J (owner ruling D5 2026-12-23, amends 084S): a CLOSED Job needs no template (it never runs again): a null one loads and
+records none. `job load --template T` names T (one `template list` names) for every OPEN Job whose entry has none.
 The schema is v12/docs/job-export.schema.json, described in v12/docs/JOB-EXPORT.md (both ship in a release).
 """
 import hashlib
@@ -47,7 +49,7 @@ FILE_MEMBERS = ('schema', 'export_version', 'app_version', 'source_authority_uui
 # Delivering evidence that names the same thing in every instance: a main commit, a Job (IDs are kept), or (08X) the
 # owner's own statement, attributed to the stating owner participant.
 CARRIED_EVIDENCE = ('main-commit', 'work', 'owner-statement')
-LOAD_FLAGS = dict(input='--input', project='--project')
+LOAD_FLAGS = dict(input='--input', project='--project', template='--template')
 # Owner ruling 2026-12-20 (option A): `job export` reads an instance any release installed whose stores are in the formats
 # this release reads. Named by format, never by release number (07J: the version lives in VERSION alone).
 def source_formats():
@@ -169,13 +171,17 @@ NEW_INSTANCE_DIR = 'NEW_INSTANCE_DIR'
 # 084L2: the words its next step's request id leaves to fill; both blanks of `load_argv`.
 NEW_UUID = 'NEW_UUID'
 LOAD_FILL = (NEW_INSTANCE_DIR, NEW_UUID)
+# 09J (D5): the blank of `--template` in the next step of an export holding an open Job with no template.
+TEMPLATE_FILL = 'TEMPLATE'
 
 
-def _load(target):
+def _load(target, template=False):
     """Review r3 K, 084L2: THE ONE `job load` of an exported file TARGET: the FRESH instance's places (its own installed
-    command, `instance.own_argv`) and the words, its directory and request id left blank (`LOAD_FILL`)."""
+    command, `instance.own_argv`) and the words, its directory and request id left blank (`LOAD_FILL`); with
+    TEMPLATE (09J), `--template TEMPLATE` naming the template of each open Job the file names none for."""
     from tools import instance
-    return instance.layout(NEW_INSTANCE_DIR), ['job', 'load', '--input', target, '--request-id', NEW_UUID]
+    return instance.layout(NEW_INSTANCE_DIR), (['job', 'load', '--input', target, '--request-id', NEW_UUID]
+                                               + (['--template', TEMPLATE_FILL] if template else []))
 
 
 def load_argv(target):
@@ -185,9 +191,8 @@ def load_argv(target):
 
 
 def _installed(words):
-    """Review r2 K: a printed command, as this installed release runs it (`command_errors.installed_argv`)."""
-    import shlex
-    return shlex.join(command_errors.installed_argv(words))
+    """Review r2 K: a printed command, as this installed release runs it (`command_errors.command_text`)."""
+    return command_errors.command_text(words)
 
 
 # -- job export ---------------------------------------------------------------
@@ -253,13 +258,14 @@ def export_main(argv, *, prog=None, stream=None):
           + str(sum('archived_at' in job for job in jobs)) + ' archived) to '
           + target + ' (sha256 ' + hashlib.sha256(data).hexdigest() + ', export version ' + str(EXPORT_VERSION) + ')',
           file=stream)
-    # 084S (review r2): a Job with a null template is refused by the load, so the export names those edits first.
-    unnamed = unnamed_templates(target, jobs)
-    if unnamed:
-        print('first, ' + unnamed + '; `job load` refuses the file until then', file=stream)
+    # 084S (review r2), 09J (D5): an open Job with a null template is refused by a load without --template, so the
+    # export's next step names it.
+    unnamed = [job['job_id'] for job in jobs if _lacks_template(job)]
     # Review r3 K: the load runs on the FRESH instance, so it names that instance's own installed command.
-    print(('then' if unnamed else 'next') + ', with this release installed fresh, replace NEW_INSTANCE_DIR with the directory holding its '
-          'instance.json and run: ' + instance.own_command(*_load(target)) + ' (NEW_UUID from uuidgen)',
+    print('next, with this release installed fresh, replace NEW_INSTANCE_DIR with the directory holding its '
+          'instance.json and run: ' + instance.own_command(*_load(target, bool(unnamed))) + ' (NEW_UUID from uuidgen)'
+          + ('; ' + TEMPLATE_FILL + ': the template the open Job(s) ' + ', '.join(unnamed) + ' run next, which the file '
+             'names none for, one `template list` names (for example implementation-review/4)' if unnamed else ''),
           file=stream)
     return 0
 
@@ -294,8 +300,8 @@ def _members(value, members, where, optional=()):
 
 def _job(raw, where):
     if type(raw) is dict and 'template' not in raw:
-        # 084S (owner 2026-12-21): there is no default template; a missing member is refused with every other Job
-        # naming none (`read_export`, `unnamed_templates`).
+        # 084S (owner 2026-12-21): there is no default template; a missing member of an open Job is refused with every
+        # other open Job naming none, unless `--template` names one (`read_export`, `unnamed_templates`; 09J D5).
         raw = dict(raw, template=None)
     job = _members(raw, JOB_MEMBERS, where, OPTIONAL_JOB_MEMBERS)
     _text(job['job_id'], where + ' job_id')
@@ -356,18 +362,25 @@ def _job(raw, where):
 
 def _template_of(value, where):
     """084S: a Job entry's template, as `job_template` writes it: `NAME/N` (an exact built-in version is read as its
-    short name), `research.TEMPLATE` for a MANUAL Job, or null, which `read_export` refuses with every Job lacking
-    one; design-code/1 is read as design-code/2 (`RETIRED_TEMPLATES`)."""
+    short name), `research.TEMPLATE` for a MANUAL Job, or null, which `read_export` refuses with every open Job lacking
+    one unless `--template` names one (09J D5: a closed Job's null is kept); design-code/1 is read as design-code/2 (`RETIRED_TEMPLATES`)."""
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager import research, templates
     if value is None or value == research.TEMPLATE:
         return value
     _text(value, where + ' template')
-    named = templates.short_name(value)
     try:
-        templates.versioned(named, 'a Job\'s template')
+        templates.versioned(templates.short_name(value), 'a Job\'s template')
     except ContractRefusal as exc:
         _refuse(where + ' template: ' + exc.message)
+    return _named(value)
+
+
+def _named(value):
+    """A template as a Job carries it: its short name (`templates.short_name`), design-code/1 read as design-code/2
+    (`RETIRED_TEMPLATES`)."""
+    from baton_v12.job_manager import templates
+    named = templates.short_name(value)
     return RETIRED_TEMPLATES.get(named, named)
 
 
@@ -378,7 +391,7 @@ def _check_templates(jobs, destination, selector_path, path):
     refused naming the built-ins instead."""
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager import research, templates
-    named = sorted({job['template'] for job in jobs} - set(templates.BUILTINS) - {research.TEMPLATE})
+    named = sorted({job['template'] for job in jobs} - set(templates.BUILTINS) - {research.TEMPLATE, None})
     if not named:
         return
     def jobs_of(one):
@@ -408,25 +421,37 @@ def _record_templates(jobs, store, request_id):
     `cost_tier.journal_once`), or its replay; a rerun of the same command completes an interrupted load."""
     from baton_v12.job_manager import cost_tier
     for job in jobs:
+        if job['template'] is None:                    # 09J (D5): a closed Job records none
+            continue
         operands = dict(work_id=job['job_id'], template=job['template'])
         cost_tier.journal_once(store, _template_record(job['job_id']), KIND_TEMPLATE, operands,
                                dict(operands, kind=KIND_TEMPLATE, origin='job load', request_id=request_id,
                                     recorded_at=store._now()))
 
 
+def _lacks_template(job):
+    """09J (D5): THE ONE RULE of which Job needs a template it does not name: an open one (a closed Job never runs
+    again, so needs none)."""
+    return job.get('template') is None and job.get('state') != 'closed'
+
+
 def unnamed_templates(path, jobs):
-    """084S: the instruction naming every Job of JOBS whose template is missing or null in the file PATH, or None.
-    Printed by `job export` before the load it names, and refused by `job load` before anything is written."""
-    unnamed = [job['job_id'] for job in jobs if job.get('template') is None]
+    """084S, 09J (D5): the instruction naming every OPEN Job of JOBS whose template is missing or null in the file
+    PATH, or None; `job load` refuses it before anything is written, naming `--template T` (`read_export`)."""
+    unnamed = [job['job_id'] for job in jobs if _lacks_template(job)]
     if not unnamed:
         return None
-    return (path + ' names no template for Job ' + ', '.join(unnamed) + ' (a Job that never had a Run exports null); '
-            'there is no default template, so set each one\'s `template` member to the template its next Run uses '
-            '(for example "template": "implementation-review/4"; `template list` names them)')
+    return (path + ' names no template for open Job ' + ', '.join(unnamed) + ' (a Job that never had a Run exports '
+            'null); there is no default template, so name the one they run next with --template T (T one `template '
+            'list` names, for example implementation-review/4), or set each one\'s `template` member in the file (for '
+            'example "template": "implementation-review/4")')
 
 
-def read_export(path):
-    """Every Job of an export FILE of the current version, checked; refuses the whole file on any defect."""
+def read_export(path, template=None, rerun=None):
+    """Every Job of an export FILE of the current version, checked; refuses the whole file on any defect. 09J (D5):
+    TEMPLATE (`--template`, as `_named` reads it; `_check_named` refuses one `template list` does not name) is the template of every open Job the file names none for;
+    without it such a Job refuses the file, carrying RERUN (the load's words, when given) with `--template` as its
+    exit."""
     try:
         with open(path, encoding='utf-8') as handle:
             document = json.load(handle)
@@ -449,10 +474,21 @@ def read_export(path):
         if twice:
             _refuse(path + ' names ' + name + ' ' + ', '.join(twice) + ' more than once; each Job appears once')
     # 084S (owner 2026-12-21, RULINGS 1221): a Job without a template (member missing or null) is refused, every such
-    # Job named at once.
+    # Job named at once. 09J (owner ruling D5 2026-12-23): a closed Job never runs again, so it needs none; an open one
+    # takes --template T when given.
+    if template is not None:
+        for job in jobs:
+            if _lacks_template(job):
+                job['template'] = template
     unnamed = unnamed_templates(path, jobs)
     if unnamed:
-        _refuse(unnamed + ', then rerun the load')
+        refusal = LoadRefusal(unnamed + ', then rerun the load; nothing was loaded')
+        if rerun is not None:
+            from baton_v12.exits import attach, exit
+            attach(refusal, [exit('template', command_errors.installed_argv(rerun + ['--template', '<template>']),
+                                  'load naming the template of every open Job the file names none for',
+                                  ['<template>'])])
+        raise refusal
     known = {job['job_id'] for job in jobs}
     for job in jobs:
         for requires in job['prerequisites']:
@@ -480,13 +516,38 @@ def _differences(held, wanted):
             and not (name in ('display_id',) + OPTIONAL_JOB_MEMBERS and wanted.get(name) is None)]
 
 
-def _load_words(selector_path, path, request_id, project):
-    """The words of this exact `job load` (a rerun replays it)."""
-    return ['job', 'load', '--instance', selector_path, '--input', path, '--request-id', request_id] + (['--project', project] if project else [])
+def _load_words(selector_path, path, request_id, project, template=None):
+    """The words of this exact `job load` (a rerun replays it); a value beginning with "-" joined to its option."""
+    words = ['job', 'load']
+    for flag, value in (('--instance', selector_path), ('--input', path), ('--request-id', request_id),
+                        ('--project', project), ('--template', template)):
+        words += command_errors.option(flag, value) if value else []
+    return words
 
 
-def _load_command(selector_path, path, request_id, project):
-    return _installed(_load_words(selector_path, path, request_id, project))
+def _load_command(selector_path, path, request_id, project, template=None):
+    return _installed(_load_words(selector_path, path, request_id, project, template))
+
+
+def _check_named(template, destination, selector_path):
+    """09J (D5): `--template T` names one `template list --instance` names (`template_command.listed`: a built-in of
+    this release or a template installed in this instance), else the load is refused naming that list and carrying
+    it as an exit, before anything is written; a T that is no NAME/N at all is refused the same way."""
+    from baton_v12.contracts import ContractRefusal
+    from baton_v12.job_manager import templates
+    from tools import template_command
+    try:
+        listed = {name for name, _, _ in template_command.listed(templates.installed_templates(destination))}
+    except (ContractRefusal, OSError) as exc:
+        _refuse('cannot read the templates installed in this instance: ' + str(getattr(exc, 'message', None) or exc))
+    if template in listed:
+        return
+    from baton_v12 import command_line
+    from baton_v12.exits import attach, exit
+    words = ['template', 'list', '--instance', selector_path]
+    raise attach(LoadRefusal(command_line.operand('--template', template) + ' is no template of this instance; it is one `template list` '
+                             'names (' + ', '.join(sorted(listed)) + '): ' + _installed(words) + '; nothing was loaded'),
+                 [exit('list', command_errors.installed_argv(words), 'list the templates of this instance')])
 
 
 def _rerun_refusal(said, words):
@@ -507,7 +568,7 @@ def _interrupted(authority, owner, store, job, loaded_by, arguments, archived):
         return False
     return ((job['tier'] is not None and cost_tier.owner_receipt(store, job['job_id'], loaded_by) is None)
             or (job['fit'] is not None and cost_tier.fit_receipt(store, job['job_id'], loaded_by) is None)
-            or cost_tier.committed_result(store, _template_record(job['job_id'])) is None
+            or (job['template'] is not None and cost_tier.committed_result(store, _template_record(job['job_id'])) is None)
             or (job.get('archived_at') is not None and job['job_id'] not in archived))
 
 
@@ -527,7 +588,7 @@ def _sorted_by_need(jobs, authority, owner, store, path, selector_path, project,
                 # Review C-f: only the load that recorded this Job completes its tier, kind, template and archive.
                 _refuse('Job ' + shown + ' was recorded by the load ' + loaded_by + ', which did not finish recording its '
                         + ' and '.join(filter(None, (', '.join(differs[:-1]), differs[-1]))) + '; complete it by rerunning that load: ' + _load_command(
-                            selector_path, path, loaded_by, project))
+                            selector_path, path, loaded_by, project, arguments.get('template')))
             if differs:
                 _refuse('this instance already holds Job ' + shown + ' with other ' + ', '.join(differs) + ' than '
                         + path + '; a load never changes an existing Job.' + fresh + ' ('
@@ -647,6 +708,8 @@ def _load_parser(prog):
     parser.add_argument('--instance', required=True)
     parser.add_argument('--input', required=True, metavar='FILE', help='a `job export` file of this release\'s export version')
     command_errors.request_id(parser, required=True)
+    parser.add_argument('--template', metavar='T', help='the template (one `template list` names) of every open Job '
+                        'the file names none for; a closed Job needs none')
     parser.add_argument('--project', help='project UUID or name the Jobs belong to; omitted selects the only registered project')
     parser.add_argument('--json', action='store_true', help='print the load receipt as JSON')
     return parser
@@ -660,16 +723,23 @@ def load_main(argv, *, prog=None, stream=None):
     prog = prog or cli_renames.spelled(['job', 'load'])
     args = _load_parser(prog).parse_args(argv)
     job_capture_command._request_id(args.request_id, prog)
-    jobs = read_export(args.input)
+    import os
+    template = None if args.template is None else _named(args.template)
+    jobs = read_export(args.input, template, _load_words(os.path.abspath(args.instance), args.input, args.request_id,
+                                                         args.project))
     selector_path, owner, opened = job_capture_command._open(args.instance)
+    # 09J: --template is always bound (None when omitted), so a request id reused with another names it.
     request = dict(request_id=args.request_id, verb='job load', flags=LOAD_FLAGS,
-                   arguments=dict(input=jobs_sha256(jobs), project=args.project))
+                   arguments=dict(input=jobs_sha256(jobs), project=args.project, template=template))
     with opened as authority, job_capture_command._Jobs(selector_path) as held_jobs:
         team = _team_name_free(held_jobs.selector, sys.stderr if args.json else stream)
         try:
             held = owner_request.matched(authority, owner, **request)
             receipt = authority.operation_result(args.request_id) if held is not None else None
             if receipt is None:
+                if template is not None:
+                    # Review r1: checked for a NEW request only; a bound one was checked when bound, so it replays.
+                    _check_named(template, held_jobs.selector['destination'], selector_path)
                 store = held_jobs.ensure()
                 new = _sorted_by_need(jobs, authority, owner, store, args.input, selector_path, args.project,
                                       request['arguments'])
@@ -696,9 +766,9 @@ def load_main(argv, *, prog=None, stream=None):
             # The Authority transaction committed: say so, and how to finish (review concern 1).
             raise _rerun_refusal(str(len(mine)) + ' Jobs were loaded, but recording their tiers, kinds, templates and archives failed: '
                                  + refusal.message + '; rerun this same command to complete them: ',
-                                 _load_words(selector_path, args.input, args.request_id, args.project)) from refusal
+                                 _load_words(selector_path, args.input, args.request_id, args.project, template)) from refusal
     if team is not None:
-        _move_team_name(held_jobs.selector, team, _load_words(selector_path, args.input, args.request_id, args.project),
+        _move_team_name(held_jobs.selector, team, _load_words(selector_path, args.input, args.request_id, args.project, template),
                         sys.stderr if args.json else stream)
     loaded = {one['job_id']: one['state'] + (', archived' if one.get('archive') else '') for one in receipt['loaded']}
     if args.json:

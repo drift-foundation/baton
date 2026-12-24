@@ -4357,6 +4357,13 @@ def _finalize_operation_id(attempt):
     })[len("sha256:"):]
 
 
+def finalization_record_of(store, attempt_id):
+    """09V: the committed finalization decision of this attempt's exact generation (`finalize_quiescent_assignment`),
+    or `None`. A read."""
+    record = store.operation_record(_finalize_operation_id(_require_attempt(store, attempt_id)))
+    return None if record is None or record["state"] != "committed" else record
+
+
 def _authority_finalize_operation_id(attempt):
     """The AUTHORITY's own effectively-once identity for this fence.
 

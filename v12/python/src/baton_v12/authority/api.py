@@ -287,19 +287,25 @@ class Authority:
         from . import display
         return display.display_of(self._core, work_id)
 
-    def open_work_thread(self, owner, *, work, thread, operation_id):
+    def open_work_thread(self, owner, *, work, thread, operation_id, recorded=None):
         from . import discussion
         return discussion.open_thread(self._core, owner, work=work, thread=thread,
-                                      operation_id=operation_id)
+                                      operation_id=operation_id, recorded=recorded)
 
-    def post_work_discussion(self, owner, *, work, thread, body, operation_id):
+    def post_work_discussion(self, owner, *, work, thread, body, operation_id, recorded=None):
+        """`recorded` ([author, at]) keeps a copied post's original author and time (06C load; 092 M2 continuation)."""
         from . import discussion
         return discussion.post(self._core, owner, work=work, thread=thread, body=body,
-                               operation_id=operation_id)
+                               operation_id=operation_id, recorded=recorded)
 
     def work_discussion(self, work, thread=None):
         from . import discussion
         return discussion.discussion(self._core, work, thread)
+
+    def work_of_thread(self, thread):
+        """092 M2: the Works holding a thread, newest first. A read."""
+        from . import discussion
+        return discussion.work_of_thread(self._core, thread)
 
     def set_work_progress(self, owner, *, work, text, operation_id, author=None):
         """05N: a delegated `author` is checked against the instance's worker

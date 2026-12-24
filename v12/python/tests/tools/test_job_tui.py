@@ -24,6 +24,7 @@ import sys
 import tempfile
 import termios
 import time
+import re
 import threading
 import unittest
 from unittest import mock
@@ -126,6 +127,40 @@ def read(session):
         raise AssertionError("refresh did not complete")
 
 
+def words(lines):
+    """09Q: header row 2 -- the page's own words and the team and project --
+    without the spaces that right-justify it."""
+    return lines[1].strip()
+
+
+def justified(left, right, columns):
+    """09Q: a header row as painted: `left` at the left edge, `right` ending at the last cell."""
+    return left + " " * (columns - len(left) - len(right)) + right
+
+
+def phase_rows(lines):
+    """09R: the Phases list rows among `lines`, each as (selected, number, label, status): its columns as laid
+    out (`job_tui._step_lines`), the blank ones dropped; a row's last cell is its status while it has no outcome."""
+    rows = []
+    for line in lines:
+        cells = re.split(r"\s{2,}", line[2:].strip())
+        if line[:2] in ("> ", "  ") and cells and cells[0].isdigit() and len(cells) >= 3:
+            rows.append((line.startswith("> "), cells[0], cells[1], cells[-1]))
+    return rows
+
+
+def every_row(session, rows=40, columns=120):
+    """09R: the Details' painted lines with each Phases list row selected in turn -- the Job's information
+    first, then each phase -- as one list (the pane shows only the selected row's content)."""
+    session.key("home")
+    lines = list(session.frame(rows, columns).lines)
+    held = session.view.job(session.state.job_id)
+    for _ in job_tui._steps(session.view, held)[0]:
+        session.key("down")
+        lines.extend(session.frame(rows, columns).lines)
+    return lines
+
+
 class Case(unittest.TestCase):
     def session(self, first=None, *, diagnostics=True):
         """094: these cases pin the phase diagnostics, which a Run's Details show unchanged with `d`
@@ -146,6 +181,54 @@ class Case(unittest.TestCase):
         painted = self.painted(session, rows, columns)
         self.assertIsNotNone(painted.selected, painted.lines)
         return painted.lines[painted.selected]
+
+
+class TabKeys(Case):
+    """09R (owner 2026-12-23): every tab's direct key is shown twice -- first in its tab label, emphasised, and in
+    the bottom key line -- on every page: J W ? everywhere, and 1 2 on a Job's Details."""
+
+    def pages(self):
+        session = self.session(document(running_job("run-1"), queued_job("run-2")))
+        read(session)
+        yield "list", session
+        session.key("search")
+        session.key("text:r")
+        session.key("open")
+        yield "list with a committed search", session
+        session.key("back")
+        session.key("workers")
+        yield "workers", session
+        session.key("help")
+        yield "help", session
+        session.key("jobs")
+        session.key("open")
+        yield "details: the Phases list", session
+        session.key("open")
+        yield "details: a phase's pane", session
+        session.key("tab-2")
+        yield "details: Messages", session
+        session.key("inbox")
+        yield "main inbox", session
+
+    def test_every_tab_key_is_in_its_tab_label_and_in_the_key_line(self):
+        for page, session in self.pages():
+            with self.subTest(page=page):
+                frame = session.frame(40, 220)
+                details = session.state.screen == job_tui.DETAIL
+                for key, name, _ in job_tui.VIEWS + (job_tui.DETAIL_TABS if details else ()):
+                    row = 0 if (key, name) in [(one[0], one[1]) for one in job_tui.VIEWS] else next(
+                        at for at, line in enumerate(frame.lines) if line.startswith("[1 Phases]"))
+                    start = frame.lines[row].index("[" + key + " " + name) + 1
+                    self.assertIn((row, start, start + len(key)), frame.keys, (key, "emphasised in its label"))
+                    # Copilot 2026-12-23: ? is Help on every page, a focused pane's too -- no exemption.
+                    self.assertIn(" " + key + " " + name.lower(), frame.lines[-1], (key, "in the key line"))
+
+    def test_the_tab_keys_lead_the_key_line_so_a_narrow_screen_keeps_them(self):
+        for page, session in self.pages():
+            with self.subTest(page=page):
+                bottom = session.frame(24, 60).lines[-1]
+                lead = job_tui.DETAIL_TAB_KEYS if session.state.screen == job_tui.DETAIL else ""
+                self.assertTrue(bottom.startswith((lead + job_tui.TAB_KEYS)[:20]) or bottom.startswith(job_tui.HELP_KEYS[:20]), bottom)
 
 
 class TabBar(Case):
@@ -182,56 +265,70 @@ class TabBar(Case):
     def test_every_view_title_starts_with_all_tabs_and_marks_its_own(self):
         session = self.session(document(queued_job("job-a"), running_job("job-b")))
         loading = self.painted(session)
-        self.assertEqual(loading.lines[:2], ("[Jobs][Workers][Help]", "Loading first snapshot…"))
-        self.assertEqual(loading.lines[0][slice(*loading.tab)], "[Jobs]")
+        self.assertEqual(loading.lines[:3], ("[J Jobs][W Workers][? Help]", "", "Loading first snapshot…"))
+        self.assertEqual(loading.lines[0][slice(*loading.tab)], "[J Jobs]")
         read(session)
         listed = self.painted(session)
-        self.assertEqual(listed.lines[0], "[Jobs][Workers][Help]  2 Jobs · 0 need a decision")
-        self.assertEqual(listed.tab, (0, 6))
-        for screen, tab in ((job_tui.WORKERS, "[Workers]"), (job_tui.HELP_PAGE, "[Help]")):
+        # 09Q: the tabs on row 1, the page's words right-justified on row 2.
+        self.assertEqual(listed.lines[:2], ("[J Jobs][W Workers][? Help]", justified("", "2 Jobs · 0 need a decision", 100)))
+        self.assertEqual(listed.tab, (0, 8))
+        self.assertEqual(listed.keys, ((0, 1, 2), (0, 9, 10), (0, 20, 21)))     # 09R: each tab's key, bold and underlined
+        for screen, tab in ((job_tui.WORKERS, "[W Workers]"), (job_tui.HELP_PAGE, "[? Help]")):
             session.state = dataclasses.replace(session.state, screen=screen)
             painted = self.painted(session)
             with self.subTest(screen=screen):
-                self.assertTrue(painted.lines[0].startswith("[Jobs][Workers][Help]"), painted.lines[0])
+                self.assertTrue(painted.lines[0].startswith("[J Jobs][W Workers][? Help]"), painted.lines[0])
                 self.assertEqual(painted.lines[0][slice(*painted.tab)], tab)
         self.assertNotIn("Baton v12", "\n".join(self.painted(session).lines))
-        # A Run's detail is not a view of the list: no tab is marked there.
+        # A Run's detail is not a view of the list: no tab is marked there, but it has the same two rows.
         session.state = dataclasses.replace(session.state, screen=job_tui.LIST)
         session.key("open")
         self.assertEqual(session.state.screen, job_tui.DETAIL)
         self.assertEqual(self.painted(session).tab, ())
+        self.assertEqual(self.painted(session).lines[0], "[J Jobs][W Workers][? Help]")
+        self.assertTrue(words(self.painted(session).lines).startswith("job-a"), self.painted(session).lines[:2])
 
     def test_the_tabs_come_from_the_one_list_of_views(self):
-        self.assertEqual(job_tui.tab_bar(job_tui.WORKERS), ("[Jobs][Workers][Help]", (6, 15)))
-        self.assertEqual(job_tui.tab_bar(job_tui.DETAIL), ("[Jobs][Workers][Help]", ()))
-        with mock.patch.object(job_tui, "VIEWS", job_tui.VIEWS + (("Teams", "teams"),)):
-            self.assertEqual(job_tui.tab_bar("teams"), ("[Jobs][Workers][Help][Teams]", (21, 28)))
+        self.assertEqual(job_tui.tab_bar(job_tui.WORKERS), ("[J Jobs][W Workers][? Help]", (8, 19)))
+        self.assertEqual(job_tui.tab_bar(job_tui.DETAIL), ("[J Jobs][W Workers][? Help]", ()))
+        with mock.patch.object(job_tui, "VIEWS", job_tui.VIEWS + (("T", "Teams", "teams"),)):
+            self.assertEqual(job_tui.tab_bar("teams"), ("[J Jobs][W Workers][? Help][T Teams]", (27, 36)))
             session = self.session(document(queued_job("job-a")))
             read(session)
-            self.assertTrue(self.painted(session).lines[0].startswith("[Jobs][Workers][Help][Teams]  1 Job"))
+            self.assertEqual(self.painted(session).lines[0], "[J Jobs][W Workers][? Help][T Teams]")
+            self.assertEqual(words(self.painted(session).lines), "1 Job · 0 need a decision")
 
     def test_the_current_tab_is_reverse_video_or_plainly_marked(self):
         session = self.session(document(queued_job("job-a")))
         read(session)
         session.state = dataclasses.replace(session.state, screen=job_tui.WORKERS)
         painted = self.painted(session)
-        for attributes, expected in ((1, ("[Workers]", 1)), (0, ("[WORKERS]", 0))):
+        for attributes, expected in ((1, ("[W Workers]", 1)), (0, ("[W WORKERS]", 0))):
             self.Terminal.attributes = attributes
             self.addCleanup(setattr, self.Terminal, "attributes", 1)
             window = self.Window(24)
             job_tui.paint(window, painted, 100, self.Terminal)
             with self.subTest(attributes=attributes):
                 self.assertEqual(window.rows[0], painted.lines[0])
+                # 09R: then each tab's key bold and underlined (4 | 8), the current tab's in reverse video too
                 self.assertEqual([(row, column, text, attribute) for row, column, text, attribute in window.overpainted if row == 0],
-                                 [(0, 6, *expected)])
+                                 [(0, 8, *expected), (0, 1, "J", 12), (0, 9, "W", 12 | attributes), (0, 20, "?", 12)])
 
-    def test_at_60_columns_the_counts_stay_whole_in_fewer_cells(self):
+    def test_at_60_columns_the_counts_stay_whole_and_shorten_only_when_their_row_is_too_narrow(self):
+        """09Q: the counts have row 2 to themselves, so 60 columns keeps the whole words; the fewer-cells
+        form is for a row too narrow for them, after the team and project have gone."""
         session = self.session(with_works(document(), progress_work("work-p", name="Parked Job")))
         read(session)
-        wide, narrow = self.painted(session, 24, 100).lines[0], self.painted(session, 24, 60).lines[0]
-        self.assertRegex(wide, r"^\[Jobs\]\[Workers\]\[Help\]  (\d+) Jobs? · 0 need a decision · 1 without a Run$")
-        counted = wide.split("  ", 1)[1].split(" ", 1)[0]
-        self.assertEqual(narrow, "[Jobs][Workers][Help]  " + counted + " Job" + ("" if counted == "1" else "s") + " · 0 to decide · 1 no Run")
+        wide, narrow = words(self.painted(session, 24, 100).lines), words(self.painted(session, 24, 60).lines)
+        self.assertRegex(wide, r"^(\d+) Jobs? · 0 need a decision · 1 without a Run$")
+        self.assertEqual(narrow, wide)
+        counted = wide.split(" ", 1)[0]
+        short = counted + " Job" + ("" if counted == "1" else "s") + " · 0 to decide · 1 no Run"
+        state = dataclasses.replace(session.state, site=("PushCoin · pc-app",))
+        whole = (wide, short)
+        self.assertEqual(job_tui._header(state, whole, len(wide) + 20)[1], justified("", wide + " | PushCoin · pc-app", len(wide) + 20))
+        self.assertEqual(job_tui._header(state, whole, len(wide))[1], wide)
+        self.assertEqual(job_tui._header(state, whole, len(wide) - 1)[1], justified("", short, len(wide) - 1))
 
     def test_the_detail_names_each_phases_worker(self):
         """083: per phase, under its label, the worker that last served it: provider, model@level
@@ -250,6 +347,8 @@ class TabBar(Case):
         session.key("open")
         said = "Workers: Build claude claude-opus-5-5@medium; review (role) codex gpt-6.3-astra@medium"
         self.assertEqual(seen(doc, "job-a")["workers"], said)
+        session.key("home")                                     # 09R: the Phases list's first row, the Job's information
+        self.assertTrue(session.state.info)
         self.assertIn("  " + said, self.painted(session, 30, 200).lines)
         self.assertIn(said, " ".join(line.strip() for line in self.painted(session, 30, 60).lines))  # wrapped whole
 
@@ -296,22 +395,26 @@ class VersionHeader(Case):
         found.append(("absent details", dataclasses.replace(session.state, screen=job_tui.DETAIL, job_id="job-gone")))
         return session, found
 
+    BAR = "[J Jobs][W Workers][? Help]"
+
     def title(self, session, state, columns, line, view=None):
+        """09Q: the page's two header rows."""
         state = dataclasses.replace(state, version=line)
         if view is not None:
-            return job_tui.frame(state, session.snapshot, 100.0, EPOCH + 29, 24, columns, view=view).lines[0]
+            return job_tui.frame(state, session.snapshot, 100.0, EPOCH + 29, 24, columns, view=view).lines[:2]
         session.state = state
-        return self.painted(session, 24, columns).lines[0]
+        return self.painted(session, 24, columns).lines[:2]
 
     def checked(self, name, columns, plain, versioned, line):
-        """The page title is whole, and the version is the longest whole form that fits (or absent)."""
+        """09Q: row 2 (the page's words) is untouched by the version; row 1 is the tabs, then -- ending at the
+        last cell -- the longest whole form of the version that fits two cells past the tabs (or none)."""
         rungs = job_tui._version_rungs(line)
-        self.assertTrue(versioned.startswith(plain), (name, columns, plain, versioned))
-        self.assertLessEqual(len(versioned), columns, (name, columns, versioned))
-        suffix = versioned[len(plain):]
-        fitting = [r for r in rungs if len(plain) + 3 + len(r) <= columns] if not plain.endswith("…") else []
-        self.assertEqual(suffix, (" | " + fitting[0]) if fitting else "", (name, columns, versioned))
-        self.assertNotIn("…", suffix)
+        self.assertEqual(versioned[1], plain[1], (name, columns))
+        self.assertEqual(plain[0], self.BAR, (name, columns))
+        fitting = [r for r in rungs if len(self.BAR) + 2 + len(r) <= columns]
+        self.assertEqual(versioned[0], justified(self.BAR, fitting[0], columns) if fitting else self.BAR, (name, columns))
+        self.assertNotIn("…", versioned[0])
+        self.assertLessEqual(job_tui.cells(versioned[1]), columns, (name, columns))
 
     def test_every_page_at_60_100_and_120_columns_keeps_its_title_whole(self):
         session, pages = self.pages()
@@ -326,17 +429,17 @@ class VersionHeader(Case):
                     self.checked(name, columns, plain, versioned, self.LINE)
                 seen[name, columns] = versioned
         for name, _ in pages:                           # wide enough: every page carries the full line
-            self.assertTrue(seen[name, 200].endswith(" | " + self.LINE), seen[name, 200])
-        self.assertTrue(seen["list", 60].startswith("[Jobs][Workers][Help]  2 Jobs · "), seen["list", 60])
-        self.assertTrue(seen["workers", 100].startswith("[Jobs][Workers][Help]  Workers 5"), seen["workers", 100])
-        self.assertTrue(seen["main inbox", 60].startswith("Main inbox | running-job"), seen["main inbox", 60])
+            self.assertTrue(seen[name, 200][0].endswith("  " + self.LINE), seen[name, 200])
+        self.assertTrue(words(seen["list", 60]).startswith("2 Jobs · "), seen["list", 60])
+        self.assertTrue(words(seen["workers", 100]).startswith("Workers 5"), seen["workers", 100])
+        self.assertTrue(words(seen["main inbox", 60]).startswith("Main inbox | running-job"), seen["main inbox", 60])
         # Review r2's case: Workers with workers at 100 columns never shows a stump such as `| b…`.
-        self.assertNotIn("| b…", seen["workers", 100])
+        self.assertNotIn("| b…", "".join(seen["workers", 100]))
 
     def test_a_wide_job_name_is_fitted_by_DISPLAY_CELLS_in_the_painted_title(self):
-        """07J item 1 (review r3 A3): a parked Job named 日本語版の確認 -- 7 characters, 14 cells. The title is
-        fitted by `cells`, as `paint` cuts, so the PAINTED title stays whole and the version appears only in
-        a whole form or not at all (it once painted `baton 12.14` at 100 columns)."""
+        """07J item 1 (review r3 A3): a parked Job named 日本語版の確認 -- 7 characters, 14 cells. The header is
+        fitted by `cells`, as `paint` cuts, so the PAINTED rows stay whole, row 2 is right-justified by cells
+        and the version appears only in a whole form or not at all (it once painted `baton 12.14` at 100 columns)."""
         class Terminal:
             A_NORMAL, A_REVERSE, A_BLINK, A_BOLD, A_UNDERLINE = 0, 1, 2, 4, 8
             error = RuntimeError
@@ -367,30 +470,25 @@ class VersionHeader(Case):
         self.assertEqual(session.state.job_id, ("authority", "work-jp"))
         pages["details"] = session.state
         shown = set()
-        # The review's line (a dirty build) lands in the 7-cell gap between characters and cells at 100 columns.
         for line, page, state in [(one, *two) for one in (self.LINE, "baton " + release_fixture.EXAMPLES[0] + " (08711cb5, dirty)")
                                   for two in pages.items()]:
             rungs = job_tui._version_rungs(line)
             for columns in self.WIDTHS:
-                plain_state = dataclasses.replace(state, version="")
-                session.state = plain_state
-                plain = session.frame(24, columns).lines[0]
+                session.state = dataclasses.replace(state, version="")
+                plain = session.frame(24, columns).lines[:2]
                 session.state = dataclasses.replace(state, version=line)
                 frame = session.frame(24, columns)
                 window = Window(24, columns)
                 job_tui.paint(window, frame, columns, Terminal)
-                title = window.rows[0]
                 with self.subTest(line=line, page=page, columns=columns):
-                    self.assertLessEqual(job_tui.cells(title), columns)
-                    self.assertEqual(title, frame.lines[0])                 # the paint cut nothing
-                    self.assertTrue(title.startswith(plain), (plain, title))   # the page's own title is whole
+                    self.assertEqual(tuple(window.rows[:2]), frame.lines[:2])     # the paint cut nothing
+                    self.assertEqual(window.rows[1], plain[1])                     # the page's own words are whole
                     if page == "details":
-                        self.assertTrue(plain.startswith(name), plain)
-                    suffix = title[len(plain):]
-                    fitting = [r for r in rungs if job_tui.cells(plain) + 3 + job_tui.cells(r) <= columns]
-                    self.assertEqual(suffix, (" | " + fitting[0]) if fitting else "", title)
-                    self.assertIn(suffix, [""] + [" | " + r for r in rungs])
-                    shown.add(suffix)
+                        self.assertTrue(window.rows[1].lstrip().startswith(name), window.rows[1])
+                        self.assertEqual(job_tui.cells(window.rows[1]), columns)   # right-justified by cells
+                    fitting = [r for r in rungs if len(self.BAR) + 2 + job_tui.cells(r) <= columns]
+                    self.assertEqual(window.rows[0], justified(self.BAR, fitting[0], columns) if fitting else self.BAR)
+                    shown.add(window.rows[0].strip()[len(self.BAR):].strip())
         self.assertGreater(len(shown), 1, shown)              # the widths exercise more than one form
 
     def test_the_version_shrinks_by_whole_forms(self):
@@ -399,11 +497,11 @@ class VersionHeader(Case):
         clean = "baton " + release_fixture.EXAMPLES[0] + " (08711cb5)"
         self.assertEqual(job_tui._version_rungs(clean), [clean, "baton " + release_fixture.EXAMPLES[0]])
         state = job_tui.State(version=self.LINE)
-        title, short, bare = "T" * 20, "baton " + release_fixture.EXAMPLES[1] + " (08711cb5)", "baton " + release_fixture.EXAMPLES[1]
-        for columns, expected in ((200, title + " | " + self.LINE), (23 + len(short), title + " | " + short),
-                                  (22 + len(short), title + " | " + bare), (23 + len(bare), title + " | " + bare),
-                                  (22 + len(bare), title), (10, "T" * 9 + "…")):
-            self.assertEqual(job_tui._titled(state, title, columns), expected, columns)
+        bar, short, bare = self.BAR, "baton " + release_fixture.EXAMPLES[1] + " (08711cb5)", "baton " + release_fixture.EXAMPLES[1]
+        for columns, expected in ((200, justified(bar, self.LINE, 200)), (29 + len(short), justified(bar, short, 29 + len(short))),
+                                  (28 + len(short), justified(bar, bare, 28 + len(short))), (29 + len(bare), justified(bar, bare, 29 + len(bare))),
+                                  (28 + len(bare), bar), (27, bar), (10, "[J Jobs][…")):
+            self.assertEqual(job_tui._header(state, "T" * 20, columns), [expected, ("T" * 20).rjust(columns) if columns > 20 else "T" * 9 + "…"], columns)
 
     def test_a_job_without_a_run_carries_it_too(self):
         from baton_v12.job_manager import work_views, project_views
@@ -414,33 +512,34 @@ class VersionHeader(Case):
         session.state = dataclasses.replace(session.state, version=self.LINE)
         read(session)
         session.filter('unassigned')
-        title = self.painted(session, 24, 200).lines[0]
-        self.assertEqual(title, "[Jobs][Workers][Help]  1 Job · 0 need a decision · 1 without a Run | " + self.LINE)
+        lines = self.painted(session, 24, 200).lines
+        self.assertEqual(lines[:2], (justified(self.BAR, self.LINE, 200), justified("", "1 Job · 0 need a decision · 1 without a Run", 200)))
         session.key("open")
         self.assertEqual(session.state.screen, job_tui.DETAIL)
-        title = self.painted(session, 24, 200).lines[0]
-        self.assertTrue(title.startswith("Stored title") and title.endswith(" | " + self.LINE), title)
+        lines = self.painted(session, 24, 200).lines
+        self.assertEqual(lines[0], justified(self.BAR, self.LINE, 200))
+        self.assertTrue(words(lines).startswith("Stored title"), lines[:2])
 
     def test_a_retired_instance_says_so_under_every_page_title(self):
         """08D (finding D51): the TUI of a retired instance (`instance.retired`) paints that sentence right under
-        every page's title; an instance that is not retired paints nothing there."""
+        every page's header; an instance that is not retired paints nothing there."""
         retired = "retired: the team name acme names the live instance /i/acme (/i/acme-v6)"
         session, pages = self.pages()
         for name, state in pages:
             with self.subTest(page=name):
                 session.state = dataclasses.replace(state, retired=retired)
                 painted = self.painted(session, 24, 100).lines
-                self.assertIn(retired, painted[1:3], painted[:3])          # the workers page keeps its role line first
+                self.assertIn(retired, painted[job_tui.HEADER_ROWS:job_tui.HEADER_ROWS + 2], painted[:4])  # the workers page keeps its role line first
                 session.state = state
                 self.assertNotIn(retired, self.painted(session, 24, 100).lines)
         loading = job_tui.Session(Fed(None), retired=retired)
         self.assertEqual(loading.state.retired, retired)
-        self.assertEqual(loading.frame(24, 100).lines[1], retired, "the loading screen says so too")
+        self.assertEqual(loading.frame(24, 100).lines[job_tui.HEADER_ROWS], retired, "the loading screen says so too")
 
     def test_without_a_version_the_titles_are_unchanged(self):
         session = self.session(document(queued_job("job-a")))
         read(session)
-        self.assertEqual(self.painted(session).lines[0], "[Jobs][Workers][Help]  1 Job · 0 need a decision")
+        self.assertEqual(self.painted(session).lines[:2], (self.BAR, justified("", "1 Job · 0 need a decision", 100)))
 
     def test_the_program_reads_the_version_line_once_from_the_command(self):
         made = []
@@ -720,8 +819,8 @@ class JobUuidColumn(Case):
         for columns in (60, 100, 160):
             lines = self.painted(session, columns=columns).lines
             for index, identity in enumerate(ids):
-                self.assertEqual(lines[4 + index][2:6], identity[:3] + " ")
-                self.assertTrue(lines[4 + index][6:].startswith(jobs[index]["display_name"]))
+                self.assertEqual(lines[5 + index][2:6], identity[:3] + " ")
+                self.assertTrue(lines[5 + index][6:].startswith(jobs[index]["display_name"]))
         for identity in ids:
             self.assertEqual(session.state.job_id, identity)
             session.key("open")
@@ -774,12 +873,12 @@ class RecordedNames(creation_tests.CreationCase, Case):
         lines = self.painted(session).lines
         for index, job_id in enumerate(ordered):
             headline = job_observation.index_status(next(job for job in doc["jobs"] if job["job_id"] == job_id), seen(doc, job_id))[0]
-            self.assertEqual(lines[4 + index][2:6], job_id[:3] + " ")
-            self.assertIn(name, lines[4 + index])
-            self.assertNotIn("(" + job_id[:8] + ")", lines[4 + index])
-            self.assertTrue(lines[4 + index].endswith(headline))
+            self.assertEqual(lines[5 + index][2:6], job_id[:3] + " ")
+            self.assertIn(name, lines[5 + index])
+            self.assertNotIn("(" + job_id[:8] + ")", lines[5 + index])
+            self.assertTrue(lines[5 + index].endswith(headline))
             # 098: the row carries no project cell (a page title names the instance catalog's project).
-            self.assertNotIn("Fixture project", lines[4 + index])
+            self.assertNotIn("Fixture project", lines[5 + index])
             self.assertNotIn(job_id, self.text(session))
 
         for index, job_id in enumerate(ordered):
@@ -787,18 +886,19 @@ class RecordedNames(creation_tests.CreationCase, Case):
                 session.key("down")
             session.key("open")
             self.assertEqual(session.state.job_id, job_id)
-            self.assertTrue(self.painted(session, columns=160).lines[0].startswith(name))
+            self.assertTrue(words(self.painted(session, columns=160).lines).startswith(name))
             # 098 (review r1): the Details title no longer repeats the project; the body names it.
-            self.assertNotIn("Fixture project", self.painted(session, columns=160).lines[0])
+            self.assertNotIn("Fixture project", words(self.painted(session, columns=160).lines).split(" | ")[0])
+            session.key("home")    # 09R: the Job's information is the Phases list's first row
             self.assertTrue(any(line.startswith("  Project: Fixture project · Team: ") for line in self.painted(session, rows=40, columns=160).lines))
             session.key("back")
         doc["jobs"].reverse()
         publish(doc)
         read(session)
         self.assertEqual(session.state.job_id, ordered[-1])
-        self.assertEqual(self.painted(session).selected, 4)  # beneath the 05D header and rule
+        self.assertEqual(self.painted(session).selected, 5)  # beneath the 09Q two-row header and the 05D header and rule
         session.key("open")
-        self.assertIn(ordered[-1][:8], self.painted(session).lines[0])
+        self.assertIn(ordered[-1][:8], words(self.painted(session).lines))
         read(session)
         self.assertEqual(session.state.job_id, ordered[-1])
         self.assertEqual(self.jobs._connection.total_changes, changes)
@@ -833,12 +933,12 @@ class TheList(Case):
         lines = self.painted(session).lines
         headlines = {job_id: seen(doc, job_id) for job_id in ("job-run", "job-held", "job-wait")}
         self.assertEqual(sum(view["headline"] == job_tui.DECISION_NEEDED for view in headlines.values()), 1)
-        self.assertIn("3 Jobs · 1 needs a decision", lines[0])
+        self.assertIn("3 Jobs · 1 needs a decision", lines[1])
         rows = [line for line in lines if line[6:].startswith("job-")]
         self.assertEqual([row[6:].split()[0] for row in rows], ["job-run", "job-held", "job-wait"])
         for row, job_id in zip(rows, ("job-run", "job-held", "job-wait")):
             self.assertTrue(row.rstrip().endswith(job_observation.tui_job_headline(job_observation.index_status(next(job for job in doc["jobs"] if job["job_id"] == job_id), headlines[job_id])[0])), row)
-        reasons = [line.strip() for line in lines if line.startswith("    ")]
+        reasons = [line.strip() for line in lines[job_tui.HEADER_ROWS:] if line.startswith("    ")]
         self.assertEqual(reasons, [])
         session.key("down")
         session.key("open")
@@ -851,18 +951,19 @@ class TheList(Case):
         session = self.session(doc)
         read(session)
         listed = self.painted(session, columns=120).lines
-        self.assertIn(view["labelled_headline"], listed[4])
-        self.assertEqual(listed[5], "")
+        self.assertIn(view["labelled_headline"], listed[5])
+        self.assertEqual(listed[6], "")
         session.key("open")
         detail = self.painted(session, rows=30, columns=160).lines
-        self.assertEqual(detail[0], "job-w385263-a1   " + view["labelled_headline"])   # 098: the binding is in the body
-        self.assertEqual(detail[1].strip(), view["headline_reason"])
-        self.assertTrue(detail[2].strip().startswith(view["summary"] + " · Run age "), detail[2])
+        self.assertEqual(words(detail), "job-w385263-a1   " + view["labelled_headline"])   # 098: the binding is in the body
+        self.assertEqual(detail[2], "[1 Phases][2 Messages]")
+        self.assertEqual(detail[3].strip(), view["headline_reason"])
+        self.assertTrue(detail[4].strip().startswith(view["summary"] + " · Run age "), detail[4])
+        detail = every_row(session, 30, 160)
         body = [line.strip() for line in detail]
         implementation, review = view["phases"]
-        width = max(15, len(implementation["phase_label"]), len(review["phase_label"]))
-        self.assertIn("> " + implementation["phase_label"].ljust(width) + " " + implementation["row_position"], detail)
-        self.assertIn("  " + review["phase_label"].ljust(width) + " " + review["row_position"], detail)
+        for phase in (implementation, review):   # 09R: each selected phase's pane is its diagnostic block
+            self.assertIn("> " + phase["phase_label"] + " " + phase["row_position"], detail)
         for phase in (implementation, review):
             self.assertIn(phase["reason"], body)
         self.assertIn("attempt 1 " + A1_ATTEMPT + " · admitted", body)
@@ -881,7 +982,7 @@ class TheList(Case):
         session.key("down")
         self.assertEqual(session.state.job_id, "job-b")
         first = self.painted(session)
-        self.assertIn("0 need a decision", first.lines[0])
+        self.assertIn("0 need a decision", first.lines[1])
         self.fed.next = after
         read(session)
         second = self.painted(session)
@@ -891,7 +992,7 @@ class TheList(Case):
         self.assertEqual(second.lines[second.selected + 1], "")
         session.key("open")
         self.assertIn(seen(after, "job-b")["headline_reason"], self.text(session, columns=200))
-        self.assertIn("1 needs a decision", second.lines[0])
+        self.assertIn("1 needs a decision", second.lines[1])
 
     def test_case_04_the_selection_follows_its_job_through_insertion_and_reordering(self):
         session = self.session(document(queued_job("job-a"), queued_job("job-b"), queued_job("job-c")))
@@ -923,7 +1024,7 @@ class TheList(Case):
         self.assertEqual(rows, ["job-a", "job-b", "job-c"])       # it keeps its place until the operator moves
         session.key("open")
         detail = self.painted(session).lines
-        self.assertEqual(detail[0], "job-b" + job_tui.ABSENT)
+        self.assertEqual(words(detail), "job-b" + job_tui.ABSENT)
         self.assertIn("Esc back", detail[-1])
         session.key("back")
         session.key("down")
@@ -958,8 +1059,7 @@ class TheDetail(Case):
         self.assertEqual(session.state.stage_id, "job-a/review")
         phases = seen(after, "job-a")["phases"]
         review = phases[1]
-        width = max(15, *(len(one["phase_label"]) for one in phases))
-        self.assertEqual(self.selected_line(session, columns=160), "> " + review["phase_label"].ljust(width) + " " + review["row_position"])
+        self.assertEqual(phase_rows([self.selected_line(session, columns=160)]), [(True, "2", review["phase_label"], review["row_position"])])
         gone = held_job("job-a")
         gone["stages"] = gone["stages"][:1]
         self.fed.next = document(gone)
@@ -988,114 +1088,169 @@ def long_job(job_id="field-survey"):
 
 class TheDetailOfALongPhase(Case):
     """Review 2026-11-26T03-55-01Z [2]: a selected phase taller than the screen
-    showed only its first lines, and no key reached the rest."""
+    showed only its first lines, and no key reached the rest. 09R: the phase
+    is in the pane below the Phases list; Enter gives the pane the keys, and
+    its row stays selected in the list while its lines move."""
 
     def setUp(self):
         self.doc = document(long_job(), schema=stack.MANUAL_STATUS_SCHEMA)
         self.view = seen(self.doc, "field-survey")
         self.guide = self.view["phases"][0]
-        self.block = job_tui._phase_block(self.guide, True, 80, label="guide · research", label_width=19)  # as painted at 80 columns
+        label = "guide · research"
+        self.block = job_tui._phase_block(self.guide, True, 80, label=label, label_width=len(label))  # as the pane paints it at 80 columns
         self.session = self.session(self.doc)
         read(self.session)
         self.session.key("open")
 
-    def shown(self, rows=8, columns=80):
+    def shown(self, rows=12, columns=80):
         return self.painted(self.session, rows, columns)
 
     def test_case_06_the_last_fact_of_a_tall_phase_is_reachable_and_the_phase_stays_selected(self):
         self.assertEqual(self.session.state.stage_id, "field-survey/guide")
         first = self.shown()
-        height = 8 - (first.lines.index("") + 1) - 1     # the lines above the blank one, and the key line below
-        self.assertEqual(height, 3)
-        self.assertGreater(len(self.block), height)
+        row = first.lines[first.selected]
+        self.assertEqual(phase_rows([row])[0][:3], (True, "1", "guide · research"))
+        self.assertEqual(first.lines[-1], job_tui.DETAIL_KEYS[:79] + "…")             # the list holds the keys
         last_fact, attribution = "      " + self.guide["facts"][-1], "      " + self.guide["model_attribution"]
         self.assertNotIn(attribution, first.lines)
-        self.assertNotIn(last_fact, first.lines)
-        hidden = len(self.block) - height
-        self.assertEqual(first.lines[-1], job_tui.SCROLL_KEYS % (0, hidden))      # the hint is on screen
-        reached = set(first.lines)
-        for pressed in range(1, hidden + 1):
+        self.session.key("open")                                                      # Enter: the pane holds the keys
+        self.assertEqual(self.session.state.focus, "pane")
+        reached = set(self.shown().lines)
+        for pressed in range(len(self.block)):
             self.session.key("down")
             painted = self.shown()
             self.assertEqual(self.session.state.stage_id, "field-survey/guide", pressed)
-            self.assertEqual(painted.lines[painted.selected], self.block[0])    # its own first line stays selected
-            self.assertEqual(painted.lines[-1], job_tui.SCROLL_KEYS % (pressed, hidden - pressed))
+            self.assertEqual(painted.lines[painted.selected], row)                      # its row stays selected
             reached.update(painted.lines)
         for line in self.block:
-            self.assertIn(line, reached)                                           # every line was shown at some point
+            self.assertIn(line, reached)                                               # every line was shown at some point
         self.assertIn(last_fact, reached)
-        self.assertIn(attribution, self.shown().lines)                            # and the very last line is on screen now
+        self.assertEqual(self.shown().lines[-2], attribution)                         # and the very last line is on screen now
+        place = self.session.state.pane_at
+        self.session.key("down")                                                      # nowhere further
+        self.assertEqual(self.session.state.pane_at, place)
         # a refresh in the middle of it keeps both the phase and the place
         self.fed.next = copy.deepcopy(self.doc)
         read(self.session)
-        self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", hidden))
+        self.assertEqual((self.session.state.stage_id, self.session.state.pane_at), ("field-survey/guide", place))
         self.assertIn(attribution, self.shown().lines)
-        # only now does ↓ leave the phase
+        # Esc gives the keys back to the list; only then does ↓ select the next phase, from its top
+        self.session.key("back")
+        self.assertEqual((self.session.state.screen, self.session.state.focus), (job_tui.DETAIL, "list"))
         self.session.key("down")
-        self.assertEqual(self.session.state.stage_id, "field-survey/overview")
-        self.assertEqual(self.shown().lines[-1], job_tui.SCROLL_KEYS % (0, hidden))
-        # ↑ returns to the phase above at its last lines, and on up to its first
+        self.assertEqual((self.session.state.stage_id, self.session.state.pane_at), ("field-survey/overview", (0, 0)))
         self.session.key("up")
-        self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", hidden))
-        for _ in range(hidden):
-            self.session.key("up")
-        self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", 0))
+        self.assertEqual((self.session.state.stage_id, self.session.state.pane_at), ("field-survey/guide", (0, 0)))
         self.assertEqual(self.shown().lines, first.lines)
-        self.session.key("up")                                                    # nothing above the first phase
-        self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", 0))
+        self.session.key("up")                                                        # above the first phase: the Job's information
+        self.assertTrue(self.session.state.info)
+        self.session.key("up")
+        self.assertTrue(self.session.state.info)
 
     def test_step_spare_moves_the_end_and_page_limits_by_the_freshness_row(self):
         # 05I: a fresh snapshot paints no freshness line, so one more row is visible and
         # one fewer line is hidden; `spare=1` says so, `spare=0` is the stale layout.
-        state, view = self.session.state, self.session.view
-        stale_end = job_tui.step(state, "end", view, rows=8, columns=80, spare=0)
-        fresh_end = job_tui.step(state, "end", view, rows=8, columns=80, spare=1)
-        self.assertEqual(stale_end.stage_line, fresh_end.stage_line + 1)
-        self.assertGreater(fresh_end.stage_line, 0)
-        for key in ("pgdn", "down"):
-            stale = job_tui.step(state, key, view, page=100, rows=8, columns=80, spare=0)
-            fresh = job_tui.step(state, key, view, page=100, rows=8, columns=80, spare=1)
-            self.assertLessEqual(fresh.stage_line, stale.stage_line)
-        far = job_tui.step(state, "pgdn", view, page=1000, rows=8, columns=80, spare=1)
-        self.assertEqual(far.stage_line, fresh_end.stage_line)
+        state, view = dataclasses.replace(self.session.state, focus="pane"), self.session.view
+        stale_end = job_tui.step(state, "end", view, rows=12, columns=80, spare=0)
+        fresh_end = job_tui.step(state, "end", view, rows=12, columns=80, spare=1)
+        self.assertEqual(stale_end.pane_at, (0, fresh_end.pane_at[1] + 1))
+        self.assertGreater(fresh_end.pane_at, (0, 0))
+        at_end = dataclasses.replace(state, pane_at=stale_end.pane_at)
+        for key in ("pgdn", "down", "half-down"):
+            # From the stale end, the stale layout has nowhere to go; the fresh one clamps to its own, earlier, end.
+            stale = job_tui.step(at_end, key, view, rows=12, columns=80, spare=0)
+            fresh = job_tui.step(at_end, key, view, rows=12, columns=80, spare=1)
+            self.assertEqual((stale.pane_at, fresh.pane_at), (stale_end.pane_at, fresh_end.pane_at))
+        far = job_tui.step(state, "pgdn", view, rows=4 + len(self.block), columns=80, spare=1)
+        self.assertLessEqual(far.pane_at, fresh_end.pane_at)
         # The fresh paint of the spare=1 state needs no clamping; the stale one does.
         self.session.state = fresh_end
-        self.assertEqual(self.shown().state.stage_line, fresh_end.stage_line)
+        self.assertEqual(self.shown().state.pane_at, fresh_end.pane_at)
         self.session.state = stale_end
-        self.assertEqual(self.shown().state.stage_line, fresh_end.stage_line)
+        self.assertEqual(self.shown().state.pane_at, fresh_end.pane_at)
 
     def test_end_reaches_the_last_line_under_a_team_notice(self):
-        """08D review r1: the team notice takes a row under the title, and the scroll limits count it, so End still
+        """08D review r1: the team notice takes a row under the title, and the pane's limits count it, so End still
         shows the last phase's last line."""
         self.session.state = dataclasses.replace(self.session.state, retired="retired: the team name acme names the live instance /i/acme")
         self.shown()
         self.session.key("end")
+        self.session.key("open")
+        self.session.key("end")
         shown = self.shown()
-        self.assertEqual(shown.lines[1], self.session.state.retired)
-        self.assertIn("      " + self.view["phases"][1]["model_attribution"], shown.lines)
+        self.assertEqual(shown.lines[job_tui.HEADER_ROWS], self.session.state.retired)
+        self.assertEqual(shown.lines[-2], "      " + self.view["phases"][1]["model_attribution"])
+
+    def test_at_60_by_8_with_every_notice_a_phase_row_stays_and_end_reaches_the_last_line(self):
+        """09Q review r1: the team notice, a freshness line and the headline reason beneath the two-row header left
+        Details no body row. 09R: the summary and then the reason give way, so one phase row and one pane row stay;
+        End in the pane -- measured at the painted width -- shows the phase's last line."""
+        self.session.state = dataclasses.replace(self.session.state, retired="retired: the team name acme names the live instance /i/acme")
+        self.clocks.wall += 600                           # stale: the freshness line is painted
+        self.assertTrue(self.view["headline_reason"])
+        shown = self.shown(8, 60)
+        self.assertTrue(shown.lines[job_tui.HEADER_ROWS + 1].startswith("!! STALE"), shown.lines)
+        self.assertIsNotNone(shown.selected)
+        self.assertLess(shown.selected, 7, shown.lines)       # a phase row, never the key bar
+        self.assertIn("guide", shown.lines[shown.selected])
+        self.session.key("open")
+        for _ in range(3):
+            self.session.key("end")
+            shown = self.shown(8, 60)
+        held = self.session.view.job(self.session.state.job_id)
+        label = "guide · research"
+        block = job_tui._phase_block(held[1]["phases"][0], True, 60, label=label, label_width=len(label))
+        self.assertEqual(shown.lines[-2], block[-1], shown.lines)
+
+    def test_end_measures_the_phase_at_the_painted_width(self):
+        """09Q review r1 (K): a stale queued Job at 60x8 -- its phase wraps at 60 columns, so End measured without
+        the width stopped short and its last wrapped line stayed hidden."""
+        session = Case.session(self, document(queued_job("job-a")), diagnostics=False)   # the plain phase wraps at 60
+        read(session)
+        session.key("open")
+        session.key("open")
+        self.clocks.wall += 600
+        for _ in range(3):
+            session.frame(8, 60)
+            session.key("end")
+        shown = session.frame(8, 60)
+        held = session.view.job(session.state.job_id)
+        pane = job_tui._detail_page(session.state, session.view, held, 8, 60, [""])["pane"]
+        wide = job_tui._detail_page(session.state, session.view, held, 8, 1 << 10, [""])["pane"]
+        self.assertGreater(sum(len(pane.block(index)) for index in range(pane.count)),
+                           sum(len(wide.block(index)) for index in range(wide.count)))     # it wraps
+        self.assertEqual(shown.lines[-2], pane.block(pane.count - 1)[-1], shown.lines)
 
     def test_case_10_page_home_and_end_within_and_between_tall_phases(self):
-        first = self.shown()
-        hidden = len(self.block) - (8 - (first.lines.index("") + 1) - 1)
+        self.shown()                                                               # the keys move through the painted size
+        self.session.key("open")
+        height = job_tui._detail_page(self.session.state, self.session.view, self.session.view.job(self.session.state.job_id),
+                                      12, 80, [])["pane height"]
         self.session.key("pgdn")
-        self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", min(hidden, 10)))
+        self.assertEqual((self.session.state.stage_id, self.session.state.pane_at), ("field-survey/guide", (0, height)))
+        self.session.key("half-up")
+        self.assertEqual(self.session.state.pane_at, (0, height - height // 2))
         self.session.key("pgup")
-        self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", 0))
-        self.shown()
-        self.session.key("end")
+        self.assertEqual(self.session.state.pane_at, (0, 0))
+        self.session.key("g")
+        self.session.key("g")                                                      # gg: the top
+        self.assertEqual(self.session.state.pane_at, (0, 0))
+        self.session.key("back")
+        self.session.key("end")                                                    # in the list, End selects the last phase
         self.assertEqual(self.session.state.stage_id, "field-survey/overview")
+        self.session.key("open")
+        self.session.key("end")
         overview = "      " + self.view["phases"][1]["model_attribution"]
-        self.assertIn(overview, self.shown().lines)                               # End shows the last phase's last line
-        self.session.key("home")
-        self.assertEqual((self.session.state.stage_id, self.session.state.stage_line), ("field-survey/guide", 0))
-        self.session.key("end")
-        self.session.key("pgup")
-        self.assertEqual(self.session.state.stage_id, "field-survey/overview")
-        # on a screen that holds everything nothing scrolls and the plain hint is back
-        tall = self.shown(rows=40)
-        self.assertEqual(tall.lines[-1], job_tui.DETAIL_KEYS)
-        self.assertEqual(self.session.state.stage_line, 0)
-        for line in job_tui._phase_block(self.view["phases"][1], True, 80, label="overview · research", label_width=19):
+        self.assertEqual(self.shown().lines[-2], overview)                         # End shows the last phase's last line
+        self.session.key("back")
+        self.session.key("home")                                                   # Home: the list's first row, the Job's information
+        self.assertTrue(self.session.state.info)
+        self.session.key("down")
+        self.assertEqual((self.session.state.stage_id, self.session.state.pane_at), ("field-survey/guide", (0, 0)))
+        # on a screen that holds everything nothing scrolls
+        tall = self.shown(rows=60)
+        self.assertEqual(tall.lines[-1], job_tui.DETAIL_KEYS[:79] + "…")
+        for line in self.block:
             self.assertIn(line, tall.lines)
 
 
@@ -1111,24 +1266,22 @@ class PhaseNames(Case):
 
     def test_case_01_manual_research_phases_have_distinct_names(self):
         session, phases = self.detail(long_job())
-        lines = self.painted(session, rows=40).lines
-        expected = ["> " + "guide · research".ljust(19) + " " + phases[0]["row_position"],
-                    "  overview · research " + phases[1]["row_position"]]
+        rows = phase_rows(self.painted(session, rows=40).lines)
+        expected = [(True, "1", "guide · research", phases[0]["row_position"]), (False, "2", "overview · research", phases[1]["row_position"])]
         self.assertNotEqual(expected[0][2:], expected[1][2:])
         for row in expected:
-            self.assertIn(row, lines)
-            self.assertIn("research", row)
-        # A named Job also aligns role-derived labels, which carry the honest
+            self.assertIn(row, rows)
+        # A named Job also keeps role-derived labels, which carry the honest
         # "(role)" marker (verify-001) since no template named their phases.
         job = queued_job("job-a")
         job["stages"].append(dict(job["stages"][0], stage_id="job-a/a", kind="research"))
         session, phases = self.detail(job)
-        lines = self.painted(session).lines
-        self.assertIn("> implementation (role) " + phases[0]["row_position"], lines)
-        self.assertIn("  " + "a · research".ljust(21) + " " + phases[1]["row_position"], lines)
+        rows = phase_rows(self.painted(session).lines)
+        self.assertIn((True, "1", "implementation (role)", phases[0]["row_position"]), rows)
+        self.assertIn((False, "2", "a · research", phases[1]["row_position"]), rows)
         job["stages"][1]["stage_id"] = "job-a/overview"
         session, phases = self.detail(job)
-        self.assertIn("> " + "implementation (role)".ljust(21) + " " + phases[0]["row_position"], self.painted(session).lines)
+        self.assertIn((True, "1", "implementation (role)", phases[0]["row_position"]), phase_rows(self.painted(session).lines))
 
     def test_case_02_refresh_preserves_overview_identity_and_label(self):
         job = long_job()
@@ -1142,20 +1295,18 @@ class PhaseNames(Case):
         read(session)
         self.assertEqual(session.state.stage_id, "field-survey/overview")
         self.assertEqual(session.state.stage_at, 0)
-        self.assertEqual(self.selected_line(session, rows=50), "> overview · research " + phases[1]["row_position"])
+        self.assertEqual(phase_rows([self.selected_line(session, rows=50)]), [(True, "1", "overview · research", phases[1]["row_position"])])
 
     def test_case_03_ordinary_rows_are_role_derived_and_say_so(self):
         """Superseded byte-equality (W386361) by verify-001: a Run without a
         template phase name keeps its role-derived label and is marked
         "(role)" rather than silently reading like a template's own name."""
         session, phases = self.detail(held_job("job-a"))
-        lines = self.painted(session).lines
-        width = max(15, *(len(one["phase_label"]) for one in phases))
-        for mark, phase in zip(("> ", "  "), phases):
+        rows = phase_rows(self.painted(session).lines)
+        for number, (chosen, phase) in enumerate(zip((True, False), phases), 1):
             self.assertEqual(phase["phase_label"], phase["role"] + " (role)")
-            row = mark + phase["phase_label"].ljust(width) + " " + phase["row_position"]
-            self.assertIn(row.encode(), [line.encode() for line in lines])
-            self.assertNotIn("·", row)
+            self.assertIn((chosen, str(number), phase["phase_label"], phase["row_position"]), rows)
+            self.assertNotIn("·", phase["phase_label"])
 
     def test_case_04_missing_invalid_and_role_only_ids_keep_old_row(self):
         for identity in ("research", None, 42, [], {}, "", "unknown", "job-a/", "job-a/unknown"):
@@ -1168,15 +1319,13 @@ class PhaseNames(Case):
                 else:
                     phase["stage_id"] = identity
                 session, phases = self.detail(job)
-                row = self.selected_line(session)
-                self.assertEqual(row.encode(), ("> " + "research (role)".ljust(15) + " " + phases[0]["row_position"]).encode())
-                self.assertNotIn("·", row)
+                self.assertEqual(phase_rows([self.selected_line(session)]), [(True, "1", "research (role)", phases[0]["row_position"])])
 
     def test_case_05_prefixed_role_is_not_duplicated(self):
         job = queued_job("job-a")
         job["stages"][0].update(stage_id="job-a/research", kind="research")
         session, phases = self.detail(job)
-        self.assertEqual(self.selected_line(session), "> " + "research (role)".ljust(15) + " " + phases[0]["row_position"])
+        self.assertEqual(phase_rows([self.selected_line(session)]), [(True, "1", "research (role)", phases[0]["row_position"])])
 
     def test_case_06_foreign_prefix_is_shown_whole(self):
         for identity in ("job-ab/overview", "other/overview", "overview", "job-a"):
@@ -1184,28 +1333,34 @@ class PhaseNames(Case):
                 job = queued_job("job-a")
                 job["stages"][0].update(stage_id=identity, kind="research")
                 session, phases = self.detail(job)
-                self.assertEqual(self.selected_line(session), "> " + (identity + " · research").ljust(15) + " " + phases[0]["row_position"])
+                self.assertEqual(phase_rows([self.selected_line(session)]), [(True, "1", identity + " · research", phases[0]["row_position"])])
 
     def test_case_07_long_name_is_ellipsized_without_wrapping(self):
+        """09R: in the Phases list the label is cut to its column with `…`; the pane below says it whole."""
         job = queued_job("job-a")
         job["stages"][0].update(stage_id="job-a/" + "long-name-" * 12, kind="research")
         session, _ = self.detail(job)
+        session.key("diagnostics")    # the plain pane names the phase whole (its diagnostic block cuts its head)
         painted = self.painted(session, columns=60)
-        self.assertEqual(painted.lines[painted.selected], ("> " + "long-name-" * 12)[:59] + "…")
-        self.assertEqual(sum("long-name" in line for line in painted.lines), 1)
+        label = ("long-name-" * 12)[:job_tui.STEP_WIDTHS[1] - 1] + "…"
+        self.assertEqual(phase_rows([painted.lines[painted.selected]])[0][2], label)
+        self.assertEqual(sum("long-name" in line for line in painted.lines[:painted.selected + 1]), 1)
         self.assertTrue(all(len(line) <= 60 for line in painted.lines))
+        self.assertIn("long-name-" * 12, "".join(line.strip() for line in painted.lines[painted.selected + 1:]))
 
     def test_case_08_tall_phase_keeps_named_first_line_pinned(self):
+        """09R: the selected row stays in the list while its phase scrolls in the pane below (Enter, then ↓)."""
         session, phases = self.detail(long_job())
-        first = self.painted(session, rows=8)
-        expected = "> " + "guide · research".ljust(19) + " " + phases[0]["row_position"]
-        self.assertEqual(first.lines[first.selected], expected)
+        first = self.painted(session, rows=12)
+        expected = first.lines[first.selected]
+        self.assertEqual(phase_rows([expected]), [(True, "1", "guide · research", phases[0]["row_position"])])
+        session.key("open")
         session.key("down")
-        second = self.painted(session, rows=8)
+        second = self.painted(session, rows=12)
         self.assertEqual(second.lines[second.selected], expected)
         self.assertEqual(session.state.stage_id, "field-survey/guide")
-        self.assertEqual(session.state.stage_line, 1)
-        self.assertNotEqual(first.lines[first.selected + 1], second.lines[second.selected + 1])
+        self.assertEqual(session.state.pane_at, (0, 1))
+        self.assertNotEqual(first.lines[-2], second.lines[-2])
 
     def test_case_09_vanished_named_phase_keeps_absent_line(self):
         job = long_job()
@@ -1219,9 +1374,9 @@ class PhaseNames(Case):
     def test_case_10_named_labels_leave_other_phase_lines_and_list_unchanged(self):
         job = long_job()
         session, phases = self.detail(job)
-        lines = self.painted(session, rows=40).lines
+        lines = self.painted(session, rows=60).lines
         old_block = job_tui._phase_block(phases[0], True, 100)
-        at = lines.index("> " + "guide · research".ljust(19) + " " + phases[0]["row_position"])
+        at = lines.index("> guide · research " + phases[0]["row_position"])     # 09R: the pane's diagnostic block
         self.assertEqual(list(lines[at + 1:at + len(old_block)]), old_block[1:])
         session.key("back")
         before = self.painted(session).lines
@@ -1246,7 +1401,7 @@ class Freshness(Case):
             self.assertNotIn("STALE", self.text(session))
             self.assertFalse(any(line.startswith("observed ") for line in self.painted(session).lines))
             self.clocks.wall = EPOCH + 30
-            said = self.painted(session).lines[1]
+            said = self.painted(session).lines[job_tui.HEADER_ROWS]
             self.assertEqual(said, "!! STALE observed 30s ago; observed " + NOW)
             later = (datetime.datetime.fromtimestamp(EPOCH + 30, datetime.timezone.utc)
                      .isoformat(timespec="milliseconds").replace("+00:00", "Z"))
@@ -1256,7 +1411,7 @@ class Freshness(Case):
         # Reading the same old observation again does not make it fresh.
         self.clocks.wall = EPOCH + 600
         read(session)
-        self.assertIn("!! STALE", self.painted(session).lines[1])
+        self.assertIn("!! STALE", self.painted(session).lines[job_tui.HEADER_ROWS])
         self.assertEqual(job_observation.STALE_SECONDS, 30.0)
 
     def test_case_07b_a_fresh_snapshot_has_no_freshness_line_and_the_body_gains_a_row(self):
@@ -1315,11 +1470,12 @@ class Freshness(Case):
         # The project-filter failure screen has no blank in the freshness line's place.
         broken = job_tui.View(failure="project filter is broken")
         fresh = job_tui.frame(session.state, session.snapshot, 100.0, EPOCH + 29, 12, 100, view=broken).lines
-        self.assertEqual(fresh[:2], ("[Jobs][Workers][Help]  Project filter unavailable", "project filter is broken"))  # 083: still the Jobs view
+        head = ("[J Jobs][W Workers][? Help]", justified("", "Project filter unavailable", 100))      # 083: still the Jobs view
+        self.assertEqual(fresh[:3], head + ("project filter is broken",))
         self.assertEqual(len(fresh), 12)
         stale = job_tui.frame(session.state, session.snapshot, 100.0, EPOCH + 31, 12, 100, view=broken).lines
-        self.assertEqual(stale[:3], ("[Jobs][Workers][Help]  Project filter unavailable", stale[1], "project filter is broken"))
-        self.assertTrue(stale[1].startswith("!! STALE"))
+        self.assertEqual(stale[:4], head + (stale[2], "project filter is broken"))
+        self.assertTrue(stale[2].startswith("!! STALE"))
         self.assertEqual(len(stale), 12)
 
     def test_case_08_a_failed_read_says_why_and_keeps_the_last_good_content(self):
@@ -1335,20 +1491,20 @@ class Freshness(Case):
             with self.subTest(failure=repr(failure)[:40]):
                 session = self.session(good)
                 read(session)
-                kept = self.painted(session).lines[2:5]  # fresh: no freshness line above them
+                kept = self.painted(session).lines[3:6]  # fresh: no freshness line above them
                 self.clocks.advance(7)
                 self.fed.next = failure
                 read(session)
                 painted = self.painted(session, columns=260)
-                self.assertEqual(painted.lines[1], "!! DISCONNECTED last read 7s ago; observed " + NOW + "; "
+                self.assertEqual(painted.lines[2], "!! DISCONNECTED last read 7s ago; observed " + NOW + "; "
                                  + str(session.snapshot.failure))
                 self.assertTrue(str(session.snapshot.failure))
                 # on a narrow terminal the cause is what is cut, never the ages
-                self.assertTrue(self.painted(session, columns=60).lines[1].startswith(
+                self.assertTrue(self.painted(session, columns=60).lines[2].startswith(
                     "!! DISCONNECTED last read 7s ago; observed 2026-11-26T12:00"))
-                self.assertEqual(self.painted(session).lines[3:6], kept)
+                self.assertEqual(self.painted(session).lines[4:7], kept)
                 session.key("open")
-                self.assertTrue(self.painted(session).lines[1].startswith("!! DISCONNECTED "))
+                self.assertTrue(self.painted(session).lines[2].startswith("!! DISCONNECTED "))
                 self.fed.next = good
                 read(session)
                 self.assertNotIn("DISCONNECTED", self.text(session))
@@ -1356,10 +1512,10 @@ class Freshness(Case):
     def test_case_09_no_status_file_at_start_says_not_read_yet_and_stays_up(self):
         session = self.session(FileNotFoundError(2, "No such file or directory"))
         first = self.painted(session)
-        self.assertEqual(first.lines[1], "Loading first snapshot…")
-        self.assertNotIn("0 Jobs", first.lines[0])
+        self.assertEqual(first.lines[2], "Loading first snapshot…")
+        self.assertNotIn("0 Jobs", "".join(first.lines[:2]))
         read(session)
-        said = self.painted(session).lines[1]
+        said = self.painted(session).lines[2]
         self.assertTrue(said.startswith("not read yet"), said)
         self.assertIn("FileNotFoundError", said)
         for key in ("down", "open", "back", "next", "read"):
@@ -1392,10 +1548,11 @@ class Keys(Case):
         session.key("down")
         session.key("open")
         self.assertEqual((session.state.screen, session.state.stage_id), ("detail", "job-b/implementation"))
-        for key, expected in (("up", "job-b/implementation"), ("down", "job-b/review"), ("down", "job-b/review"),
-                              ("home", "job-b/implementation"), ("end", "job-b/review")):
+        # 09R: above the first phase is the Job's information row (Home goes there too).
+        for key, expected in (("up", (True, "job-b/implementation")), ("down", (False, "job-b/implementation")), ("down", (False, "job-b/review")),
+                              ("down", (False, "job-b/review")), ("home", (True, "job-b/review")), ("end", (False, "job-b/review"))):
             session.key(key)
-            self.assertEqual(session.state.stage_id, expected, key)
+            self.assertEqual((session.state.info, session.state.stage_id), expected, key)
         held = session.state
         self.assertEqual(session.key("next"), held)               # n belongs to the list
         session.key("back")
@@ -1649,8 +1806,8 @@ class WhatItIsBuiltOn(Case):
         session.key("down")
         session.key("open")
         detail = self.painted(session, columns=120).lines
-        self.assertEqual(detail[0], "study-closed   " + seen(doc, "study-closed")["labelled_headline"])   # 098: the binding is in the body
-        self.assertIn(seen(doc, "study-closed")["summary"], detail[2])
+        self.assertEqual(words(detail), "study-closed   " + seen(doc, "study-closed")["labelled_headline"])   # 098: the binding is in the body
+        self.assertIn(seen(doc, "study-closed")["summary"], detail[4])
 
     def test_case_16_it_edits_nothing_it_is_built_on_and_is_reachable_beside_monitor(self):
         source = (_PYTHON / "tools" / "job_tui.py").read_text()
@@ -1685,8 +1842,7 @@ class WhatItIsBuiltOn(Case):
         session.key("open")
         session.key("down")
         lines = self.painted(session, columns=120).lines
-        width = max(15, *(len(one["phase_label"]) for one in phases))
-        at = lines.index("> " + review["phase_label"].ljust(width) + " " + review["row_position"])
+        at = lines.index("> " + review["phase_label"] + " " + review["row_position"])   # 09R: the selected phase's pane
         self.assertEqual(lines[at + 1].strip(), review["reason"])
 
 
@@ -1719,7 +1875,7 @@ class ProjectFilters(Case):
                 self.assertEqual(session.state.project, project)
                 self.assertEqual(session.view.ids(), ids)
                 self.assertIn(f"Filter: {name}; 1 Job(s) have unavailable bindings; Jobs: visible",
-                              self.painted(session, columns=200).lines[1])
+                              self.painted(session, columns=200).lines[2])
                 session.key("filter")
         session.filter(first)
         self.fed.next = copy.deepcopy(doc)
@@ -1748,7 +1904,7 @@ class ProjectFilters(Case):
                 self.assertEqual(session.state.project, project)
                 self.assertEqual(session.view.ids(), ["known"])
                 self.assertIn(f"Filter: Project name unavailable ({project}); Jobs: visible",
-                              self.painted(session, columns=200).lines[1])
+                              self.painted(session, columns=200).lines[2])
 
     def test_cycle_handles_unknown_binding_and_empty_catalog_project(self):
         from baton_v12.job_manager import project_views
@@ -1812,6 +1968,7 @@ class ProjectFilters(Case):
         self.assertEqual(session.state.job_id, second)
         session.key("open")
         self.assertIn("Design review", self.text(session))
+        session.key("home")    # 09R: the Job's information is the Phases list's first row
         self.assertIn("project-b", self.text(session))
         # A changed filter deliberately clears the excluded detail selection.
         session.filter("empty")
@@ -2007,7 +2164,7 @@ class WorkIdentity(Case):
                                     for row, start, end in painted.highlights))
                 session.key('back')
                 session.key('open')
-                self.assertTrue(session.frame(24, 200).lines[0].startswith(work['display_name'] + '   '))   # 098: no project | team in the title
+                self.assertTrue(words(session.frame(24, 200).lines).startswith(work['display_name'] + '   '))   # 098: no project | team in the title
                 self.assertIn(work['work_id'], self.text(session))
                 session.key('back')
         self.assertEqual(works, original)
@@ -2738,7 +2895,7 @@ class LayoutNomination(unittest.TestCase):
         that are not reason or Work-id continuations (content at column 4),
         beneath the pinned column header and its rule (05D)."""
         painted = self.session.frame(rows, columns)
-        body = painted.lines[5:rows - 1]
+        body = painted.lines[job_tui.HEADER_ROWS + 4:rows - 1]
         shown = [line for line in body
                  if line.strip() and not (line.startswith('    ') and line[4] != ' ')]
         return painted, shown
@@ -2879,8 +3036,8 @@ class UppercaseJobStatus(Case):
                 self.assertTrue(self.selected_line(session, columns=300).endswith(index_headline))
                 self.assertIn('Keep Mixed Case', self.selected_line(session, columns=300))
                 session.key('open')
-                self.assertTrue(self.painted(session, columns=300).lines[0].endswith(expected))
-                self.assertIn('Keep Mixed Case', self.painted(session, columns=300).lines[0])
+                self.assertTrue(words(self.painted(session, columns=300).lines).endswith(expected))
+                self.assertIn('Keep Mixed Case', words(self.painted(session, columns=300).lines))
                 if observed['headline_reason']:
                     self.assertIn(observed['headline_reason'], self.text(session, columns=300))
                 self.assertEqual(session.view.job(job['job_id'])[1]['labelled_headline'], observed['labelled_headline'])
@@ -2909,7 +3066,7 @@ class UppercaseJobStatus(Case):
         session.key('down')
         self.assertEqual(session.state.job_id, 'decision')
         session.key('open')
-        self.assertIn('DECISION', self.painted(session, columns=300).lines[0])
+        self.assertIn('DECISION', words(self.painted(session, columns=300).lines))
         session.key('back')
         session.key('archive-filter')
         self.assertEqual(session.view.ids(), ['archived'])
@@ -3072,13 +3229,13 @@ class DecisionStatus(Case):
         commands only, never legends or state information; `?` explains M, the
         blank marker and every other row marker and cell."""
         import re
-        for bar in (job_tui.LIST_KEYS, job_tui.DETAIL_KEYS, job_tui.WORKERS_KEYS, job_tui.SCROLL_KEYS, job_tui.ABSENT_KEYS, job_tui.HELP_KEYS):
+        for bar in (job_tui.LIST_KEYS, job_tui.DETAIL_KEYS, job_tui.WORKERS_KEYS, job_tui.PANE_KEYS % job_tui.PANE_ON_PHASES, job_tui.PANE_KEYS % job_tui.PANE_ELSEWHERE, job_tui.THREAD_KEYS, job_tui.ABSENT_KEYS, job_tui.HELP_KEYS):
             self.assertNotIn('manual', bar)
             self.assertNotIn('blank', bar)
             self.assertNotIn(';', bar)
             # Every entry is a key (or key span) followed by its action.
             for entry in [one.strip() for one in re.split(r'\s{2,}|\|', bar) if one.strip()]:
-                self.assertRegex(entry, r'^(\?|:|/|[A-Za-z]|↑↓|Enter|Esc|Backspace|PgUp/PgDn|Home/End|:jobs)( \S+)* ?', entry)
+                self.assertRegex(entry, r'^(\?|:|/|[A-Za-z0-9]|↑↓|Enter|Esc|Backspace|PgUp/PgDn|Home/End|:jobs)( \S+)* ?', entry)
         for words in ('M manual', 'blank: automatic, or no Run', '> marks the selected', 'phase/attempt/round',
                       'the team and project', 'regex, whole label', 'not in the current snapshot', 'host/<phase>', '? marks a contradiction'):
             self.assertIn(words, job_tui.HELP)
@@ -3296,7 +3453,7 @@ class CompactWorkerHeader(Case):
                 doc = self.snapshot(count)
                 original = copy.deepcopy(doc)
                 session, painted = self.header(doc)
-                self.assertEqual(painted.lines[3], f"Workers {count} · busy 0 · idle {count} · held 0 · unavailable 0 · bound 0 · draining 0")
+                self.assertEqual(painted.lines[4], f"Workers {count} · busy 0 · idle {count} · held 0 · unavailable 0 · bound 0 · draining 0")
                 self.assertEqual(sum(line.startswith("Workers ") for line in painted.lines), 1)
                 self.assertEqual(sum(NOW in line for line in painted.lines), 0)
                 self.assertFalse(any(line.startswith("Safe to stop:") for line in painted.lines))
@@ -3320,9 +3477,9 @@ class CompactWorkerHeader(Case):
         workers[2].update(classification="UNKNOWN", blockers=["live or uncertain runtime: attempt-running-job"])
         workers[3].update(classification="UNKNOWN", runtime_revision=None)
         _, painted = self.header(doc)
-        self.assertEqual(painted.lines[3], "Workers 4 · busy 1 · idle 1 · held 1 · unavailable 1 · bound 2 · draining 1")
-        self.assertIn("Safe to stop: no/unknown", painted.lines[2])
-        self.assertIn("ready to switch: no/unknown", painted.lines[2])
+        self.assertEqual(painted.lines[4], "Workers 4 · busy 1 · idle 1 · held 1 · unavailable 1 · bound 2 · draining 1")
+        self.assertIn("Safe to stop: no/unknown", painted.lines[3])
+        self.assertIn("ready to switch: no/unknown", painted.lines[3])
 
     def test_recovery_missing_and_uncertain_observations_are_unavailable(self):
         for runtime, allocation, revision, blockers in (
@@ -3339,12 +3496,12 @@ class CompactWorkerHeader(Case):
                 doc["admission_control"]["workers"][0].update(
                     allocations=[dict(assignment_id="attempt-busy", allocation_state=allocation)], runtime_revision=revision, blockers=blockers)
                 _, painted = self.header(doc)
-                self.assertIn("busy 0 · idle 0 · held 0 · unavailable 1", painted.lines[3])
+                self.assertIn("busy 0 · idle 0 · held 0 · unavailable 1", painted.lines[4])
         # A runtime for a different attempt must not prove this allocation busy.
         doc["admission_control"]["workers"][0].update(
             allocations=[dict(assignment_id="another-attempt", allocation_state="reserved")], runtime_revision=1, blockers=[])
         _, painted = self.header(doc)
-        self.assertIn("busy 0 · idle 0 · held 0 · unavailable 1", painted.lines[3])
+        self.assertIn("busy 0 · idle 0 · held 0 · unavailable 1", painted.lines[4])
 
     def test_safety_answers_are_preserved_and_not_inferred_from_idle_counts(self):
         for safe in (False, True):
@@ -3356,10 +3513,10 @@ class CompactWorkerHeader(Case):
                 held["drain"]["open"] = dict(epoch=7)
                 held["stop"]["open"] = dict(epoch=8)
                 _, painted = self.header(doc)
-                self.assertIn("Admission: drained epoch 7; Safe to stop: " + ("yes" if safe else "no/unknown"), painted.lines[2])
-                self.assertIn("ready to switch: " + ("yes" if ready else "no/unknown"), painted.lines[2])
-                self.assertIn("execution: stopped epoch 8; pending: 0", painted.lines[2])
-                self.assertTrue(painted.lines[3].startswith("Workers 0 · busy 0 · idle 0"))
+                self.assertIn("Admission: drained epoch 7; Safe to stop: " + ("yes" if safe else "no/unknown"), painted.lines[3])
+                self.assertIn("ready to switch: " + ("yes" if ready else "no/unknown"), painted.lines[3])
+                self.assertIn("execution: stopped epoch 8; pending: 0", painted.lines[3])
+                self.assertTrue(painted.lines[4].startswith("Workers 0 · busy 0 · idle 0"))
 
     def test_narrow_terminal_truncates_without_consuming_job_rows(self):
         doc = self.snapshot(13)
@@ -3368,7 +3525,7 @@ class CompactWorkerHeader(Case):
             self.assertEqual(len(painted.lines), 12)
             self.assertTrue(all(len(line) <= columns for line in painted.lines))
             self.assertEqual(sum(line.startswith("Workers ") for line in painted.lines), 1)
-            self.assertIn("Safe to stop: no/unknown", painted.lines[2])
+            self.assertIn("Safe to stop: no/unknown", painted.lines[3])
             self.assertIsNotNone(painted.selected)
         _, painted = self.header(doc, 20)
         self.assertTrue(painted.lines[0].startswith("terminal too small"))
@@ -3385,9 +3542,9 @@ class CompactWorkerHeader(Case):
         session, initial = self.header(doc)
         session.filter(project)
         filtered = self.painted(session, rows=12, columns=240)
-        self.assertEqual(initial.lines[3], filtered.lines[3])
-        self.assertIn("1 needs a decision", initial.lines[0])
-        self.assertIn("1 needs a decision", filtered.lines[0])
+        self.assertEqual(initial.lines[4], filtered.lines[4])
+        self.assertIn("1 needs a decision", initial.lines[1])
+        self.assertIn("1 needs a decision", filtered.lines[1])
 
     def test_cli_worker_and_request_details_are_preserved(self):
         from baton_v12.job_manager.admission_drain import summary
@@ -3400,8 +3557,8 @@ class CompactWorkerHeader(Case):
         self.assertEqual(detail[2:6], [f"worker-{index}: IDLE; outstanding bindings: 0" for index in range(4)])
         self.assertTrue(detail[1].startswith("Safe to stop:"))
         _, painted = self.header(doc)
-        self.assertEqual(list(painted.lines[4:7]), detail[6:])
-        self.assertIn("pending: 3", painted.lines[2])
+        self.assertEqual(list(painted.lines[5:8]), detail[6:])
+        self.assertIn("pending: 3", painted.lines[3])
 
     def test_absent_and_unavailable_admission_do_not_invent_counts(self):
         for admission in (None, dict(unavailable="simulated read failure")):
@@ -3503,13 +3660,15 @@ class CommandMode(Case):
         self.assertEqual(session.state.screen, job_tui.WORKERS)
         # 083: every view's title starts with the tab bar, its own tab marked.
         painted = self.painted(session)
-        self.assertTrue(painted.lines[0].startswith("[Jobs][Workers][Help]  Workers"), painted.lines[0])
-        self.assertEqual(painted.lines[0][slice(*painted.tab)], "[Workers]")
+        self.assertEqual(painted.lines[0], "[J Jobs][W Workers][? Help]")
+        self.assertTrue(words(painted.lines).startswith("Workers"), painted.lines[:2])
+        self.assertEqual(painted.lines[0][slice(*painted.tab)], "[W Workers]")
         self.typed(session, "jobs")
         self.assertEqual(session.state.screen, job_tui.LIST)
         painted = self.painted(session)
-        self.assertTrue(painted.lines[0].startswith("[Jobs][Workers][Help]  "), painted.lines[0])
-        self.assertEqual(painted.lines[0][slice(*painted.tab)], "[Jobs]")
+        self.assertEqual(painted.lines[0], "[J Jobs][W Workers][? Help]")
+        self.assertRegex(words(painted.lines), r"^\d+ Jobs? · ")
+        self.assertEqual(painted.lines[0][slice(*painted.tab)], "[J Jobs]")
         self.typed(session, "workers")
         session.key("back")
         self.assertEqual(session.state.screen, job_tui.LIST)
@@ -3666,16 +3825,16 @@ class CommandHelp(Case):
         self.typed(session, "help")
         self.assertEqual(session.state.screen, job_tui.HELP_PAGE)
         lines = self.body(session, 40, 100)
-        self.assertEqual(lines[0], "[Jobs][Workers][Help]  commands and keys")
+        self.assertEqual(lines[:2], ("[J Jobs][W Workers][? Help]", justified("", "commands and keys", 100)))
         self.assertEqual(lines[-1], job_tui.HELP_KEYS)
-        self.assertEqual(lines[2:8], (
+        self.assertEqual(lines[3:9], (
             "Commands — type : and a command; Tab completes, Enter runs, Esc cancels",
             "  :help [command]   list every command, or explain one",
             "  :jobs             open the Job list",
             "  :workers          open the workers page",
             "  :help <command> explains one command: its usage, what it does and examples.",
             ""))
-        self.assertEqual(lines[8], "Keys on the Job list (where :help was opened)")
+        self.assertEqual(lines[9], "Keys on the Job list (where :help was opened)")
         wide = self.body(session, 40, 160)                           # no description wraps here
         for key, said in job_tui.BINDINGS[job_tui.LIST] + job_tui.EVERYWHERE:
             self.assertTrue(any(line.startswith("  " + key + "  ") and line.endswith(said) for line in wide), key)
@@ -3692,7 +3851,7 @@ class CommandHelp(Case):
         self.typed(session, "help")
         lines = self.body(session, 40, 100)
         self.assertIn("Keys on a Job's Details (where :help was opened)", lines)
-        self.assertIn("  i                   open the Job's main inbox (a Job with a Run)", lines)
+        self.assertTrue(any(line.startswith("  i  ") and line.endswith("open the Job's main inbox (a Job with a Run)") for line in lines))
         self.assertNotIn("  L                   edit the label filter (+include -exclude)", lines)
         # Asked again from the help page (or for a command and back): the origin holds.
         self.typed(session, "help jobs")
@@ -3722,14 +3881,14 @@ class CommandHelp(Case):
                 session = self.typed(self.opened(), "help")
                 first = self.painted(session, rows, columns)
                 whole = job_tui._help_lines(session.state, columns)
-                height = rows - 3
+                height = rows - job_tui.HEADER_ROWS - 2         # 09Q: the two header rows, a blank and the key bar
                 self.assertTrue(all(len(line) <= columns for line in whole))
-                self.assertEqual(first.lines[0], "[Jobs][Workers][Help]  commands and keys")
+                self.assertEqual(first.lines[:2], ("[J Jobs][W Workers][? Help]", justified("", "commands and keys", columns)))
                 self.assertEqual(first.lines[-1], job_tui.HELP_KEYS)
-                self.assertEqual(list(first.lines[2:-1]), (whole + [""] * height)[:height])
+                self.assertEqual(list(first.lines[3:-1]), (whole + [""] * height)[:height])
                 self.assertIsNone(first.selected)
                 limit = max(0, len(whole) - height)
-                seen = list(first.lines[2:-1])
+                seen = list(first.lines[3:-1])
                 for _ in range(limit):
                     session.key("down")
                     seen.append(self.painted(session, rows, columns).lines[-2])
@@ -3753,8 +3912,8 @@ class CommandHelp(Case):
         session.key("back")
         self.clocks.advance(60)
         lines = self.body(session)
-        self.assertTrue(lines[1].startswith("!! STALE"), lines[1])
-        self.assertEqual(lines[3], "Commands — type : and a command; Tab completes, Enter runs, Esc cancels")
+        self.assertTrue(lines[2].startswith("!! STALE"), lines[2])
+        self.assertEqual(lines[4], "Commands — type : and a command; Tab completes, Enter runs, Esc cancels")
 
     def test_help_for_one_command_shows_its_usage_description_and_examples(self):
         for name, known in job_tui.COMMANDS.items():
@@ -3763,10 +3922,10 @@ class CommandHelp(Case):
                     session = self.typed(self.opened(), "help " + spelled)
                     self.assertEqual((session.state.screen, session.state.help_topic), (job_tui.HELP_PAGE, name))
                     lines = self.body(session, 40, 240)
-                    self.assertEqual(lines[0], "[Jobs][Workers][Help]  :" + name)
-                    self.assertEqual(lines[2], ":" + name + " — " + known.purpose)
+                    self.assertEqual((lines[0], words(lines)), ("[J Jobs][W Workers][? Help]", ":" + name))
+                    self.assertEqual(lines[3], ":" + name + " — " + known.purpose)
                     self.assertIn("Usage: " + known.usage, lines)
-                    self.assertIn(known.help, " ".join(" ".join(lines[2:-1]).split()))
+                    self.assertIn(known.help, " ".join(" ".join(lines[3:-1]).split()))
                     self.assertIn("Examples", lines)
                     for line, said in known.examples:
                         self.assertTrue(any(shown.startswith("  " + line + " ") and shown.endswith(said) for shown in lines), line)
@@ -3807,8 +3966,8 @@ class CommandHelp(Case):
         import curses
         self.assertEqual(job_tui.key_name(9, curses), "complete")
         session = self.opened()
-        before = session.state
-        self.assertEqual(session.key("complete"), before)            # outside the command line it is no key
+        self.assertEqual(session.key("complete").screen, job_tui.WORKERS)    # 09R: outside the command line Tab is the next tab
+        self.assertEqual(session.key("back-tab").screen, job_tui.LIST)       # and Shift-Tab the previous one
         session.key("command")
         session.key("complete")                                      # nothing typed: every command is named
         self.assertEqual(self.body(session)[-2:], (":help  :jobs  :workers", ":"))
@@ -3864,8 +4023,9 @@ class CommandHelp(Case):
             if key.isprintable():
                 self.assertIn(key, explained)
         # Every key a bottom bar offers is listed for that bar's screen; a `:word` is a registered command.
-        bars = ((job_tui.LIST, job_tui.LIST_KEYS), (job_tui.DETAIL, job_tui.DETAIL_KEYS), (job_tui.DETAIL, job_tui.SCROLL_KEYS),
-                (job_tui.DETAIL, job_tui.ABSENT_KEYS), (job_tui.WORKERS, job_tui.WORKERS_KEYS))
+        bars = ((job_tui.LIST, job_tui.LIST_KEYS), (job_tui.DETAIL, job_tui.DETAIL_KEYS), (job_tui.DETAIL, job_tui.PANE_KEYS % job_tui.PANE_ON_PHASES),
+                (job_tui.DETAIL, job_tui.PANE_KEYS % job_tui.PANE_ELSEWHERE), (job_tui.DETAIL, job_tui.ABSENT_KEYS), (job_tui.WORKERS, job_tui.WORKERS_KEYS),
+                (job_tui.THREAD, job_tui.THREAD_KEYS))
         for screen, bar in bars:
             listed = everywhere | tokens(job_tui.BINDINGS[screen])
             for entry in [one.strip() for one in re.split(r"\s{2,}|\|", bar) if one.strip()]:
@@ -3907,26 +4067,27 @@ class CommandHelp(Case):
                     self.assertEqual(self.body(session, rows, columns)[-2:], (":help [command] — list every command, or explain one", ":help "))
                     session.key("open")
                     lines = self.body(session, rows, columns)
-                    self.assertEqual((lines[0], lines[-1]), ("[Jobs][Workers][Help]  commands and keys", job_tui.HELP_KEYS))
+                    self.assertEqual((lines[0], words(lines), lines[-1]), ("[J Jobs][W Workers][? Help]", "commands and keys", job_tui.HELP_KEYS))
                     self.assertIn("  :workers          open the workers page", self.body(session, 40, columns))
                     self.body(session, rows, columns)
                     session.key("end")                              # the keys and the paint agree here too
                     self.assertEqual(self.body(session, rows, columns)[-2], job_tui._help_lines(session.state, columns)[-1])
                     self.typed(session, "help workers")
-                    self.assertEqual(self.body(session, rows, columns)[0], "[Jobs][Workers][Help]  :workers")
+                    self.assertEqual(words(self.body(session, rows, columns)), ":workers")
                     self.assertIn("Usage: :workers", self.body(session, 40, columns))
                     session.key("back")
                     self.assertEqual(self.text(session, rows, columns), shown)
                     self.typed(session, "nope")
                     self.assertEqual(self.body(session, rows, columns)[-1], "unknown command :nope — :help lists every command")
                     self.assertIn(before, self.text(session, rows, columns))
-                    session.key("help")                             # the `?` legend as well
-                    self.assertIn("marks the selected row", self.text(session, rows, columns))
+                    session.key("help")                             # 09R: `?` opens the Help tab, its legend at the end
+                    self.assertEqual(session.state.screen, job_tui.HELP_PAGE)
+                    self.assertIn("marks the selected row", " ".join(job_tui._help_lines(session.state, columns)))
         # A page opened while loading stays through the first reading, and Esc opens the list it found.
         session = self.typed(self.session(workers_snapshot()), "help")
-        self.assertTrue(self.body(session)[1].startswith("not read yet"))
+        self.assertTrue(self.body(session)[2].startswith("not read yet"))
         read(session)
-        self.assertEqual(self.body(session)[:2], ("[Jobs][Workers][Help]  commands and keys", ""))
+        self.assertEqual(self.body(session)[:3], ("[J Jobs][W Workers][? Help]", justified("", "commands and keys", 100), ""))
         session.key("back")
         self.assertIn("running-job", self.selected_line(session))
 
@@ -3980,7 +4141,7 @@ class CommandHelp(Case):
         for columns, fits in ((8, True), (7, False)):
             self.assertEqual(all(job_tui.cells(line) <= columns for page in pages for line in job_tui._help_lines(page, columns)), fits)
         # Enlarged again, the answer and the page are whole.
-        self.assertEqual(self.body(session, 24, 100)[0], "[Jobs][Workers][Help]  commands and keys")
+        self.assertEqual(self.body(session, 24, 100)[:2], ("[J Jobs][W Workers][? Help]", justified("", "commands and keys", 100)))
 
     def test_the_details_note_holds_for_a_parked_job_with_and_without_a_run(self):
         """Review r2: PARKED also names an open Job whose Run was cancelled,
@@ -4011,16 +4172,16 @@ class CommandHelp(Case):
             for key in ("home", "end"):
                 session.key(key)
                 stages.append(session.state.stage_id)
-            details[display] = (stages, session.state.stage_line)
-            page = " ".join(" ".join(self.body(self.typed(session, "help"), 60, 100)).split())
+            details[display] = (stages, session.state.pane_at)
+            page = " ".join(" ".join(self.body(self.typed(session, "help"), 80, 100)).split())
             self.assertIn("select the previous or next phase", page)
-            self.assertIn("A Job without a Run has no phases: in its Details the movement keys scroll the lines.", page)
+            self.assertIn(job_tui.NO_RUN_NOTE, page)
             self.assertNotIn("parked Job", page)
             session.key("back")
             session.key("back")
         self.assertEqual(details["0AA"][0], ["cancelled-run/implementation", "cancelled-run/review"])
         self.assertEqual(details["0BB"][0], [None, None])
-        self.assertGreater(details["0BB"][1], 0)                     # End scrolled its lines
+        self.assertGreater(details["0BB"][1], (0, 0))                # End scrolled its lines
 
     def test_answers_are_laid_out_by_display_cells_and_never_lose_their_pointer(self):
         """Review r1 items 3 and 4: wide characters in the echoed word took
@@ -4125,12 +4286,17 @@ class CommandHelp(Case):
             for character, name in job_tui._NAMED.items():
                 if not character.isprintable():
                     continue
+                if (screen, character) in ((job_tui.LIST, "J"), (job_tui.WORKERS, "W")):
+                    continue                                    # 09R: a tab's key on its own tab has nowhere to go
                 acted = False
+                # 09R: on Details, also from its focused pane (Enter), with a committed pane search, and on Messages.
+                firsts = ((), ("home",), ("end",)) + ((("open",), ("open", "search", "text:e", "open"), ("tab-2",))
+                                                      if screen == job_tui.DETAIL else ())
                 for query in ("", "hit"):
-                    for first in (None, "home", "end"):
+                    for first in firsts:
                         session = at(screen, query)
-                        if first:
-                            session.key(first)
+                        for one in first:
+                            session.key(one)
                             self.body(session, 8, 60)
                         held, reads = session.state, self.fed.reads
                         session.key(name)
@@ -4173,9 +4339,9 @@ class WorkersPage(Case):
     def test_the_page_and_the_list_header_carry_the_per_role_breakdown(self):
         session, painted = self.shown(columns=240)
         roles = "Roles: implementers 1/3 busy · reviewers 0/1 busy · design 0/1 busy"
-        self.assertEqual(painted.lines[0], "[Jobs][Workers][Help]  Workers 5 · busy 1 · idle 3 · held 0"
-                         + " · unavailable 1 · bound 1 · draining 1")
-        self.assertEqual(painted.lines[1], roles)
+        self.assertEqual(painted.lines[0], "[J Jobs][W Workers][? Help]")
+        self.assertEqual(words(painted.lines), "Workers 5 · busy 1 · idle 3 · held 0 · unavailable 1 · bound 1 · draining 1")
+        self.assertEqual(painted.lines[2], roles)
         session.key("back")
         listed = self.painted(session, 24, 240)
         self.assertEqual(sum(line.startswith("Workers ") for line in listed.lines), 1)
@@ -4250,14 +4416,14 @@ class WorkersPage(Case):
 
     def test_scrolling_moves_through_the_rows_and_stops_at_the_edges(self):
         session, painted = self.shown(rows=8)
-        first = painted.lines[4]
+        first = painted.lines[5]
         session.key("down")
         moved = self.painted(session, 8, 120)
-        self.assertNotEqual(moved.lines[4], first)
+        self.assertNotEqual(moved.lines[5], first)
         session.key("home")
-        self.assertEqual(self.painted(session, 8, 120).lines[4], first)
+        self.assertEqual(self.painted(session, 8, 120).lines[5], first)
         session.key("up")
-        self.assertEqual(self.painted(session, 8, 120).lines[4], first)
+        self.assertEqual(self.painted(session, 8, 120).lines[5], first)
         session.key("end")
         ended = self.painted(session, 8, 120)
         session.key("down")
@@ -4269,8 +4435,8 @@ class WorkersPage(Case):
             worker.pop("pool")
             worker.pop("last_released_at")
         session, painted = self.shown(doc, columns=240)
-        self.assertEqual(painted.lines[0], "[Jobs][Workers][Help]  Workers 5 · busy 1 · idle 3 · held 0"
-                         " · unavailable 1 · bound 1 · draining 1")
+        self.assertEqual(painted.lines[0], "[J Jobs][W Workers][? Help]")
+        self.assertEqual(words(painted.lines), "Workers 5 · busy 1 · idle 3 · held 0 · unavailable 1 · bound 1 · draining 1")
         self.assertFalse(any(line.startswith("Roles:") for line in painted.lines))
         text = "\n".join(painted.lines)
         self.assertIn("impl-a   role unknown   busy for 10m00s", text)
@@ -4283,7 +4449,7 @@ class WorkersPage(Case):
     def test_absent_and_unavailable_admission_control_are_said_not_invented(self):
         doc = document(queued_job("visible-job"))
         _session, painted = self.shown(doc)
-        self.assertEqual(painted.lines[0], "[Jobs][Workers][Help]")
+        self.assertEqual(painted.lines[0], "[J Jobs][W Workers][? Help]")
         self.assertIn("This snapshot publishes no worker state (no admission control).", painted.lines)
         doc = document(queued_job("visible-job"))
         doc["admission_control"] = dict(unavailable="simulated read failure")
@@ -4417,7 +4583,7 @@ class TempSpaceNotices(Case):
         # THE SMALLEST TERMINAL THE TUI PAINTS (60x8): the area shrinks, the list keeps its rows.
         small = self.painted(session, 8, 100)
         self.assertIn("job-queued", self.selected_line(session, 8, 100))
-        self.assertEqual(len([line for line in small.lines if line.startswith(("Temp space", "  analysis-7"))]), 2)
+        self.assertEqual(len([line for line in small.lines if line.startswith(("Temp space", "  analysis-7"))]), 1)   # 09Q: one row less beneath the two-row header
         # NO ROW TO SPARE beside one row of the list: no area, and a head line carries the marker.
         self.assertEqual(job_tui._temp_space_area(doc, 100, 0), ([], " · temp space NOT settled: 1 (:workers)"))
         self.assertEqual(len(job_tui._temp_space_area(doc, 100, 1)[0]), 1)
@@ -4453,10 +4619,10 @@ class TempSpaceNotices(Case):
         self.addCleanup(session.close)
         read(session)
         marker = " · temp space NOT settled: 10 (:workers)"
-        # 083: too narrow for the tab bar and the whole words: the same counts, shorter.
-        title = "[Jobs][Workers][Help]  1 Job · 0 to decide · 1 no Run"
+        # 09Q: the counts have header row 2 to themselves, whole at 60 columns.
+        title = ("[J Jobs][W Workers][? Help]", justified("", "1 Job · 0 need a decision · 1 without a Run", 60))
         plain = self.painted(session, 8, 60)
-        self.assertEqual(plain.lines[0], title)
+        self.assertEqual(plain.lines[:2], title)
         for field, text in (("labels", "+focus"), ("search", "needle in a long search text that does not fit")):
             session.key(field)
             session.key("text:" + text)
@@ -4466,7 +4632,7 @@ class TempSpaceNotices(Case):
         self.assertEqual(len(painted.lines), 8)
         self.assertTrue(all(len(line) <= 60 for line in painted.lines), painted.lines)
         # THE TITLE KEEPS ITS COUNTS; the label filter is whole.
-        self.assertEqual(painted.lines[0], title)
+        self.assertEqual(painted.lines[:2], title)
         self.assertIn("Labels: +focus (L edit)", painted.lines)
         self.assertTrue([line for line in painted.lines if "Work status" in line or "Jobs: visible" in line], painted.lines)
         # THE MARKER, WHOLE, on the search line, whose own text gave way.
@@ -4491,14 +4657,15 @@ class TempSpaceNotices(Case):
         read(bare)
         with mock.patch.object(job_tui, "_temp_space_area", lambda document, columns, room: ([], marker)):
             folded = self.painted(bare, 8, 60)
-        self.assertEqual(folded.lines[0], title)
+        self.assertEqual(folded.lines[:2], title)
         carrying, = [line for line in folded.lines if "NOT settled" in line]
         self.assertTrue(carrying.endswith("…" + marker) and len(carrying) == 60, carrying)
-        self.assertNotEqual(carrying, folded.lines[0])
+        self.assertNotIn(carrying, folded.lines[:2])
         # A ROW TO SPARE AT 60 COLUMNS: the summary is the longest wording that
         # fits WHOLE -- every count, and the page -- never a cut one.
         area = [line for line in self.painted(bare, 8, 60).lines if line.startswith("Temp")]
-        self.assertEqual(area[:1], ["Temp NOT settled (:workers): 9 refused, 1 remainder; 1/10"])
+        # 09Q: the two-row header leaves the summary its row and no notice beneath it: 0 of 10 shown.
+        self.assertEqual(area[:1], ["Temp NOT settled (:workers): 9 refused, 1 remainder; 0/10"])
         for refused, left, shown, total, columns, said in (
                 (9, 0, 2, 9, 100, "Temp space NOT settled (whole text :workers): 9 refused recoveries · 2 of 9 shown"),
                 (9, 2, 2, 11, 80, "Temp space NOT settled (:workers): 9 refused, 2 remainders; 2 of 11 shown"),
@@ -4579,7 +4746,7 @@ class MainThreadInbox(Case):
         session.key('back')
         self.assertNotIn('Long body words', self.text(session))
         self.assertNotIn('entries', session.snapshot.document)
-        self.assertEqual(calls, ['job-a'])
+        self.assertEqual(set(calls), {'job-a'}, "09R: the inbox and the Details' Messages tab read only this Run's thread")
 
     def test_owner_decision_answered_question_links_and_ruling_history(self):
         request = dict(message_id='question', author='implementer', recorded_at=NOW,
@@ -4716,20 +4883,18 @@ class JobRunWording(Case):
         for columns in (60, 200):
             with self.subTest(columns=columns):
                 lines = self.painted(session, columns=columns).lines
-                self.assertEqual(lines[0][:min(columns, 50)],
-                                 ('[Jobs][Workers][Help]  2 Jobs · 0 to decide · 1 no Run' if columns < 67 else
-                                  '[Jobs][Workers][Help]  2 Jobs · 0 need a decision · 1 without a Run')[:min(columns, 50)])
-                body = '\n'.join(lines[3:])
+                self.assertEqual(lines[:2], ('[J Jobs][W Workers][? Help]', justified('', '2 Jobs · 0 need a decision · 1 without a Run', columns)))
+                body = '\n'.join(lines[4:])
                 self.assertEqual(body.count('00H'), 1, lines)
                 self.assertEqual(body.count('00J'), 1, lines)
                 self.assertNotIn('run-1', body)
-                self.assertNotIn('Work', '\n'.join(lines).replace('[Workers]', ''))  # 083: the Workers view's tab
+                self.assertNotIn('Work', '\n'.join(lines).replace('[W Workers]', ''))  # 083: the Workers view's tab
         session.key('open')
         detail = self.text(session, rows=40, columns=160)
         self.assertIn('Full Job ID: 0000000a-W1', detail)
         self.assertIn('Run UUID: run-1', detail)
         self.assertIn('Run age ', detail)
-        self.assertNotIn('Work', detail)
+        self.assertNotIn('Work', detail.replace('[W Workers]', ''))  # 09Q: Details carry the tab bar too
         self.assertNotIn('Job UUID', detail)
 
     CLOSED = {"satisfying": "DONE", "satisfied-elsewhere": "SATISFIED", "cancelled": "CANCELLED",
@@ -4746,7 +4911,7 @@ class JobRunWording(Case):
                     self.assertTrue(line.endswith('  ' + word), line)
                     session.key('open')
                     # The Run's own headline remains the detail's evidence.
-                    self.assertTrue(self.painted(session, columns=200).lines[0].endswith('   CANCELLED'))
+                    self.assertTrue(self.painted(session, columns=200).lines[1].endswith('   CANCELLED'))
 
     def test_a_closed_job_whose_run_is_not_settled_never_shows_the_bare_word(self):
         # Review R1: a live, uncertain or decision-holding Run keeps its own
@@ -4769,7 +4934,7 @@ class JobRunWording(Case):
                         line = painted.lines[painted.selected]
                         self.assertIn(word + ' · ' + headline, line)
                         self.assertFalse(line.rstrip().endswith('  ' + word), line)
-                        self.assertRegex(painted.lines[0], r'· %d (need|to decide)' % waiting)  # 083: shorter at 60 columns
+                        self.assertRegex(painted.lines[1], r'· %d needs? a decision' % waiting)  # 09Q: row 2 keeps the whole words at 60 columns
 
     def test_a_closed_job_row_shows_only_its_outcome_and_evidence(self):
         """05A (owner ruling 2026-12-16): 03Q's shape -- closed satisfied-elsewhere
@@ -4890,7 +5055,7 @@ class ColumnHeader(unittest.TestCase):
         for columns in (200, 120, 80, 60):
             with self.subTest(columns=columns):
                 painted, shown = self.shown_rows(columns)
-                header, rule = painted.lines[3], painted.lines[4]
+                header, rule = painted.lines[4], painted.lines[5]
                 self.assertEqual(rule, '-' * columns)
                 self.assertLessEqual(len(header), columns)
                 self.assertTrue(header.startswith('  ID '), header)
@@ -4916,10 +5081,10 @@ class ColumnHeader(unittest.TestCase):
         painted, _ = self.shown_rows(200)
         # 098: no PROJECT or TEAM title (the page title names them once).
         for title in ('PROJECT', 'TEAM', ' | '):
-            self.assertNotIn(title, painted.lines[3])
-        self.assertIn('P/A/R', painted.lines[3])
+            self.assertNotIn(title, painted.lines[4])
+        self.assertIn('P/A/R', painted.lines[4])
         painted, shown = self.shown_rows(60)
-        header = painted.lines[3]
+        header = painted.lines[4]
         self.assertTrue(header.startswith('  ID '), header)
         self.assertNotIn(' | ', header + shown[0])
         # With no Run on any row there is no progress cell, so no P/A/R title.
@@ -4927,7 +5092,7 @@ class ColumnHeader(unittest.TestCase):
         read(self.session)
         self.assertFalse(any(seen.get('progress') for _, seen, _ in self.session.view.jobs))
         painted, shown = self.shown_rows(120)
-        header = painted.lines[3]
+        header = painted.lines[4]
         self.assertNotIn('P/A/R', header)
         self.assertNotIn('PAR', header)
         # (The selection the reading no longer has keeps its ABSENT line.)
@@ -4946,7 +5111,7 @@ class ColumnHeader(unittest.TestCase):
         self.fed.next = dict(self.doc, jobs=jobs)
         read(self.session)
         painted, shown = self.shown_rows(200)
-        header = painted.lines[3]
+        header = painted.lines[4]
         at = header.index('TIER')
         tiered = [one for one in shown if one[at:at + 4].strip()]
         self.assertEqual([one[at:at + 6] for one in tiered], ['3     '], (header, shown))
@@ -4957,7 +5122,7 @@ class ColumnHeader(unittest.TestCase):
         # No tiered Run: no TIER column.
         self.fed.next = self.doc
         read(self.session)
-        self.assertNotIn('TIER', self.shown_rows(200)[0].lines[3])
+        self.assertNotIn('TIER', self.shown_rows(200)[0].lines[4])
         self.assertEqual(job_tui._title('tier', 2), 'T')
         self.assertNotIn('project', job_tui.COLUMN_TITLES)
         self.assertNotIn('team', job_tui.COLUMN_TITLES)
@@ -4982,7 +5147,7 @@ class ColumnHeader(unittest.TestCase):
         for columns in (200, 120):
             with self.subTest(columns=columns):
                 painted, shown = self.shown_rows(columns)
-                header, rule = painted.lines[3], painted.lines[4]
+                header, rule = painted.lines[4], painted.lines[5]
                 self.assertEqual(rule, '-' * columns)
                 line = next(one for one in shown if progress in one)
                 self.assertNotIn('impl/', line)
@@ -5016,10 +5181,10 @@ class ColumnHeader(unittest.TestCase):
         for _ in range(29):
             self.session.key('down')
         painted = self.session.frame(14, 100)
-        self.assertTrue(painted.lines[3].startswith('  ID '), painted.lines)
-        self.assertEqual(painted.lines[4], '-' * 100)
-        self.assertGreater(painted.selected, 5)
-        self.assertNotIn('scroll-00', painted.lines[5])
+        self.assertTrue(painted.lines[4].startswith('  ID '), painted.lines)
+        self.assertEqual(painted.lines[5], '-' * 100)
+        self.assertGreater(painted.selected, 6)
+        self.assertNotIn('scroll-00', painted.lines[6])
         self.assertIn('scroll-', painted.lines[painted.selected])
 
     def test_the_detail_phase_rows_have_their_titles_and_rule(self):
@@ -5028,14 +5193,16 @@ class ColumnHeader(unittest.TestCase):
             self.session.key('down')
         self.session.key('open')
         lines = self.session.frame(40, 120).lines
-        at = next(index for index, line in enumerate(lines) if line.startswith('  PHASE '))
-        self.assertEqual(lines[at + 1], '-' * 120)
-        state = lines[at].index(' STATE') + 1
-        phases = [line for line in lines[at + 2:] if line[:2] in ('> ', '  ') and len(line) > state and line[2] != ' ']
+        # 09R: the Phases list's titles, its rows (the Job's information first), then the rule above the pane.
+        at = next(index for index, line in enumerate(lines) if line.startswith('  #  PHASE '))
+        rule = lines.index('-' * 120, at)
+        status = lines[at].index('STATUS')
+        phases = [line for line in lines[at + 2:rule] if len(line) > status]
         self.assertTrue(phases, lines)
+        self.assertEqual(lines[at + 1].strip()[:1], '·', lines[at + 1])
         for line in phases:
-            self.assertEqual(line[state - 1], ' ', (lines[at], line))
-            self.assertNotEqual(line[state], ' ', (lines[at], line))
+            self.assertEqual(line[status - 1], ' ', (lines[at], line))
+            self.assertNotEqual(line[status], ' ', (lines[at], line))
 
 
 def host_job(job_id, work_id=None):
@@ -5107,6 +5274,30 @@ class FullObjectiveInDetails(Case):
         read(session)
         self.assertEqual(calls, ["work-1", "work-1"])
         self.assertIn("Objective: " + self.BRIEF, session.view.job(("authority", "work-1"))[1]["details"])
+
+    def test_a_revised_objective_drops_a_saved_search_match(self):
+        # 09U: a parked Job's Details pane is identified by what it shows; a revised objective (the same section
+        # count) is another content, so its saved match is no starting point; an unchanged reading keeps it.
+        session, revised = self.session(self.published()), {"text": self.BRIEF}
+        self.fed.read_objective = lambda work_id: dict(work_id=work_id, objective=revised["text"], objective_revision=2)
+        session.objective_source = self.fed.read_objective
+        read(session)
+        self.open_row(session, ("authority", "work-1"))
+        session.frame(14, 100)
+        for key in ("search", *("text:" + char for char in "team brief"), "open", "next"):
+            session.key(key)
+            session.frame(14, 100)
+        saved = session.state.pane_match
+        self.assertIsNotNone(saved)
+        identity = lambda: job_tui._pane_identity(session.state, job_tui._detail_page(
+            session.state, session.view, session.view.job(("authority", "work-1")), 14, 100, []))
+        self.assertEqual(identity(), saved[0])
+        read(session)
+        self.assertEqual(identity(), saved[0], "an unchanged reading keeps the match")
+        revised["text"] = "Brief line one.\nthe team brief, revised first\n" + self.BRIEF.split("\n", 2)[2]
+        read(session)
+        self.assertIn("the team brief, revised first", "\n".join(session.view.job(("authority", "work-1"))[1]["details"]))
+        self.assertNotEqual(identity(), saved[0], "the revised objective is another content")
 
     def test_a_runs_details_show_the_full_objective(self):
         job = running_job("run-1")
@@ -5187,6 +5378,7 @@ class ProgressStatusAndLabels(Case):
         worker = seen(session.snapshot.document, "worker-run")
         self.assertEqual(job_observation.index_reason(worker), (worker["wait_reasons"] or [""])[0][:48])
         self.open_row(session, "host-run")
+        session.key("home")    # 09R: the Phases list's first row is the Job's information
         self.assertIn("Phase: implementation (host)", self.text(session, rows=40, columns=160))
 
     def test_a_host_row_keeps_its_note_a_finished_outcome_and_a_plan(self):
@@ -5263,6 +5455,7 @@ class ProgressStatusAndLabels(Case):
                                                              phase="active", job_id="run-1")))
         read(session)
         self.open_row(session, "run-1")
+        session.key("home")    # 09R: the Phases list's first row is the Job's information
         text = " ".join(" ".join(self.painted(session, rows=60, columns=120).lines).split())
         self.assertIn("Progress (baton.prompt, attested by baton.slaw, 5m00s ago): " + STATUS["body"], text)
         self.assertIn("Labels: rc.10", text)
@@ -5287,8 +5480,8 @@ class ProgressStatusAndLabels(Case):
         self.assertEqual(session.state.labels, "rc.11")
         keys = {key for key, _, _ in session.view.jobs}
         self.assertEqual(keys, {"host-run", "worker-run", ("authority", "work-p")})
-        title = self.painted(session, 30, 160).lines[0]
-        self.assertTrue(title.startswith("[Jobs][Workers][Help]  3 Jobs ·"), title)
+        title = words(self.painted(session, 30, 160).lines)
+        self.assertTrue(title.startswith("3 Jobs ·"), title)
         self.assertTrue(title.endswith("1 without a Run"), title)
         # Excluding works the same way, and a Run row's own record labels never decide.
         session.key("labels")
@@ -5382,23 +5575,29 @@ class ProgressStatusAndLabels(Case):
                 self.assertTrue(any("END-OF-STATUS" in line for line in information))
                 self.assertTrue(any(line.lstrip().startswith("Labels:") for line in information))
                 self.assertTrue(any(line.lstrip().startswith("Phase: implementation (host)") for line in information))
+                # 09R: the list's first row is the Job's information; Enter reads it in the pane, line by line.
+                session.key("home")
+                session.key("open")
+                self.assertEqual((session.state.info, session.state.focus), (True, "pane"))
                 shown = self.every_frame(session, rows, columns)
                 seen_lines = {line for lines in shown for line in lines}
                 for line in information:
                     self.assertIn(line, seen_lines)
-                # In order and unbroken: the frames, scrolled line by line,
-                # cover the block from its first line to its last.
-                self.assertTrue(any(lines[lines.index(information[0]):][:2] == tuple(information[:2])
-                                    for lines in shown if information[0] in lines))
-                # Down past the block's end the keys are the phases' again,
-                # and the selected phase is painted as it was on arrival.
+                # In order: the frames, scrolled line by line, bring the block on from its first line to its last
+                # (at 60x8 the pane under the list is one row, so a frame may hold one line of it).
+                order = [next(at for at, lines in enumerate(shown) if line in lines) for line in dict.fromkeys(information) if line.strip()]
+                self.assertEqual(order, sorted(order))
+                # Esc returns to the list on the same row; Down selects the first phase as it was on arrival.
+                session.key("back")
+                self.assertEqual((session.state.info, session.state.focus), (True, "list"))
+                session.key("down")
                 self.assertFalse(session.state.info)
                 self.assertEqual(self.painted(session, rows, columns).selected is not None, first.selected is not None)
                 if session.view.stages("host-run"):
                     self.assertEqual(session.state.stage_id, session.view.stages("host-run")[0])
-                # Leaving and reopening starts over, outside the block.
-                session.key("up"); session.key("back"); self.open_row(session, "host-run")
-                self.assertEqual((session.state.info, session.state.info_line), (False, 0))
+                # Leaving and reopening starts over, at the pane's top.
+                session.key("back"); self.open_row(session, "host-run")
+                self.assertEqual((session.state.info, session.state.pane_at, session.state.focus), (False, (0, 0), "list"))
 
     def test_a_run_without_phases_scrolls_its_job_information(self):
         job = dict(running_job("bare-run"), stages=[])
@@ -5409,6 +5608,7 @@ class ProgressStatusAndLabels(Case):
         held = session.view.job("bare-run")
         self.assertEqual(session.view.stages("bare-run"), [])
         information = job_tui._information(session.view, held, 60)
+        session.key("open")    # 09R: with no phase, the list's one row is the Job's information
         seen_lines = {line for lines in self.every_frame(session, 8, 60, keys=("down", "up", "end", "home")) for line in lines}
         for line in information:
             self.assertIn(line, seen_lines)
@@ -5444,14 +5644,17 @@ class ProgressStatusAndLabels(Case):
                 self.assertIn(absent, painted.lines)
                 self.assertEqual(painted.lines[painted.selected], absent)
                 if not after:
-                    # Up enters the Job information block; every line of it
-                    # is reachable; Down past its end returns to the row.
+                    # Up selects the Job information row; Enter reads every line of it in the pane; Esc and
+                    # Down return to the absent row.
                     session.key("up")
                     self.assertTrue(session.state.info)
+                    session.key("open")
                     information = job_tui._information(session.view, session.view.job("run-1"), 60)
                     shown = self.every_frame(session, 8, 60)
                     for line in information:
                         self.assertIn(line, {one for lines in shown for one in lines})
+                    session.key("back")
+                    session.key("down")
                     self.assertEqual((session.state.stage_id, session.state.info), (gone, False))
                     painted = self.painted(session, 8, 60)
                     self.assertEqual(painted.lines[painted.selected], absent)
@@ -5483,14 +5686,14 @@ class ProgressStatusAndLabels(Case):
                 session.key("end")
                 end = self.painted(session, rows, columns)
                 self.assertIn(trailing, end.lines)
-                self.assertEqual(session.state.stage_line, len(complete) - body)
+                self.assertEqual(session.state.pane_at, (0, len(complete) - body))
                 # End is the last window exactly: one more Down changes nothing,
                 # and one Up moves one line -- the keys count what is painted.
                 session.key("down")
                 self.assertEqual(self.painted(session, rows, columns).lines, end.lines)
                 session.key("up")
                 up = self.painted(session, rows, columns)
-                self.assertEqual(session.state.stage_line, len(complete) - body - 1)
+                self.assertEqual(session.state.pane_at, (0, len(complete) - body - 1))
                 self.assertNotIn(trailing, up.lines)
                 # Line by line from Home, every complete line is painted.
                 session.key("home")
@@ -5537,6 +5740,7 @@ class ProgressStatusAndLabels(Case):
             for session, key in ((parked, ("authority", "work-1")), (running, "run-1")):
                 read(session)
                 self.open_row(session, key)
+                session.key("home")    # 09R: a Run's information is its Phases list's first row
                 for columns in (60, 61, 80):
                     with self.subTest(body=body[:8], key=key, columns=columns):
                         frame = session.frame(40, columns)
@@ -5623,19 +5827,35 @@ class HostPart(Case):
         self.assertEqual(job_tui.host_forms(load=broken, meminfo=lambda: MEMINFO), ("mem 41% (26/64 GB)", "mem 41%"))
         self.assertEqual(job_tui.host_forms(load=broken, meminfo=broken), ())
 
+    def test_a_cut_second_row_still_ends_at_the_last_cell(self):
+        """09Q review r1: `09Q ` and 34 double-width characters at 60 columns: the cut row 2 is right-justified by
+        display cells, never one cell short."""
+        for words in ("09Q " + "界" * 34, "09Q " + "界" * 33 + "x", "w" * 80):
+            with self.subTest(words=words[:6]):
+                row = job_tui._header(job_tui.State(), words, 60)[1]
+                self.assertEqual(job_tui.cells(row), 60, row)
+                self.assertTrue(row.endswith("…") and row.lstrip().startswith(words[:4]), row)
+
     def test_full_short_and_omitted_by_width_before_the_version_is_shortened(self):
+        """09Q: on header row 1, right-justified after the tabs: the host shortens and goes, then the version
+        shortens and goes; the tabs stay whole while they fit."""
         state = job_tui.State(version=self.VERSION, host=("load 3.42 2.10 1.88 · mem 41% (26/64 GB)", "load 3.42 · mem 41%"))
-        title = "[Jobs][Workers][Help]  3 Jobs"
-        full = title + " | load 3.42 2.10 1.88 · mem 41% (26/64 GB) | " + self.VERSION
-        short = title + " | load 3.42 · mem 41% | " + self.VERSION
-        bare = title + " | " + self.VERSION
-        for columns, expected in ((len(full), full), (len(full) - 1, short), (len(short), short), (len(short) - 1, bare),
-                                  (len(bare), bare), (len(bare) - 1, title + " | baton " + self.NUMBER + " (3c0dd082)"),
-                                  (len(title) + 9 + len(self.NUMBER), title + " | baton " + self.NUMBER), (len(title), title)):
+        bar = "[J Jobs][W Workers][? Help]"
+        full = "load 3.42 2.10 1.88 · mem 41% (26/64 GB) | " + self.VERSION
+        short = "load 3.42 · mem 41% | " + self.VERSION
+        commit = "baton " + self.NUMBER + " (3c0dd082)"
+        need = lambda right: len(bar) + 2 + len(right)
+        for columns, right in ((need(full) + 30, full), (need(full), full), (need(full) - 1, short), (need(short), short),
+                               (need(short) - 1, self.VERSION), (need(self.VERSION), self.VERSION),
+                               (need(self.VERSION) - 1, commit), (need("baton " + self.NUMBER), "baton " + self.NUMBER),
+                               (need("baton " + self.NUMBER) - 1, ""), (len(bar), "")):
             with self.subTest(columns=columns):
-                self.assertEqual(job_tui._titled(state, title, columns), expected)
-        # The page's own title is never cut for it.
-        self.assertEqual(job_tui._titled(state, title, len(title) + 3), title)
+                self.assertEqual(job_tui._header(state, "3 Jobs", columns)[0], justified(bar, right, columns) if right else bar)
+        # The tabs are never cut for it; only a row narrower than the tabs cuts them.
+        self.assertEqual(job_tui._header(state, "3 Jobs", len(bar) + 3)[0], bar)
+        self.assertEqual(job_tui._header(state, "3 Jobs", len(bar) - 1)[0], bar[:len(bar) - 2] + "…")
+        # The host never moves to row 2, whatever the width.
+        self.assertEqual(job_tui._header(state, "3 Jobs", 200)[1], justified("", "3 Jobs", 200))
 
     def test_the_session_reads_it_on_each_refresh_tick_and_paints_it_in_every_title(self):
         reads = []
@@ -5650,12 +5870,12 @@ class HostPart(Case):
         self.assertEqual(len(reads), 2)
         session.frame(24, 200)
         self.assertEqual(len(reads), 2)                      # a repaint reads nothing
-        self.assertIn(" | load 2.00 0.50 0.25 · mem 41% (26/64 GB)", session.frame(24, 200).lines[0])
+        self.assertTrue(session.frame(24, 200).lines[0].endswith("  load 2.00 0.50 0.25 · mem 41% (26/64 GB)"))   # 09Q: right-justified on row 1
         for name in ("open", "command"):
             session.key(name)
         session.key("text:workers")
         session.key("open")
-        self.assertIn(" | load 2.00 0.50 0.25 · mem 41%", session.frame(24, 200).lines[0])
+        self.assertIn("  load 2.00 0.50 0.25 · mem 41%", session.frame(24, 200).lines[0])
         session.key("help")
         self.assertIn("load", job_tui.HELP)
         self.assertIn("MemTotal - MemAvailable", job_tui.HELP)
@@ -5667,7 +5887,7 @@ class HostPart(Case):
                                   host=lambda: job_tui.host_forms(load=broken, meminfo=broken))
         self.addCleanup(session.close)
         read(session)
-        line = session.frame(24, 200).lines[0]
+        line = "".join(session.frame(24, 200).lines[:2])
         self.assertNotIn("load", line)
         self.assertNotIn("mem", line)
 
@@ -5722,7 +5942,13 @@ class LabelRegex(Case):
         session.key("help")
         for columns in (60, 80):
             with self.subTest(columns=columns):
-                said = " ".join(line.strip() for line in self.painted(session, 24, columns).lines)
+                # 09R: `?` opens the Help tab; its legend is read by paging, never cut.
+                session.key("home")
+                pages = []
+                for _ in range(100):
+                    pages.extend(self.painted(session, 24, columns).lines)
+                    session.key("pgdn")
+                said = " ".join(line.strip() for line in pages)
                 for words in ("regex, whole label", "MemTotal - MemAvailable", "team and project"):
                     self.assertIn(words, said)
 
@@ -5774,54 +6000,67 @@ class TeamAndProjectHeader(Case):
         session = self.session(self.doc())
         read(session)
         lines = self.painted(session, columns=200).lines
-        self.assertIn(" | team PushCoin · project pc-app", lines[0])
+        self.assertEqual(lines[1], justified("", "1 Job · 0 need a decision | PushCoin · pc-app", 200))   # 09Q: row 2, right-justified
+        self.assertNotIn("PushCoin", lines[0])
+        self.assertNotIn("team ", lines[1])
+        self.assertNotIn("project ", lines[1])
         row = next(line for line in lines if "Fix it" in line)
         for word in ("pc-app", "PushCoin", " | "):
             self.assertNotIn(word, row)
         header = next(line for line in lines if line.startswith("  ID "))
         self.assertNotIn("PROJECT", header)
         self.assertNotIn("TEAM", header)
-        self.assertEqual(job_tui.site_forms(self.doc()), ("team PushCoin · project pc-app", "PushCoin · pc-app"))
+        self.assertEqual(job_tui.site_forms(self.doc()), ("PushCoin · pc-app",))
         # The Job keeps its own binding, and its Details still name its project.
         session.key("open")
         lines = self.painted(session, columns=200).lines
-        self.assertTrue(lines[0].startswith("Fix it   ") and "pc-app" not in lines[0].split(" | ")[0], lines[0])
-        self.assertIn("  Project: pc-app · Team: PushCoin", lines)
+        self.assertTrue(words(lines).startswith("Fix it   ") and words(lines).endswith(" | PushCoin · pc-app"), lines[:2])
+        self.assertNotIn("pc-app", words(lines).split(" | ")[0])
+        session.key("home")    # 09R: the Job's information is the Phases list's first row
+        self.assertIn("  Project: pc-app · Team: PushCoin", self.painted(session, columns=200).lines)
         # No readable catalog: no header part.
         self.assertEqual(job_tui.site_forms(dict(self.doc(), project_catalog=dict(state="unavailable", reason="x"))), ())
         self.assertEqual(job_tui.site_forms(None), ())
         # Review r1: a malformed teams list names no team and fails nothing; a name is one terminal-safe line.
         malformed = self.doc()
         malformed["project_catalog"]["teams"] = 1
-        self.assertEqual(job_tui.site_forms(malformed), ("project pc-app", "pc-app"))
+        self.assertEqual(job_tui.site_forms(malformed), ("pc-app",))
         odd = self.doc()
         odd["project_catalog"]["teams"][0]["display_name"] = "Push\nCoin"
-        self.assertEqual(job_tui.site_forms(odd)[0], "team Push\\nCoin · project pc-app")
+        self.assertEqual(job_tui.site_forms(odd), ("Push\\nCoin · pc-app",))
         odd["project_catalog"]["teams"] = 1
         self.fed.next = odd
         read(session)
-        self.assertIn(" | project pc-app", self.painted(session, columns=200).lines[0])
+        self.assertTrue(self.painted(session, columns=200).lines[1].endswith(" | pc-app"))
 
     def test_narrow_terminals_drop_the_header_part_before_the_page_title(self):
+        """09Q: each row shortens on its own. Row 1: the host goes, then the version shortens, then goes; the tabs
+        stay. Row 2: the team and project go, then the counts take their shorter form; the counts never go."""
         number = release_fixture.EXAMPLES[1]
-        state = job_tui.State(version="baton " + number + " (3c0dd082)", site=("team PushCoin · project pc-app", "PushCoin · pc-app"),
+        state = job_tui.State(version="baton " + number + " (3c0dd082)", site=("PushCoin · pc-app",),
                               host=("load 1.00 1.00 1.00 · mem 10% (6/64 GB)", "load 1.00 · mem 10%"))
-        title = "[Jobs][Workers][Help]  1 Job · 0 to decide"
-        site = " | team PushCoin · project pc-app"
-        tried = [job_tui._titled(state, title, columns) for columns in range(200, len(title) - 1, -1)]
-        self.assertTrue(all(one.startswith(title) for one in tried))
-        self.assertEqual(tried[0], title + site + " | load 1.00 1.00 1.00 · mem 10% (6/64 GB) | baton " + number + " (3c0dd082)")
-        # The host goes, then the version shortens, then the team and project shorten and go, then the version.
-        order = list(dict.fromkeys(tried))
-        self.assertEqual(order, [title + site + " | load 1.00 1.00 1.00 · mem 10% (6/64 GB) | baton " + number + " (3c0dd082)",
-                                 title + site + " | load 1.00 · mem 10% | baton " + number + " (3c0dd082)",
-                                 title + site + " | baton " + number + " (3c0dd082)",
-                                 title + site + " | baton " + number,
-                                 title + " | PushCoin · pc-app | baton " + number,
-                                 title + " | baton " + number,
-                                 title])
+        bar = "[J Jobs][W Workers][? Help]"
+        counts = ("1 Job · 0 need a decision · 0 without a Run", "1 Job · 0 to decide · 0 no Run")
+        widths = range(200, len(counts[1]) - 1, -1)
+        tried = [job_tui._header(state, counts, columns) for columns in widths]
+        self.assertEqual([len(two) for _, two in tried], list(widths))
+        self.assertTrue(all(one.startswith(bar) for one, _ in tried))
+        self.assertEqual(list(dict.fromkeys(one[len(bar):].strip() for one, _ in tried)),
+                         ["load 1.00 1.00 1.00 · mem 10% (6/64 GB) | baton " + number + " (3c0dd082)",
+                          "load 1.00 · mem 10% | baton " + number + " (3c0dd082)",
+                          "baton " + number + " (3c0dd082)", "baton " + number, ""])
+        self.assertEqual(list(dict.fromkeys(two.strip() for _, two in tried)),
+                         [counts[0] + " | PushCoin · pc-app", counts[0], counts[1]])
+        # Right-justified at every width: each row ends at the terminal's last cell.
+        for columns in (200, 120, 100, 80, 60):
+            one, two = job_tui._header(state, counts, columns)
+            with self.subTest(columns=columns):
+                self.assertEqual(len(two), columns)
+                self.assertTrue(len(one) == columns or one == bar, one)
+        # Row 2 narrower than even the short counts: cut, never dropped.
+        self.assertEqual(job_tui._header(state, counts, 10)[1], counts[1][:9] + "…")
         session = self.session(self.doc())
         read(session)
-        line = self.painted(session, columns=60).lines[0]
-        self.assertTrue(line.startswith("[Jobs][Workers][Help]"), line)
-        self.assertNotIn("PushCoin", line)
+        lines = self.painted(session, columns=60).lines
+        self.assertTrue(lines[0].startswith(bar), lines[0])
+        self.assertEqual(lines[1], justified("", "1 Job · 0 need a decision | PushCoin · pc-app", 60))   # row 2 has room for both

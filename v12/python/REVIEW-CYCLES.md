@@ -96,8 +96,9 @@ mapping. The reference is an operator-configured registry key, not a privileged
 account name. Use a distinct participant/principal, worker identity and credential
 reference from the producer. Composition derives the `codex-fresh-review`
 runtime profile and uses `codex_entry.py`, the shared worker instructions and
-the ordinary review-report protocol. Fresh review does not support provider
-context reuse. No existing deployment or Run selection is changed by enabling
+the ordinary review-report protocol. A review is not delivered the legacy qualified
+provider context; like every stage it resumes only its own earlier session on the same
+worker (owner ruling 2026-12-24). No existing deployment or Run selection is changed by enabling
 this capability in source.
 
 The admitted Run's exact review profile remains mandatory. A Run explicitly bound

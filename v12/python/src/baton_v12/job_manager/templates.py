@@ -1061,11 +1061,12 @@ def schedule_words(job, selector="<instance>", *, source_commit="<commit>", run_
 def add_worker_words(role, selector="<instance.json>", *, template="<template>", worker_id="<worker-id>",
                      request_id="<new-uuid>", document="<document>"):
     """THE ONE `pool add-worker` command adding a new worker (080, review r3 K: every printer -- the pool commands,
-    the scheduler's fix forms -- builds it here): an implementation or review worker names its account, model, level
-    and reported identity; any other role is a precomposed `--worker <document>`; every one names its template
-    (07U), the Job's own when known. Each operand the operator chooses is a placeholder."""
-    chosen = (["--role", role, "--account", "<account>", "--model", "<model>", "--reasoning-level", "<level>",
-               "--reported-identity", "<identity>"] if role in ("implementation", "review") else ["--worker", document])
+    the scheduler's fix forms -- builds it here): an implementation or review worker names its account (09Y: never a
+    model, level or reported identity -- the tier map names each assignment's); any other role is a precomposed
+    `--worker <document>`; every one names its template (07U), the Job's own when known. Each operand the operator
+    chooses is a placeholder."""
+    chosen = (["--role", role, "--account", "<account>"] if role in ("implementation", "review")
+              else ["--worker", document])
     return ["pool", "add-worker", worker_id, "--instance", str(selector), "--request-id", request_id, *chosen,
             "--template", short_name(template)]
 

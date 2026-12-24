@@ -139,7 +139,9 @@ def record_identities(store, mapping, *, source):
     A worker with no credential mapping and no record is left to its pool
     identity (nothing to freeze). Returns the journalled record or None."""
     current = identities(store)
-    changed = {worker_id: dict(accounts=sorted(one["accounts"]), unresolved=list(one["unresolved"]))
+    # Owner ruling 2026-12-24: and each broker login's full source identity, when the resolver names it (`logins`).
+    changed = {worker_id: dict(accounts=sorted(one["accounts"]), unresolved=list(one["unresolved"]),
+                               **({"logins": sorted(list(login) for login in one["logins"])} if one.get("logins") else {}))
                for worker_id, one in sorted(mapping.items())}
     changed = {worker_id: one for worker_id, one in changed.items()
                if current.get(worker_id) != one and (worker_id in current or one["accounts"] or one["unresolved"])}
@@ -505,6 +507,15 @@ def _hold(message):
     raise Held("refused", "precondition", message)
 
 
+class LoginInUse(Held):
+    """Owner ruling 2026-12-24: a hold because the broker login is leased to another live holder and a delivery would
+    refresh it (`hold_in_use`); `holders` are the broker's leases."""
+
+    def __init__(self, message, holders):
+        super().__init__("refused", "precondition", message)
+        self.holders = holders
+
+
 def _delivering(accounts, unresolved):
     """'broker account(s) a, b' / 'an unresolved credential mapping (reference r)' / 'no broker account'."""
     said = (["broker account" + ("s " if len(accounts) > 1 else " ") + ", ".join(accounts)] if accounts else [])
@@ -722,6 +733,65 @@ def admission_of(store, attempt_id):
     return held if held is not None and held["accounts"] is not None else None
 
 
+# -- one broker login, one refresher's holders (owner ruling 2026-12-24) ------------------------------------------
+#
+# A refresh grant revokes the access token delivered before it, so the BROKER leases every delivered token to its
+# holder in the login's own directory and refuses a refresh while another live lease exists
+# (`tools.credential_broker.LoginInUse`): the leases live with the login, so every instance on the broker root, every
+# judge and every preparation child is seen. This module only RECORDS AND SHOWS that wait: the gate asks the broker
+# before a delivery and passes its answer here (`in_use`), and the read that the broker refuses journals it the same
+# way (`hold_in_use`). The wait clears when the next pass is admitted. The fix is a login per worker (`account
+# add`); usage limits belong to the subscription, not to the login.
+
+LOGIN_ADVICE = ("add a login per worker: `account add` (then re-add this worker on it: `pool remove-worker`, "
+                "`pool add-worker --account`); a refresh revokes the token a running worker holds, so a login waits "
+                "for its holders before it is refreshed; usage limits belong to the subscription, not the login")
+
+
+def _in_use(record, selector):
+    """The WAITING observation of an attempt held because its broker login is in use (cause `login`)."""
+    worker_id, said = record["worker_id"], record["said"]
+    detail = f"{record['role']} on worker {worker_id}: waits: {said}; {LOGIN_ADVICE}"
+    cause = dict(kind="login-in-use", reason=said, detail=detail, fix=record.get("fix"), holders=record.get("holders") or [])
+    return _bounded_wait(dict(state="WAITING", reason=said, detail=detail, workers=[worker_id], paused=[], causes=[cause],
+                fixes=[record["fix"]] if record.get("fix") else [],
+                attempt=dict(attempt_id=record["attempt_id"], role=record["role"], worker_id=worker_id),
+                **({} if selector is not None else {"note": worker_lock.NO_SELECTOR})))
+
+
+def hold_in_use(store, context, in_use, connection=None):
+    """Journal and raise the wait of an attempt whose broker login is in use. `context` is the attempt's
+    {attempt_id, job_id, stage_id, failure_key, role, worker_id, accounts, unresolved, ...}; `in_use` the broker's
+    answer {said, holders, fix}, `said` its one sentence ('login L is in use by ...')."""
+    holders = [dict(attempt=one.get("attempt"), holder=one.get("holder")) for one in in_use.get("holders") or ()]
+    _journal_wait(store, dict(context, cause="login", said=in_use["said"], holders=holders,
+                              fix=in_use.get("fix"), delivered=False, proof="refused before its delivery"), connection)
+    raise LoginInUse(f"{context['role']} execution {name_value(context['attempt_id'])} on worker {context['worker_id']} is "
+                     f"waiting, not refused for good: {in_use['said']}; {LOGIN_ADVICE}", holders)
+
+
+def shared_logins(mapping):
+    """{login: [worker ids]} of every broker login two or more workers of `mapping` ({worker_id: {"logins"}}) deliver,
+    a login being its full source identity (a list, its account name first). They wait for each other at a refresh."""
+    held = {}
+    for worker_id, one in sorted((mapping or {}).items()):
+        for login in {tuple(login) for login in one.get("logins") or ()}:
+            held.setdefault(login, []).append(worker_id)
+    return {login: workers for login, workers in sorted(held.items()) if len(workers) > 1}
+
+
+def login_report(store):
+    """{worker_id: [{account, workers}]}: for each CURRENT pool worker that shares a broker login, the login's account
+    and every current worker on it, by the logins frozen for each (`record_identities`)."""
+    frozen = identities(store)
+    mapping = {worker["worker_id"]: frozen.get(worker["worker_id"]) or {} for worker in _pool_workers(store)}
+    found = {}
+    for login, workers in shared_logins(mapping).items():
+        for worker_id in workers:
+            found.setdefault(worker_id, []).append(dict(account=login[0], workers=workers))
+    return found
+
+
 def _newest_wait(store, attempt_id):
     held = [one for one in _records(store, WAIT_KIND) if one["attempt_id"] == attempt_id]
     return held[-1] if held else None
@@ -769,7 +839,7 @@ def undelivered(store, attempt_id):
 
 
 def admit_unpooled(store, *, attempt_id, role, worker_id, accounts, unresolved=(), selector=None, job_id=None,
-                   stage_id=None, failure_key=None, bind_role=True, repair=None, bound=None, leave=None):
+                   stage_id=None, failure_key=None, bind_role=True, repair=None, bound=None, leave=None, in_use=None):
     """THE GATE of every physical attempt's admission and of EVERY DELIVERY:
     a recovery analysis, a derived-result judgment and an integration
     preparation child before their fresh admission, and every attempt (a
@@ -953,6 +1023,11 @@ def admit_unpooled(store, *, attempt_id, role, worker_id, accounts, unresolved=(
         # Round 6: a reservation's selection (derived, no document) is journalled with the binding of the read
         # that just validated it, so every later pass and the materializing read are held to these exact pairs.
         decided = decide("", check=False, derived=decided)
+    if in_use:
+        # Owner ruling 2026-12-24: the broker says this delivery would refresh a login another live holder uses
+        # (`in_use`, asked by the caller outside any transaction): an ordinary wait, journalled, nothing delivered.
+        hold_in_use(store, dict(context, role=role, worker_id=worker_id, accounts=sorted(accounts),
+                                unresolved=[dict(one) for one in unresolved]), in_use)
     if undelivered(store, attempt_id):
         # The cause is gone: say so BEFORE anything is delivered (a diagnostic never outlives its cause).
         _journal_wait(store, dict(context, role=role, worker_id=worker_id, accounts=sorted(accounts),
@@ -1028,6 +1103,9 @@ def held_attempts(store, selector=None):
         worker_id = record["worker_id"]
         if record.get("cause") == "identity":
             wait = _changed(record, selector)
+        elif record.get("cause") == "login":
+            # The broker's answer, shown until the next pass is admitted and journals the clearance.
+            wait = _in_use(record, selector)
         else:
             holding = ([paused[account] for account in sorted(paused)] if record["unresolved"]
                        else [paused[account] for account in record["accounts"] if account in paused])

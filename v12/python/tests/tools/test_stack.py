@@ -2339,7 +2339,9 @@ class ValidIdleComposition(_stage_case.ServingCase if _stage_case else unittest.
         self.assertEqual(answer["processes"]["manager"]["state"], "running")
         self.assertEqual(answer["processes"]["publisher"]["state"], "running")
         self.assertEqual(answer["snapshot"]["state"], "fresh")
-        self.assertEqual(answer["jobs"], {"state": "observed", "count": 0,
+        # 09K (review r1): Jobs, never Runs -- the fixture Authority's one queued Job, with no Run, is observed.
+        self.assertEqual(len(published["job_rows"]), 1)
+        self.assertEqual(answer["jobs"], {"state": "observed", "count": 1,
                                           "canonical": published.get("canonical")})
         self.assertEqual(answer["configuration"]["state"], "configured")
         # AN EMPTY CONFIGURED STACK IS A VALID IDLE STATE: nothing is executing
@@ -2675,7 +2677,8 @@ class AnInstanceViewReadsThePublishersFile(unittest.TestCase):
                 self.assertIn("in-process read (slow): no publisher is running", text)
                 # 05I: a down publisher is abnormal like STALE, so its note shows on a fresh frame, alone.
                 frame = self.tui_frame().splitlines()
-                self.assertEqual(frame[1], "in-process read (slow): no publisher is running")
+                from tools import job_tui
+                self.assertEqual(frame[job_tui.HEADER_ROWS], "in-process read (slow): no publisher is running")   # 09Q: under the two-row header
 
     def test_the_fallback_read_stamps_one_instant(self):
         """047c's pin, on the instance read path: `read_status` is handed a

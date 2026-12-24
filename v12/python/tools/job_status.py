@@ -124,6 +124,7 @@ def source(settings, *, published=None, publisher=None, max_snapshot_bytes=None)
     snapshot.read_thread = lambda job_id: read_thread(settings, job_id)
     snapshot.read_objective = lambda work_id: read_objective(settings, work_id)
     snapshot.read_rounds = lambda job_id: read_rounds(settings, job_id)
+    snapshot.read_discussion = lambda work_id, job_id=None: read_discussion(settings, work_id, job_id)
     return snapshot
 
 
@@ -160,6 +161,19 @@ def read_thread(settings, job_id):
     from baton_v12.job_manager import main_thread
     with _selected_stores(settings, 'v12-thread-reader') as (jobs, authority):
         return main_thread.read(jobs, authority, job_id)
+
+
+def read_discussion(settings, work_id, job_id=None):
+    """09R: one Job's Work threads and posts (`Authority.work_discussion`: owner and worker posts and mail), for
+    the TUI Details Messages tab of the selected Job; never in the status document. With its current Run
+    `job_id`, also the main-thread entries that Run inherits (`worker_inbox.inherited`). Read-only, in the calling
+    reader thread."""
+    from baton_v12.job_manager import worker_inbox
+    with _selected_stores(settings, 'v12-discussion-reader') as (jobs, authority):
+        discussion = authority.work_discussion(work_id)
+        if job_id is not None:
+            discussion["inherited"] = worker_inbox.inherited(jobs, authority, job_id)
+        return discussion
 
 
 def read_rounds(settings, job_id):

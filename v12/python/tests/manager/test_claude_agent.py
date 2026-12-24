@@ -5857,6 +5857,55 @@ class TheAssignmentContextDecidesTheTurn(AdapterCase):
                 agent._provider_selection()
 
 
+class AResearchOperationRunsTheTierMapsModel(AdapterCase):
+    """09Y (owner ruling 2026-12-24): the MANUAL report operation carries no `stage` member; its worker names no
+    model, and the tier map's entry for its provider at the Job's tier travels as the context's `operation` member,
+    which the adapter reads exactly as a stage's (`attribution.assigned`), so the report's provider argv names it."""
+
+    def delivered(self, operation):
+        self.write(os.path.join(self.inputs, claude_agent.TASK_DOCUMENT), json.dumps(
+            {"schema": claude_agent.RESEARCH_TASK_SCHEMA, "source_commit": "0" * 40, "scope": ["harness.py"],
+             "statement": "What does the harness print?"}))
+        place = os.path.join(self.inputs, claude_agent.HANDOFF_DOCUMENT)
+        if operation is None:  # no selection applied: the host publishes no context at all
+            if os.path.exists(place):
+                os.unlink(place)
+            return
+        self.write(place, json.dumps({"schema": claude_agent.HANDOFF_CONTEXT_SCHEMA, "role": "research",
+                                      "job_id": "job-09y", "operation": operation}))
+
+    def test_the_report_runs_the_delivered_model_and_without_one_its_workers_own(self):
+        import provider_policy
+        from tests.manager import provider_fixtures
+        # The worker's own delivery (one an earlier release composed with a model, so "none delivered" is visible).
+        held = provider_fixtures.delivery(requested_model="worker-model", reported_identity="worker-model",
+                                          reasoning_level="low")
+        agent = ClaudeAgent(run=self.provider(), home=self.scratch)
+        agent._seen = {"schema": "baton.worker-launch/6", "role": "research"}
+        self.delivered({"tier": 1, "provider": "claude", "model": "claude-mapped-model", "level": "high",
+                        "reported_identity": "claude-mapped-model"})
+        with mock.patch.object(provider_policy, "validate_delivery", return_value=held):
+            delivery = agent._provider_selection()
+            selection = delivery["contract"]["selection"]
+            self.assertEqual((selection["requested_model"], selection["reasoning_level"], selection["reported_identity"]),
+                             ("claude-mapped-model", "high", "claude-mapped-model"))
+            # THE REPORT'S ARGV (the report-operation branch builds it from the selection alone) names the model.
+            argv = provider_policy.argv(delivery["contract"]["adapter"], selection, "prompt")
+            self.assertEqual(argv[argv.index(delivery["contract"]["adapter"]["argv_policy"]["model_argument"]) + 1],
+                             "claude-mapped-model")
+            self.delivered(None)
+            self.assertIs(agent._provider_selection(), held)
+            for operation in ({"tier": 1, "provider": "claude", "model": "m"},
+                              {"tier": -1, "provider": "claude", "model": "m", "level": "high", "reported_identity": "m"}):
+                with self.subTest(operation=operation):
+                    self.delivered(operation)
+                    with self.assertRaises(claude_agent.TaskRefusal):
+                        agent._provider_selection()
+            self.delivered({"tier": 1, "provider": "codex", "model": "gpt", "level": "high", "reported_identity": "gpt"})
+            with self.assertRaises(claude_agent.TaskRefusal):
+                agent._provider_selection()
+
+
 class AReviewKindTakesTheRealReviewTurn(ReviewCase):
     """084B3 (review r1 item 9): a stage whose kind is `review` runs the real review turn whatever its role word and
     whatever lane launched it -- no mock between the dispatch and the review's own reads."""

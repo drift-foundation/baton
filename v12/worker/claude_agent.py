@@ -627,6 +627,10 @@ REVIEW_OUTPUTS = ("findings", "logs")
 # 084B3: THE ASSIGNMENT CONTEXT'S `stage` MEMBER is one contract shared with the host (`provider_policy.assignment`,
 # delivered with this image's provider policy): its members, Baton's kinds and checkpoint dispositions.
 from provider_policy import assignment as _assignment  # noqa: E402
+# 092 M3: THE ASSIGNMENT CONTEXT'S `conversation` MEMBER and its one renderer, shared with the host's context prompt.
+from provider_policy import conversation as _conversation  # noqa: E402
+# The launch lanes the host delivers a Job's mail conversation to (`stage_execution.handoff_document_for`).
+CONVERSATION_ROLES = ("implementation", "design", "review")
 PRODUCE_KIND, REVIEW_KIND = _assignment.PRODUCE, _assignment.REVIEW
 INTERMEDIATE_CHECKPOINT = _assignment.INTERMEDIATE
 INTERMEDIATE_REASON = _assignment.INTERMEDIATE_REASON
@@ -2178,12 +2182,23 @@ class ClaudeAgent:
 
     def _assignment_stage(self):
         """084B3: the `stage` member of this attempt's assignment context, or `None` when none was delivered (an
-        operation, or a delivery from before 084B3)."""
+        operation, or a delivery from before 084B3). 09Y (owner ruling 2026-12-24): the MANUAL report operation's is
+        its `operation` member -- the tier map's model, level and reported identity -- which `attribution.assigned`
+        reads exactly as it reads a stage's; `None` when none was delivered (the worker runs its own selection)."""
         role = (self._seen or {}).get("role")
-        if role is None or _report_operation():
+        if role is None:
             return None
         context = _handoff_context(role)
-        return None if context is None else context.get("stage")
+        return None if context is None else context.get("operation" if _report_operation() else "stage")
+
+    def _assignment_conversation(self):
+        """092 M3: the `conversation` member of this attempt's assignment context -- the Job's whole cross-team mail,
+        frozen at launch -- or `None` when none was delivered (no mail, an operation, another lane)."""
+        role = (self._seen or {}).get("role")
+        if role not in CONVERSATION_ROLES or _report_operation():
+            return None
+        context = _handoff_context(role)
+        return None if context is None else context.get("conversation")
 
     def _retained_home(self):
         selected = self._provider_selection()
@@ -2262,10 +2277,13 @@ class ClaudeAgent:
         # Injected runners do not prove process creation; keep timing unknown.
         with self._activity_lock:
             self._invocation = None
-        # No provider turn can read a host/worker terminal or protocol pipe.
-        options["stdin"] = subprocess.DEVNULL
+        # No provider turn can read a host/worker terminal or protocol pipe: its stdin is nothing, or (092 M3) the
+        # prompt itself when one argument cannot carry it (`conversation.carried`), written by this process and closed.
+        argv, given = _conversation.carried(argv)
+        options["stdin"] = subprocess.DEVNULL if given is None else subprocess.PIPE
         if self._run is not subprocess.run:
-            return self._run(argv, **options)
+            return self._run(argv, **options) if given is None else self._run(argv, input=given, **{
+                key: value for key, value in options.items() if key != "stdin"})
         import datetime
         options["start_new_session"] = True
         seconds = options.pop("timeout")
@@ -2278,7 +2296,8 @@ class ClaudeAgent:
                                     "deadline_at": (started + datetime.timedelta(seconds=seconds)).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
                                     "ended_at": None, "scope": "provider-process"} if track_invocation else None
             try:
-                stdout, stderr = child.communicate(timeout=seconds)
+                stdout, stderr = (child.communicate(timeout=seconds) if given is None
+                                  else child.communicate(input=given, timeout=seconds))
             except BaseException:
                 # Kill the entire session's original process group, including
                 # children ignoring TERM or holding the provider output pipe.
@@ -5248,8 +5267,14 @@ class ClaudeAgent:
         contextual = self._context_bound()
         if prompt is None:
             prompt = _prompt(task, *self._turn_correction(contextual))
-        if contextual is None and worker_inbox.available():
-            prompt += worker_inbox.prompt()
+        # 092 M3 (plan 3.1): THE JOB'S MAIL CONVERSATION, placed inline by the one shared function
+        # (`conversation.placed`) on every fresh turn -- and so on a 05K normal resume, which sends these same bytes.
+        # A context-served turn's bound prompt is placed by the same function (`provider_context._placed_prompt`).
+        # A turn with no mail is composed exactly as before; a prompt too long for one argument travels on stdin.
+        conversation = self._assignment_conversation()
+        addendum = (worker_inbox.prompt(conversation is not None)
+                    if contextual is None and worker_inbox.available() else "")
+        prompt = _conversation.placed(prompt, conversation, addendum)
         selected = self._provider_selection()
         argv = self.provider_argv(prompt)
         if selected is not None:
@@ -5270,6 +5295,13 @@ class ClaudeAgent:
                 argv = self.provider_argv(prompt, model=binding["selection"]["requested_model"])
             if argv != provider_policy.argv(binding["adapter"], binding["selection"], prompt):
                 raise TaskRefusal("actual provider argv disagrees with the selected policy")
+        # 09S (copilot ruling 2026-12-23): THE MAIL BOUND IS CHECKED HERE, on the exact complete prompt this launch gives
+        # its provider -- stage lines, receipt, correction, conversation, inbox section and label all placed -- and
+        # only when the launch carries mail. Over it nothing is launched: the refusal's reason code and sentence are
+        # what the host reads to hold the Run as a DECISION with its exits.
+        over = None if conversation is None else _conversation.over_bound(prompt)
+        if over is not None:
+            raise TaskRefusal(_conversation.too_long(over), reason_code=fault_detail.MAIL_PROMPT)
         # Job 05K: best-effort resume of this Job line's recorded provider
         # session (owner ruling 2026-12-16, design K). The prompt bytes are the
         # fresh turn's; only the vector names the session. The resume is the
@@ -5282,7 +5314,10 @@ class ClaudeAgent:
                 raise TaskRefusal("context provider working directory disagrees")
             argv = [PROVIDER_PROGRAM, *PROVIDER_ARGUMENTS, "--model", contextual["model"], "--session-id" if contextual["mode"] == "open" else "--resume", contextual["conversation_id"], prompt]
             import baton_worker
-            if _task_digest(prompt.encode()) != contextual["prompt_digest"] or baton_worker.digest(argv) != contextual["argv_digest"]:
+            # 09S: THE ARGV ACTUALLY EXECUTED is what is validated and reported -- a prompt one argument cannot carry
+            # travels on stdin (`conversation.carried`, the transport `_run_provider` launches by), and the host
+            # binds the digest of that same executed vector.
+            if _task_digest(prompt.encode()) != contextual["prompt_digest"] or baton_worker.digest(_conversation.carried(argv)[0]) != contextual["argv_digest"]:
                 raise TaskRefusal("actual context prompt or argv disagrees")
             self._context_intent(contextual)
             self._context_receipt = self._context_result(contextual, status=None, record=None, partial=True)
@@ -5619,9 +5654,12 @@ class ClaudeAgent:
         return document
 
     def _resume_plan(self, contextual, supervised, candidate, outcomes):
-        """Job 05K: what this turn does about its Job line's session, or None
-        when it has no resume decision at all (a review, a supervised or
-        legacy-context turn, an older delivery).
+        """Job 05K: what this turn does about its stage's session, or None
+        when it has no resume decision at all (a legacy-context turn, an older
+        delivery). Owner ruling 2026-12-24: every stage resumes its own
+        session -- a review, a supervised review and a research turn exactly
+        like a producer; the manager decided by stage, and the decision
+        document alone says whether this turn resumes.
 
         `requested` is the decided session; `probe` whether this turn
         dispatches the resume vector (its HOME holds exactly the decided
@@ -5629,9 +5667,7 @@ class ClaudeAgent:
         already dispatched a provider turn); `member` whether the attribution
         carries a resume member (whenever a resume was decided or the decision
         could not be read). A turn that does not probe runs the fresh vector."""
-        role = (self._seen or {}).get("role")
-        if (contextual is not None or supervised is not None or outcomes is None
-                or role not in ("implementation", "design")):
+        if contextual is not None or outcomes is None:
             return None
         document = self._resume_document()
         if document is None or getattr(self, "_resume_planned", False):
@@ -8060,7 +8096,9 @@ def _handoff_context(role):
             f"the native handoff context is bounded non-empty bytes, at most "
             f"{MAX_REPLY_CONTEXT_BYTES}")
     document = _handoff_json(raw, "the native handoff context")
-    if document.get("continuation") is None and len(raw) > MAX_HANDOFF_CONTEXT_BYTES:
+    # 09S: a context carrying the Job's mail conversation is bounded by the complete prompt it becomes (measured in
+    # `_provider` before the launch, `conversation.over_bound`), not by its own bytes.
+    if document.get("continuation") is None and "conversation" not in document and len(raw) > MAX_HANDOFF_CONTEXT_BYTES:
         raise TaskRefusal(f"the native handoff context is at most {MAX_HANDOFF_CONTEXT_BYTES} bytes")
     if document.get("schema") != HANDOFF_CONTEXT_SCHEMA:
         raise TaskRefusal(
@@ -8078,6 +8116,14 @@ def _handoff_context(role):
     # never from a role word; a document carrying nothing is not one.
     if "stage" in document:
         _stage_member(document["stage"])
+    if "operation" in document:
+        _stage_member(document["operation"], _assignment.check_operation)
+    if "conversation" in document:
+        # 092 M3: held to the shared contract before anything renders it.
+        try:
+            _conversation.check(document["conversation"])
+        except ValueError as refused:
+            raise TaskRefusal(str(refused)) from None
     if "recipient" in document or "continuation" in document:
         _handoff_text(document.get("recipient"), MAX_HANDOFF_PARTICIPANT,
                       "the configured recipient")
@@ -8131,7 +8177,8 @@ def _handoff_context(role):
                         "the delivered owner decision does not answer the "
                         "escalation of the continued request")
         return document
-    if "request" not in document and (document.get("design_approval") is not None or "stage" in document):
+    if "request" not in document and (document.get("design_approval") is not None or "stage" in document
+                                      or "operation" in document or "conversation" in document):
         return document
     _handoff_message(document.get("request"), "the pending request")
     checkpoint = document.get("checkpoint")
@@ -8157,10 +8204,11 @@ def _report_operation():
     return type(held) is dict and held.get("schema") == RESEARCH_TASK_SCHEMA
 
 
-def _stage_member(stage):
-    """084B3: the assignment context's `stage` member, held to the shared contract before anything reads it."""
+def _stage_member(stage, check=None):
+    """084B3: the assignment context's `stage` member (09Y: or, CHECK `check_operation`, its `operation` member),
+    held to the shared contract before anything reads it."""
     try:
-        return _assignment.check_stage(stage)
+        return (check or _assignment.check_stage)(stage)
     except ValueError as refused:
         raise TaskRefusal(str(refused)) from None
 

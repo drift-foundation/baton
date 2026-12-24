@@ -34,7 +34,7 @@ Every member below is present except `archived_at`, which is optional.
 | `title`, `objective` | the current title and objective (the latest revision; earlier revisions are not carried). Null when the source recorded none: load refuses that Job until the file supplies one |
 | `tier` | the owner's starting cost tier, or null |
 | `fit` | the Job's task kind slug, or null |
-| `template` | the Job's template as `NAME/N` (`implementation-review/4`, or a team template such as `team-review/1`), or `baton.v12.manual-research/1` for a MANUAL Job: its latest Run's, else the one a load recorded on it. Export writes null for a Job that never had a Run and names those Jobs before the load it prints. There is no default template (owner ruling 2026-12-21), so load refuses an entry without the member or with null, naming every such Job: set it to the template the Job's next Run uses. Load reads `design-code/1` as `design-code/2` (retired), refuses a template the loading instance neither carries nor has installed (install it first with `template add`), and records it on the Job |
+| `template` | the Job's template as `NAME/N` (`implementation-review/4`, or a team template such as `team-review/1`), or `baton.v12.manual-research/1` for a MANUAL Job: its latest Run's, else the one a load recorded on it. Export writes null for a Job that never had a Run; when an open Job has null, the load it prints carries `--template TEMPLATE` and names those Jobs. There is no default template (owner ruling 2026-12-21). A closed Job needs none (owner ruling 2026-12-23): load accepts null for it and records none. For an open Job, load refuses an entry without the member or with null, naming every such Job and `--template`: `job load --template T` names T (one `template list` names) for every such open Job, or set the member to the template the Job's next Run uses. Load reads `design-code/1` as `design-code/2` (retired), refuses a template the loading instance neither carries nor has installed (install it first with `template add`), and records it on the Job |
 | `labels` | the sorted label set |
 | `tags` | `[{key, value}]`, sorted by key |
 | `prerequisites` | canonical IDs of the Jobs this Job waits for (active edges); each is in the same file |
@@ -76,8 +76,10 @@ carries it, naming the unknown member. `template` departs from this rule: it
 was added as a required member within version 1, because DESIGN's no-default-
 template rule (owner 2026-12-21) refuses an entry without one, naming the
 member to add, rather than refusing the file's version. A version-1 file
-written before it is refused that way; the upgrade path is unaffected, because
-the NEW release's `job export` writes the file.
+written before it loads its closed Jobs without one (owner ruling 2026-12-23: a
+closed Job never runs again) and refuses its open Jobs that way unless `job load
+--template T` names theirs; the upgrade path is unaffected, because the NEW
+release's `job export` writes the file.
 
 ## Loading rules
 

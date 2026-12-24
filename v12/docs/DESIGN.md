@@ -2125,36 +2125,66 @@ end-of-turn is not evidence of provider exhaustion.
 **Best-effort session resume — owner ruling 2026-12-16 (Job 05K; relaxes CTX-2,
 CTX-3 and CTX-4 for this path only).** "Best effort resume, meaning we keep the
 session ID (attempts store who worked on it) then provide the session ID back. If
-fails, oh well too bad but we tried." Every implementation and design attempt
-under a selected provider policy records its provider session id (Claude
-`session_id`, Codex `thread_id`) with its worker in a settled record. The next
-implementation or design attempt of the same Job line whose line could be restored if
-the resume failed (below) resumes the session of the IMMEDIATELY preceding attempt,
-never an older one: in the same worker's retained per-Job HOME,
-or, after a same-vendor worker change (owner tier nomination, reassignment), after the
-manager carries exactly that one transcript into the new worker's HOME. A different
-vendor, or a preceding attempt with no settled session, starts fresh with that
-reason. Resume is decided only on proof: the source attempt's runtime has provably
-ceased while it still holds its HOME, both HOMEs are locked and identity-verified,
-the destination is not yet started, and exactly one provenance- and
+fails, oh well too bad but we tried." **Every stage is sticky — owner ruling
+2026-12-24 (supersedes "reviews always start fresh" and the cross-worker carry of
+2026-12-16).** A worker is used like a person in one continuous chat. Every template
+stage resumes its own session unless the owner says otherwise, a review stage exactly
+like a coder or researcher stage; a MANUAL operation with no template stage follows the
+same rule by its frozen stage key. A session belongs to one worker in one stage of a
+Job: a stage resumes only its OWN earlier rounds, on the same worker, never another
+stage's session, and a session is never shared or copied between workers or stages.
+Resume eligibility is by stage, never by kind or lane. Every attempt under a selected
+provider policy records its provider session id (Claude `session_id`, Codex
+`thread_id`) with its worker in a settled record. The next attempt of the same stage
+(a correction, a review's next round, a retry) resumes the session of the IMMEDIATELY
+preceding attempt of that stage, never an older one, in the same worker's retained
+per-Job HOME, provided its failure could be undone (below). When the stage's worker
+changed (owner tier nomination, reassignment), a different vendor, or a preceding
+attempt with no settled session, the attempt starts fresh with that reason ("worker
+changed (<from> to <to>)", before any HOME is opened). Resume is decided only on
+proof: the source attempt's runtime has provably ceased while it still holds its
+HOME, the HOME is locked and identity-verified, and exactly one provenance- and
 content-validated transcript (no links, no aliases, opened no-follow) is found; the
 decision carries its digest and the worker resumes only when its HOME holds exactly
-those bytes. **Owner ruling 2026-12-16 (review round 6): what is carried or resumed is
-an allowlist.** Of a provider HOME exactly one file ever reaches another HOME, the
-decided session's transcript; and that transcript is resumed or carried only when every
-member name of every record, at any depth, is on the documented per-provider list of
-names known to hold no credential (`provider_home.ALLOWED_MEMBERS`). A name that is
-not listed is not judged by what it looks like: the transcript is not vouched for and
-the attempt starts fresh (a transcript is never edited). Every physical line of a
+those bytes. The resumed turn's prompt is the fresh turn's, so a resumed review is
+given the new candidate or correction as the next message of its own conversation.
+**The transcript proof
+rule — owner rulings 2026-12-24 (supersede the earlier record-type and member-name
+allowlists, which refused every real Claude and Codex transcript, so context reuse never
+ran against the real CLIs, and every scan of a transcript for secrets).** A transcript
+holds whatever the session saw, secrets included. Baton does not filter secrets from
+transcripts: no scan of names or values could, since any encoding or field name defeats
+it. The boundary is where a transcript may go: it never leaves the HOME of the worker
+whose stage made it, and is resumed there in place.
+The proof itself checks correctness only: (1) every
+physical line is exactly one strict JSON object, within the transcript's size and line
+bounds, each record nested within the nesting bound and holding at most the member bound
+(every object member and array item counted once); (2) every STRING at one of the
+provider's enumerated CURRENT-CONVERSATION POSITIONS names this session, and nothing else
+is compared (owner ruling 2026-12-24, superseding matching by member name, which misread
+Codex's `world_state` integer shell-session ids, a Claude record's `threadId` and a
+forked Codex rollout's `forked_from_id` naming its parent as foreign conversations). The
+positions are exactly: Claude, every record's top-level `sessionId` (each record of a
+conversation is stamped with its session's id); Codex, `session_meta`'s `payload.id` (the
+rollout's own thread id, the one a resume names). Every other member -- parent or fork
+ids, thread ids, command or shell session ids, ids inside payloads or tool data -- is
+content, whatever it is called; and (3) at least one record binds the session: holds it
+at one of those positions. Unknown
+record types and member names are accepted. A transcript is never edited: one that fails
+the rule is not resumed, and the attempt starts fresh. When a resume was possible (same vendor, the
+preceding attempt settled with a session) but its proof failed, the decision's reason
+names the one failed check (`transcript unproved: <source HOME | holder cessation |
+transcript location | transcript> (<why>)`), and status shows it as `WARNING: context not
+resumed`, not as a routine fresh start; so is a decided resume that the worker's own
+check of the decided transcript ran fresh. The proof reads provider output, so it is
+tested against captured, sanitized real transcripts, used as captured and refreshed
+whenever a release's worker CLI build changes.
+Every physical line of a
 transcript is exactly one JSON object, with nothing before or after it but its one line
 feed; a blank or whitespace-only line, padding, or any other value is refused like any
-malformed record, by the decision's digest and by the transfer alike. A carried transcript is one
-regular single-link file, opened no-follow and bounded in size; it is validated whole
-and compared with the decided digest OUTSIDE the destination HOME (staged in the
-manager's own directory beside it) and only then renamed in. One that is invalid, of
-another session, oversized or changed leaves that HOME exactly as it was. The resumed
-turn is sent the same inputs a fresh correction gets (task, handoff, findings and
-attachments).
+malformed record by the decision's digest. The resumed
+turn is sent the same inputs a fresh attempt of its stage gets (task, handoff, findings,
+attachments, the candidate under review).
 
 **Resume in place, restore on failure — owner ruling 2026-12-16 (design K, Job 05K;
 supersedes the half-bound probe, the same-attempt restart and the resume over a copy
@@ -2197,11 +2227,18 @@ that is not proved restored, every tick tries again, and status prints the owner
 exits (cancel the Run, re-run the Job) as complete commands. This is what any attempt
 that damages its line costs; a resume adds nothing to it.
 
-A resume is offered only when its failure could be undone by that restore: the attempt
-is a correction whose line is based on a frozen checkpoint with a current
-changes-requested verdict. A first writer, a retry of one, and an owner continue after
-a correction-round hold (a new phase on a checkpoint whose verdict no longer schedules
-a correction) start fresh: "no reviewed checkpoint to restore the line to".
+A resume is offered only when its failure could be undone, whatever the stage's kind
+(owner ruling 2026-12-24): a writer whose line is based on a frozen checkpoint with a
+current changes-requested verdict is put back by that restore; an attempt that writes no
+line -- a review attached read-only to a frozen checkpoint -- has nothing to put back, so
+its failed resume ends its attachment unjudged and one fresh review of the same
+checkpoint follows. A first writer, a retry of one, and an owner continue after a
+correction-round hold (a new phase on a checkpoint whose verdict no longer schedules a
+correction) start fresh: "no reviewed checkpoint to restore the line to"; any other
+attempt whose failure nothing undoes starts fresh with "a failed resume of this attempt
+could not be undone". A MANUAL report takes the same decision by its frozen stage key,
+but its selection authorizes exactly one episode (no retry or replacement), so it always
+starts fresh as its stage's first attempt.
 
 **Stopgap, owner ruling 2026-12-16; the reconciliation itself is Job 05T.** A resume
 interrupted by a worker or manager restart has no special case. A restarted worker
@@ -2267,8 +2304,8 @@ manager's decision; nothing else is reported as a resume. When an attempt settle
 record keeps the worker, requested and actual session, outcome and its reason
 (resultless attempts too) and per-invocation cost, time and tokens, each marked
 measured, incomplete or unavailable; status, attempt detail and the TUI read only that
-record. Reviews always start fresh and are labelled so. On by default for every
-implementation and design worker; the legacy qualified-context path is unchanged. Tier
+record. On by default for every stage's worker (owner ruling 2026-12-24); the legacy
+qualified-context path is unchanged. Tier
 rules (SCH-3c: no automatic escalation, owner 2026-12-17) are unchanged; only the
 conversation carries.
 
@@ -2566,6 +2603,17 @@ role name.
   same order (identity distance, then lane), then SCH-3a's least recently assigned. Stickiness is kept (decision 3): a Job waits for its bound
   worker while that worker is busy and never takes a fresh context instead; the
   binding is re-picked only when its worker is removed, held, paused or reassigned.
+  *Owner ruling 2026-12-24 (load; refines the order above, stickiness unchanged):* a
+  stage's first binding prefers, among otherwise-equal sets, the workers busy with
+  fewer other Runs, then worker ID (without a tier map: fewer other Runs, then SCH-3a's
+  least recently assigned, then worker ID). A worker is busy with a Run that is not
+  terminal (integrated, closed, cancelled or otherwise final) and holds an unreleased
+  allocation of it or binds it to a slot; one scheduler function counts it from the
+  allocation and binding records. Load is a
+  preference only: it never makes a worker ineligible and never moves a binding, so
+  every stage, reviews included, keeps its worker afterwards. Observed on a team's
+  instance: with four eligible review workers and nothing weighing load, every review
+  bound the lowest worker ID and three Jobs waited for that one worker.
 - *Checked up front, never mid-Run.* `template check --instance I`, `template add`,
   `pool check` (for every installed template, so a tier-map or pool change that
   strands one is reported) and creation (`job create --schedule`, `job schedule`,
@@ -2582,6 +2630,13 @@ role name.
   resolution take no build default. `job export` records each Job's template and
   `job load` records it on the Job, recording design-code/1 as design-code/2; an
   export entry without one is refused, naming the `template` member to add.
+  *Owner ruling D5 2026-12-23 (Job 09J; amends the refusal sentence):* a CLOSED Job
+  never runs again, so its entry needs no template: `job load` accepts null for it and
+  records none. `job load --template T` names T, one `template list` names, for every
+  OPEN Job whose entry has none (another T is refused, naming that list). Without
+  `--template`, an open Job lacking one is still refused, and the refusal carries
+  `--template T` as a structured exit. `job export`'s printed next step and the move
+  guide show the `--template` form.
 - *Status.* Every surface shows the frozen stage name keyed by stage key, counts
   attempts per stage, shows the approval on its own line and intermediate
   checkpoints as not verified, and reads the declared delivery review.
@@ -2661,6 +2716,8 @@ alone cannot release it. Unrelated healthy Runs remain observable and can progre
 when one Run is held.
 
 **SCH-2m. Owner-paced MANUAL Runs (owner 2026-11-25).** The operator may opt a Run into MANUAL advancement. Each named phase needs its own durable explicit selection before admission. Only ready phases may be selected. Concurrent independent selections are permitted within existing capacity and isolation boundaries. A new selection cannot arise from predecessor completion or manager restart. The Run wall budget counts the union of intervals beginning at selection, including capacity waits. End each interval at the attempt’s verifiable frozen-result time when available, otherwise at settlement. An authenticated owner can finish a held phase by Run and phase name with success or failure. Preserve the worker evidence and record the authenticated identity on the final decision. After final disposition and confirmation that the same attempt’s runtime stopped, return its worker capacity automatically while retaining the evidence and decision. Replay an exact retry and refuse a conflicting decision. On explicit closure show MANUAL · CLOSED with counts of completed, failed and never-selected phases. Intervals with no outstanding selection cost zero. Restart preserves charged time, active selections and attempt identity. Provider, phase and verification limits still apply. Publish mode and open/closed state beside the Run headline. Display each phase's actual progress, dependencies and retained results. An open idle Run remains on the operator's to-do list, including when all planned phases have finished. Permit further scoped assignments and require explicit owner closure. Routine idle waiting does not require an owner decision item. The first MANUAL assignment contract is report-only research over pinned, scoped inputs. Completion retains the findings and attempt evidence. Closing a Run settles no outstanding selection and preserves unselected phases as unrun. See the [owner ruling](../../work/records/2026/11/finding-v12-owner-paced-manual-jobs/FINDING.md).
+
+*Owner ruling 2026-12-24:* a MANUAL research phase runs the tier map's entry for its worker's provider at the Job's tier: the owner's `--tier` when one is recorded, else the instance's start tier, the same default every template stage naming no tier of its own runs. The reservation journals that selection and the assignment context delivers it (an `operation` member: tier, provider, model, level and reported identity). *Owner rule 2026-12-24 (no special roles for stages):* the operation is delivered, journalled and attributed by exactly the functions a template stage uses, the one selection projection, the one delivery journal and the one attribution reader, differing only by its frozen key; the worker reads the member exactly as a stage's. When the map has no entry for that provider and tier, the reservation is refused with the `pool set-tier` remedy. A pool with no tier map runs the worker's own selection, as for every stage. *Owner ruling 2026-12-24:* a template stage, an operation or an addressed answer review whose worker's provider has no tier-map entry at its tier is refused at its reservation, before anything is reserved, with one structured refusal whose exits are the stack's stop, that provider's own setter `pool set-tier PROVIDER TIER <model>@<level> --reported-identity <identity> --instance I` (the model, level and identity left for the owner to fill; the map changes only with the stack stopped), and the start.
 
 **SCH-2h. Host phases in MANUAL Runs (owner 2026-12-14).** Work done on the host by the owner or host agents, outside any worker, is a MANUAL Run in Baton so that Baton state alone shows what was done, where its evidence is and what is next after any restart or host loss. A MANUAL Run may carry phases of kind `host` beside `research`. A host phase is free-form: implementation, coding, research, review, integration or any other activity, in any order the owner chooses; no implementation→review→integration progression is imposed. Starting a host phase dispatches no worker and reserves no capacity; it records the authenticated actor, the phase statement and the start time. Notes and findings may be appended to the phase while it is open. Finishing records the authenticated actor, an explicit outcome, one or more evidence locators (paths, commits, digests) and a note; an exact retry replays and a conflicting finish is refused. Host phases are charged to no worker or provider limit. A MANUAL Run may be created for an existing captured Work without any automatic dispatch window. Status, monitor and TUI show each host phase with its state, actor, outcome, evidence locators and latest note. The existing research contract of SCH-2m is unchanged. A host Run ends with its Job: closing or archiving the Job finishes any open host phase `superseded` and closes the host Run (OBS-J2a, owner ruling 2026-12-16).
 
@@ -2912,7 +2969,8 @@ Native Codex review qualification (2026-11-30): a separately configured Codex
 worker MAY perform ordinary review on the same Run's exact frozen checkpoint,
 including a Codex-produced candidate when the frozen selection permits
 same-provider review. It MUST use a distinct participant/principal, allocation,
-review runtime profile, credential reference and fresh private context. Use the
+review runtime profile, credential reference and its own private context: never the
+producer's session, only its own earlier review rounds (owner ruling 2026-12-24). Use the
 existing worker pool, review report, attribution and verdict owners; account
 names confer no capability. Declare and deliver the review role through the
 shared adapter policy and worker instructions. Configured-model attribution
@@ -3816,6 +3874,54 @@ ONLY refresher of that account. The account's refreshable login lives in one
 dedicated, private (owner-only 0600) host source per account. That source MUST
 NOT be shared with any interactive host CLI or any other process that may
 refresh it; a second refresher reintroduces refresh-token reuse revocation.
+
+Owner ruling 2026-12-24, approved (one broker login per running worker). A
+refresh grant revokes the access token delivered before it: a worker was refused
+mid-run with "OAuth token revoked" because, 36 s earlier, the broker refreshed
+the same broker login to deliver a token to a second worker. Separate logins of
+one subscription (one per computer, or several broker accounts) refresh
+independently and never revoke each other. So:
+
+- A broker account (`claude-<label>`, `codex-<label>`) is ONE login. Several
+  broker accounts may belong to one subscription, and nothing assumes one login
+  per subscription. Give each worker that may run at the same time as another
+  its own login: `account add claude-<label>` (which logs it in), then add the
+  worker with `--account claude-<label>`. Usage limits belong to the
+  subscription, not to the login, so more logins do not raise them.
+- The guard lives in the BROKER, per login, because several instances (teams)
+  share one broker root and judges and preparation children receive tokens too,
+  so no one instance's records can see every holder (copilot rule 2026-12-24).
+  Every delivery from a broker login takes a LEASE recorded in that login's
+  account directory (`<source>.broker-leases`), under the same exclusive source
+  lock as the read and any refresh: the holder (the credential root the token
+  is delivered into, which names the instance and the attempt or child) and the
+  delivered token's own expiry (for Codex its JWT `exp`, not the broker's earlier
+  eight-day refresh age). A lease is live while its holder's credential root
+  exists and its token has not expired: teardown removes the root after the
+  container, which ends the lease, and a crashed holder's lease is void at the
+  token's expiry, so nothing blocks for ever. A delivery that would REFRESH the
+  login is refused while any other live lease exists; one that needs no refresh
+  shares the current token. There are no exemptions: every delivery, pooled or
+  not, takes a lease and is held by the others'. Sharing a login therefore
+  degrades to one refresh epoch at a time, never to a revocation. The held
+  attempt is an ordinary WAIT (never an ending) journalled with proven
+  non-delivery: the admission gate asks the broker before each delivery (and
+  the read the broker refuses journals the same wait). That ask is the broker's
+  own decision read without acting (the same directory proof, contract, marker
+  and source read under a shared lock; it creates and writes nothing), and it
+  names the asking attempt's credential root, so a lease the attempt itself
+  left behind (a crash between materialization and its runtime start) never
+  blocks its own retry; and the Run shows
+  `waits: login claude-<label> is in use by attempt A`, the
+  advice to add a login per worker, and the exact `account add claude-<label>-2`
+  (the first free `-2`, `-3`, ... within the 57-character label) as its fix.
+  The next pass that the broker lets through is admitted and clears the wait.
+  An operator's `account refresh` takes no lease and is refused the same way
+  while a holder is live.
+- `pool check` lists each login (by its full source identity) two or more
+  current workers share (`SHARED LOGIN`, with every worker on it and the
+  `account add` of another login), and the TUI Workers page says it on each such
+  current worker. Sharing is not a readiness fault.
 
 Owner ruling 2026-12-13, approved (Job 03H): archiving applies to Jobs only, never Runs. A Job is archivable once it has a terminal outcome and none of its Runs is active or unfinished (a Run ended by completion, cancellation, failure or supersession does not block). Archiving is an owner action; it hides the Job and all its Runs from the default view, deletes nothing, and is reversible with restore. A Run superseded by replace-run leaves the default view automatically (shown with --archive all) and is never archived on its own. Refusals name the failing condition and its resolving command. Legacy Run-level archive receipts are honoured read-only.
 
@@ -4798,9 +4904,9 @@ labels are wrapped by terminal display cells (a fullwidth character takes two),
 so what the frame holds is what is painted. Every Details line is reachable at
 any terminal size: a parked Job's Details scroll over exactly the lines they
 paint (End shows the last field), and in a Run's Details the Job information
-block (identity, objective, status, host phase, labels) scrolls on its own --
-when any of it is off screen, ↑ at the first phase enters it and ↓ past its
-end returns to the phases -- however tall the phases are. It is not a
+(identity, objective, status, host phase, labels) is the first row of its Phases
+list and is read, line by line, in the pane beneath it, like a phase (owner
+2026-12-23, Job 09R, superseding the scrolling block above the phases). It is not a
 thread post: posts are unbounded and reach a running worker's inbox. Installed
 command: `job progress J --text TEXT --request-id O [--as P]`. The status is
 not on the list row. A MANUAL host Run's row drops only the open host phase's
@@ -4995,6 +5101,113 @@ installed commands only, and every refusal names its fix.
   comes after the fetches already done; those are kept, harmless, and the same command completes
   them.
 
+### Cross-team mail — owner approval 2026-12-23 (Job 092, D1)
+
+*Supersedes* the ruling that kept teams apart (RULINGS.md:1189). Teams whose instances share one host exchange
+messages. [MAIL.md](MAIL.md) is the reference. The format has one owner, `baton_v12/mail.py`.
+
+**Rules.**
+- **MAIL-1. One message, one file and one post.**
+  - **The file.** A message is one canonical-JSON envelope `baton.mail/1`. Its member set is closed:
+    `message_id` and `thread_id` (UUIDv4), `in_reply_to` (a list of at most 16 ids), `from {team, job}`,
+    `to {team}`, `subject`, `regarding` (at most 8 `{team, job}`), optional `closes`, `created_at` and `body`.
+  - **The body.** At most 14 800 bytes of UTF-8. A longer one is refused with the fix: several messages in the
+    same thread.
+  - **The post.** On each side the message is one Work discussion post in the thread `mail-<thread_id>` of its
+    conversation Job:
+    - line 1 is the record `baton.mail-post/1` (at most 1 024 bytes, `dir` `in` or `out`);
+    - then a header of at most 512 bytes, then the body.
+
+    A post is mail only when both its thread and its line 1 say so. Posts are immutable and exported, so every key
+    survives a move.
+- **MAIL-2. Mailbox, publication and ownership.**
+  - **Directories.** A team's mailbox lies outside its instance, at `<config root>/mail/mailboxes/<team>/` by
+    default. It holds `new/`, `done/`, `bad/`, `outgoing/`, `sent/` and `receipts/`. Each is a private directory
+    of the owning user, checked by the one owned-path check (`provider_policy.home.private_directory`).
+  - **Publication.** A file is published once with `durable.create`: an existing name is never replaced.
+  - **Ownership.** Only the owning instance reads its mailbox. Other teams only publish into it.
+- **MAIL-3. Registry and configuration.**
+  - **The registry entry.** `<config root>/mail/registry/<team>.json` (`baton.mail-registry/1`) names the
+    team's mailbox, the formats it reads and its instance. The instance is named through the 08D team name, so the
+    entry stays right across a move.
+  - **The configuration.** `<instance>/config/mail.json` (`baton.mail-config/1`) is the instance's one mail
+    configuration, with no environment override. `mail setup` writes both files.
+  - **Registration.** The manager rewrites the registry entry each time it starts serving, so an idle team stays
+    registered.
+- **MAIL-4. Sending** (`mail send`, owner rulings 2026-12-23).
+  - **The conversation Job.** `--job J` posts the message in J's `mail-<thread>` thread, and replies come back
+    there; without `--reply-to` or `--thread` the thread is new. Without `--job`, the send captures a new parked Job
+    titled with the subject, labelled `mail` and `later`. A closed Job never takes mail, checked again inside the
+    recording transaction. Only the instance the team name names uses the team's mail; any other is refused before
+    anything is written.
+  - **The steps.**
+    1. Bind the request id to the complete arguments and what they composed (time, thread, replies, and the
+       capture project when there is no `--job`).
+    2. Persist the envelope in `outgoing/` before the post and the publication.
+    3. Record the `out` post in one Authority transaction (with the capture, when there is no `--job`).
+    4. Publish once into the receiver's `new/`.
+    5. Move the copy to `sent/`.
+  - **Identities.** Message, thread and act ids are derived from the request id (`authority.identity.derived`,
+    shared with `job load`), so a rerun publishes the same bytes. The same id with other operands is refused.
+  - **Unconfirmed publication.** A copy left in `outgoing/` is "publication not confirmed", never "unpublished".
+- **MAIL-5. Receiving (Job 092 slice M2, owner rulings 2026-12-23).** The serving manager (between two sweeps,
+  when the end-of-interval check finds mail) and `mail receive` run one intake under one mailbox lock. Only the
+  instance the team name names scans. Each message in `new/` is recorded in ONE Authority transaction (the owner
+  request `derived(message_id, "mail-receive")` with its act) on exactly one conversation Job:
+  - the open Job holding the thread, also after a `closes` message (the thread reopens);
+  - when only closed Jobs hold it, a new parked Job titled with the subject, labelled `mail` and `later`, naming
+    the closed Job, with every earlier mail post of the thread copied with its original author and time. A closed
+    Job never takes mail;
+  - for a new thread, the one open local Job `regarding` names (closed ones are not counted);
+  - otherwise a new parked Job titled with the subject (objective = the rendered first message), `mail` + `later`.
+
+  The destination is decided inside the transaction. Whether a message is recorded is read from the records (the
+  thread name, `Authority.work_of_thread`, and line 1 of each post), never from a request binding, so a stop at any
+  step and a move (`job export`/`job load`) give one Job and one post; the same read lets a `mail send` rerun on a
+  new instance publish its kept bytes without recording twice. Invalid messages go to `bad/` with their reason.
+  Identities (owner rules 2026-12-23): a sent message's is its kept envelope (a retry without a binding must reproduce
+  every resolved operand, else it is refused before anything is bound); a received message's is its message id
+  (`done/` first, whatever the thread; a differing copy is a conflict in `bad/`); mailbox ownership is positive (only
+  the instance the registry entry names, which only `mail setup` writes). `job thread open|post` refuse the reserved
+  `mail-` and `mailr-` names. The manager also publishes recorded
+  `outgoing/` copies a finished send left and rewrites a registry entry an hour old.
+- **MAIL-6. Delivery to workers (Job 092 slice M3, owner approval 2026-12-23; per-message rules 2026-12-23).**
+  - **At launch.** The assignment context of an implementation, design or review attempt carries a `conversation`
+    member (`threads` of `thread_id`, `team`, `records` of `record`, `header`, `body`): the mail posts of the Run's
+    Works, a thread this team closed with a summary from that summary on (a peer's closing shortens nothing). One
+    renderer composes it for host and worker, so the bound prompt digest agrees; it is labelled cross-team mail,
+    never owner guidance or a ruling.
+  - **During a turn.** Mail posts reach the worker inbox as entries of kind `mail.message` (origin `mail` with
+    thread, team and message id); owner posts stay `main.ruling`. The same-session catch-up accounts for them.
+  - **Exact bytes.** A launch carrying mail whose complete prompt is over 64 KiB is not launched: the worker
+    measures the exact assembled prompt (stage lines, receipt, correction, conversation, inbox section, label)
+    immediately before the provider would start and refuses with reason `mail-prompt-too-long`; the host keeps no
+    size estimate and holds the Run on that refusal (record `mail.conversation-held`, 09S): DECISION with exits
+    `mail send --closes` with a summary per thread, only where that send would be accepted (else `mail setup`, or the
+    unregistered team named), and `job cancel --run`. The worker places the conversation inline
+    (`conversation.placed`). A prompt longer than one provider argument, mail or not, travels on the provider's stdin
+    (`conversation.carried`), never refused; a context-served turn's bound argv digest and a selected turn's
+    attribution record name the vector actually executed (prompt on stdin). A launch without mail is unchanged.
+  - **No false READY.** The cutoff is part of the acceptance itself. Incoming mail is recorded only by intake under the
+    mailbox's one intake lock (`mail.locked`); right before the delivery verdict's Control transaction opens (DB-1)
+    the acceptance takes the same lock (blocking, when mail is set up), publishes the Job's posts and samples the
+    Authority position (the highest post `seq` on the Run's Works), records it IN the verdict's transaction
+    (`review_driver.end_review_from_result(on_verdict=)`, `review_cycles.record_verdict(cutoff=)`), and releases the
+    lock once that transaction ended, so no message is recorded between the sample and the commit. Mail set up but
+    unusable refuses the acceptance with `mail setup` (never read as absent); with no mail set up no lock is taken
+    and the Run owes no mail hold. Status, the READY guard, integration and recovery compare each message's Authority
+    position with that recorded position, never sample again (09T): mail recorded
+    before the acceptance is this Run's, mail recorded after it belongs to the Job's next Run. An incoming message up
+    to it holds the accepted candidate until settled BY NAME only: delivered at a launch of the Run
+    (`conversation.message_ids`), named by the worker's catch-up report through its inbox entry, or `mail settle`
+    (record `mail.settled`). No closing, later, reply or summary message settles another. Status shows DECISION and
+    `accepted_candidate` refuses (decline excepted). While a replacement is in progress (reserved, not withdrawn,
+    `run_replacement.pending`, the one predicate integration refuses on) an accepted Run stays DECISION independently
+    of mail, naming the replacement with `job withdraw-replacement` while it is not admitted, until it supersedes the
+    Run (09T). Exits are offered only while their command accepts them: `mail settle`, and `job
+    replace-run` only where `run_replacement.acceptance` admits the Run now and no replacement is in progress.
+  - Display (M4), transition receipts and the worker outbox come later (092 plan, round 3, section 6).
+
 ## 16. Deployment and compatibility
 
 **DEP-1.** Separate installed code/images, mutable operational stores, managed
@@ -5019,14 +5232,59 @@ one line, final newline optional; one parser reads it everywhere); a patch relea
 that file and nothing else, and no code or test copies the number. The package metadata
 reads it, and the build embeds it in the build stamp the bundle carries, so every installed
 command's `--version` prints exactly `baton <version> (<commit>)` with no checkout. Every TUI
-page title ends with that line; the page's own title is never cut for it -- on a narrow
-terminal the line drops its commit detail, then the commit, then itself (fitted by display
-cells). A view's title (Jobs, including while the first snapshot loads; Workers; Help)
-carries no fixed product prefix: it starts with a tab bar listing every view in brackets,
-the current one in reverse video (in capitals on a terminal without that attribute), then
-the current view's own counts, e.g. `[Jobs][Workers][Help]  41 Jobs · 0 need a decision ·
-38 without a Run`; the tabs come from the TUI's one list of views, so a later view gets its
-tab by being added there (owner 2026-12-20, Job 083). `just release` takes NO version (owner ruling 2026-12-19 10:25): it reads VERSION
+page (Jobs, including while the first snapshot loads; Workers; Help; a Job's Details and
+inbox) has the same two-row header and no fixed product prefix (owner 2026-12-23, Job 09Q,
+superseding the one title line of 07J/083/098). Row 1: a tab bar listing every view in
+brackets, left-aligned, the current one in reverse video (in capitals on a terminal without
+that attribute; a page that is not a view marks none), each tab led by its direct key in
+bold and underlined (owner 2026-12-23, Job 09R: `J`, `W` and `?` open them from any page,
+`Tab`/`Shift-Tab` cycle them, and every page's bottom key line names the same keys first),
+then, right-justified to the terminal width, the host's load and memory and that version line, e.g.
+`[J Jobs][W Workers][? Help]      load 17.57 10.60 5.56 · mem 29% (9/30 GB) | baton <version> (<commit>)`.
+Row 2, right-justified: the page's own words (a view's counts, a Job's name and headline)
+and the instance's team and project, e.g. `1 Job · 0 need a decision · 0 without a Run |
+pushcoin · pushcoin-v5`. Each row shortens on its own, by whole forms fitted by display
+cells: on row 1 the host shortens and goes first, then the version line drops its commit
+detail, then the commit, then itself, and the tabs are never shortened while they fit; on
+row 2 the team and project go before the counts take their shorter form, and the page's
+words are never dropped. Everything beneath starts one row lower; page sizes and scroll
+limits count the header through one shared height. The tabs come from the TUI's one list
+of views, so a later view gets its tab by being added there (owner 2026-12-20, Job 083).
+**A Job's Details (owner 2026-12-23, Job 09R).** Under the header, a Job's Details have two
+tabs, `[1 Phases]` and `[2 Messages N/M]`, opened by `1` and `2` (and `m` on the Jobs list
+opens the selected Job on Messages); their keys lead the bottom key line. Phases is two panes
+stacked full width: a compact list, one row per attempt of each phase in the order they
+opened (number, phase, worker, started, took, status,
+outcome such as `REJECT · 5 findings`, `proposal · 14 files` or `handoff` for a yielded
+attempt; only explicitly marked findings count; worker, started and took only from that exact
+attempt's own provider-session record and attributed provider invocation, `—` without them; the
+Job's information is its first row), above
+the selected row in full: what it was asked (the Job's brief; for a later producer round the
+corrections the previous review requested; for a review the producer result it judges and its
+attached files) and its result (the report or verdict, each marked finding numbered as its own
+block, each attached file); the phase's current reason and commands appear only on its current
+attempt. Moving the list shows the row below; Enter gives the lower pane the keys, Esc returns
+them to the list. Messages is the Job's whole conversation (owner and worker posts, mail,
+guidance inherited from a replaced Run, the Run's main thread) in time order, each message
+whole and tagged only from recorded evidence: `during 2 · review` when recorded inside that
+attempt's execution (its attributed provider invocation's start to that invocation's end or,
+without one, the attempt's terminal record; only an attempt without a terminal record is
+running), `delivered to 3` when that attempt's launch delivery carried it, else `between
+phases`; mail
+addresses the Job. `N` is the new mail (incoming mail no reply answers yet), counted by one
+shared function that the Jobs list's MAIL column reuses, and `M` every message; the label
+blinks while `N` is above zero. A focused pane takes vim's keys (`j`/`k`, `Ctrl-d`/`Ctrl-u`,
+`Ctrl-f`/`Ctrl-b`, `gg`/`G`, `]`/`[` between sections; `/` searches, `n`/`N` go on from the
+last match, matches are highlighted and a search round an end says so); lists keep their own
+`n`, `g` and `G`. `?` is Help on every page, focused panes included, so there is no `?`
+backward search (`/` then `N`), and every footer shows `J`, `W` and `?`, notices above it, their rows
+reserved before the pane is placed (copilot 2026-12-23, open to an owner ruling); `n`/`N` go
+on from the last match only until another key acts or the pane's content changes. `d` shows diagnostics on the Phases tab only. Both tabs read only
+what Details already read (the snapshot, the recorded rounds, the main thread, the Job's
+discussion and the attempts' launch deliveries); nothing is stored, each phase summary, row, phase
+pane, mail body and message is formatted once per content (id and content digest) and width, so
+an unchanged refresh formats nothing, and only what is shown is laid out (the selected row's content and the messages in
+the window), so a Run with many rounds costs one row per frame. `just release` takes NO version (owner ruling 2026-12-19 10:25): it reads VERSION
 from the clean main commit it releases and says `releasing <version> from <commit>` before
 anything runs. A typed version refuses ("the version comes from v12/python/VERSION; edit it
 and commit, then run `just release`"); a malformed, rc or missing VERSION refuses, a version

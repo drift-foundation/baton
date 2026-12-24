@@ -1,19 +1,21 @@
 # Explicit provider selection and retained homes
 
-Every worker but the deterministic publication worker selects a provider,
-and names BOTH its model and its reasoning level (owner ruling 2026-12-18, Job
-06D); there is no default for either. A selected worker is single-worker
+Every worker but the deterministic publication worker selects a provider. It
+names no model or reasoning level (owner rulings 2026-12-20/21, Job 084,
+superseding Job 06D's worker flags): the instance's tier map names the
+`model@level` and reported identity each assignment runs. A selected worker is single-worker
 deployment `/7`, with a shared `baton.worker-tool-policy/2`, provider adapter
 `/2`, runtime profile `/2` and worker launch payload `/6` inside the existing
 exchange wrapper. Existing deployment `/4`–`/6`, launch and policy `/1`
 documents still read, and such a worker is NOT READY in `pool check`.
 Publication workers remain provider-free.
 
-Composition requires five explicit values: provider, requested selector,
-reasoning level, exact reported identity, and CLI build. There is no model or
-level default or fallback. `pool compose-worker` accepts `--provider`,
-`--requested-model`, `--reasoning-level`, `--reported-identity` and the
-existing `--cli-build`.
+Composition requires the provider and the CLI build: `pool compose-worker`
+accepts `--provider` and the existing `--cli-build`, and refuses
+`--requested-model`, `--reasoning-level` and `--reported-identity` (as `pool
+add-worker` refuses `--model`, `--reasoning-level` and `--reported-identity`),
+naming `pool models` and `pool set-tier`. There is no model or level default
+or fallback: an assignment's selection takes them from the tier map.
 
 The provider policy package is shared by the manager and worker image. Its
 closed realization table binds the argv, environment, credential location and
@@ -24,13 +26,10 @@ A pool's separation class is derived from its selected providers and selectors.
 
 ### Reasoning level
 
-Every provider worker names both its model and its reasoning level (owner
-ruling 2026-12-18, Job 06D; DESIGN SCH-3c): `pool add-worker --model <model>
---reasoning-level <level>` or `pool compose-worker --requested-model <model>
---reasoning-level <level>`. There is no default: a worker of any role but
-publication that lacks either is refused, and the refusal prints the same
-command with the missing flag added as a template to complete. The selection
-carries the level as `reasoning_level`, and Baton passes it verbatim on every
+Every assignment runs a model at a reasoning level, both from the instance's
+tier map (`pool set-tier PROVIDER TIER MODEL@LEVEL --reported-identity ID`;
+DESIGN SCH-3c, owner rulings 2026-12-20/21, Job 084). There is no default. The
+assignment's selection carries the level as `reasoning_level`, and Baton passes it verbatim on every
 fresh and resumed turn, after the model argument and before any service tier:
 Codex `-c 'model_reasoning_effort="<level>"'`, Claude `--effort <level>`.
 Baton does not check the level against its model catalog: the provider CLI is
@@ -50,9 +49,10 @@ one more level, `persistent`, for gpt-6.3-astra only (retained projection
 `python/tests/manager/fixtures/codex-0.178.0/bundled-models.projection.json`);
 Baton passes any of them, and no release tier places `persistent`.
 
-A worker composed before this rule, with no level, runs at whatever its CLI
-defaults to, so `pool check` reports it NOT READY with the commands that
-recompose it naming a level. Nothing is stopped or rewritten.
+A worker names no model and no level: the tier map (`pool set-tier`) names the
+model@level each assignment runs, and `pool check` prints it. A model or level
+a worker recorded under an earlier release is read only while no tier map is
+set; nothing is stopped or rewritten.
 
 ### Optional service tier
 
@@ -236,19 +236,25 @@ by an earlier build is refused, not reinterpreted. Launches without a selected
 provider policy, context-reuse workers and provider-free workers are
 unchanged: same prompts, no label, no managed entry.
 
-Best-effort session resume (Job 05K, owner ruling 2026-12-16; DESIGN §9). An
-implementation or design attempt of the same Job line (correction, retry, owner
-continue) is delivered `provider-resume.json` beside its task: the manager's
-journalled decision to resume the immediately preceding attempt's settled provider
-session (Claude `session_id`, Codex `thread_id`), with the digest of its proved
-transcript, or to start fresh and why (first attempt, no settled session, different
-vendor, unproved transcript, no reviewed checkpoint to restore the line to). On the same worker the session is resumed in the
-retained per-Job HOME (Claude `--resume <id>`, Codex `exec resume … <thread_id>`);
-after a same-vendor worker change the manager copies exactly that one validated
-transcript (typed records, the session's own identity throughout, every member
-name at any depth on the provider's allowlist) into the new worker's HOME while acquisition holds the HOME lock that launch
-admission takes, after re-checking that the destination has not started. The prompt
-is byte-for-byte the fresh turn's (label, task, handoff, findings, attachments, inbox).
+Best-effort session resume (Job 05K, owner ruling 2026-12-16; DESIGN §9). Owner
+ruling 2026-12-24: a worker is used like a person in one continuous chat. Every
+template stage is sticky and resumes its own session, a review stage exactly like a
+coder or researcher stage; a MANUAL operation follows the same rule by its frozen
+stage key. A session belongs to one worker in one stage of a Job: a stage resumes only
+its own earlier rounds on the same worker, never another stage's session, and a session
+is never shared or copied between workers or stages. Every attempt of a stage (a
+correction, a review's next round, a retry, an owner continue) is delivered
+`provider-resume.json` beside its task: the manager's journalled decision to resume
+the immediately preceding attempt of that stage's settled provider session (Claude
+`session_id`, Codex `thread_id`), with the digest of its proved transcript, or to start
+fresh and why (first attempt, worker changed, no settled session, different vendor,
+unproved transcript, no reviewed checkpoint to restore the line to). The session is
+resumed in the worker's retained per-Job HOME (Claude `--resume <id>`, Codex `exec
+resume … <thread_id>`). When the stage's worker changed (a reassignment, a tier
+nomination) the attempt starts fresh with "worker changed (<from> to <to>)" and nothing
+is copied. The prompt is byte-for-byte the fresh turn's (label, task, handoff, findings,
+attachments, inbox), so a resumed review is given the new candidate as the next message
+of its own conversation.
 Owner ruling 2026-12-16 (design K): one container per attempt, and the resume runs in
 place. It is an ordinary attempt on the Job's line with the turn's full bound; nothing
 of the workspace is copied. The worker dispatches only the resume vector, and only when
@@ -272,25 +278,27 @@ remove) opens no successor: the manager retries on every tick, and status prints
 two exits as complete commands (`job cancel <J> --run <R> --instance <instance.json>
 --reason <reason>`, then `job replace-run <J> --instance <instance.json> --expect-run
 <R> --request-id <id> --reason <reason>`).
-A resume is offered only to a correction whose line has a reviewed checkpoint to return
-to. A first writer, its retry, and an owner continue after a correction-round hold start
-fresh with "no reviewed checkpoint to restore the line to".
-A transcript carried to another worker is validated whole, and compared with the decided
-digest, outside the destination HOME; an invalid, foreign, oversized, linked or changed
-one is refused with that HOME untouched, and the worker runs fresh.
-A transcript of EITHER provider is carried or resumed only by ALLOWLIST. Of a provider
-HOME exactly one file is ever carried: the decided session's transcript. In it, every
-member name of every record, at any depth, must be on that provider's list of known
-non-credential names (`worker_manager/provider_home.py`, `ALLOWED_MEMBERS`: the record,
-message, usage and built-in tool members of a Claude Code transcript; the rollout
-members of a Codex one); a file-backup map keyed by path holds objects only; token
-counters hold numbers; and every session, thread or conversation member (`sessionId`,
-`thread_id`, `conversation_id` and their spellings) names this session. A name that is
-not listed (`AZURE_STORAGE_KEY`, `HMAC_KEY`, an `env` map, a member a newer provider
-build added) is not weighed: the transcript is not edited, it is not carried or
-resumed, and the attempt starts fresh with "transcript unproved". The list is
-maintained with the supported provider builds; a build that adds members runs fresh
-until they are reviewed and listed.
+A producer's resume is offered only to a correction whose line has a reviewed checkpoint
+to return to. A first writer, its retry, and an owner continue after a correction-round
+hold start fresh with "no reviewed checkpoint to restore the line to". A review writes no
+line (its checkpoint is mounted read-only), so its failed resume has nothing to restore:
+the manager ends the attempt the same way, ends its attachment without a verdict, and one
+fresh successor reviews the same checkpoint.
+A transcript holds whatever the session saw, secrets included: Baton does not filter
+secrets from transcripts (owner ruling 2026-12-24). It never leaves the HOME of the worker
+whose stage made it. The transcript is resumed when every line is one strict JSON object
+within the size bounds, every string at one of the provider's current-conversation
+positions names this session (Claude: each record's top-level `sessionId`; Codex: the
+`session_meta` `payload.id`; nothing else), and at least one record binds the session
+there; record types and member names a newer provider build adds are accepted. Identity
+is matched by position, never by member name: a forked Codex rollout's `forked_from_id`
+naming its parent, Codex's `world_state` integer shell `session_id`s, a Claude record's
+`threadId` and any id inside a payload or tool data are content and are not compared. A transcript that fails is not edited or resumed: the attempt
+starts fresh, and status shows `WARNING: context not resumed: transcript unproved:
+<check> (<why>)`, the check being the source HOME, the holder's cessation, the
+transcript's location or the transcript itself; a decided resume that the worker's own
+check of the transcript ran fresh is a `WARNING: context not resumed` with the worker's
+reason.
 Stopgap until Job 05T (owner ruling 2026-12-16): an interrupted resume has no special
 case. It is shown as "resume discarded: interrupted by restart" and the next attempt
 runs fresh. A resumed attempt whose runtime is gone without an answer is ended like any
@@ -312,7 +320,7 @@ Attribution binds the outcome to the manager's decision and the worker's ledger:
 Claude `/1` carries `resume` (`resumed` or `not-attempted`), valid only when the
 ledger settled the same outcome and the retained stream's result is, or is not, in
 the requested session; a Codex launch record carries `resumed_session` only with a
-ledger that settled `resumed`; a review carries neither. A resumed turn whose
+ledger that settled `resumed`, whatever the stage. A resumed turn whose
 attribution the worker does not accept is a failed resume; so is one the ledger proves
 and the host rejects (judged once, before its answer is recorded, and that journalled
 judgement is also the recorded outcome: discarded, line restored,
@@ -324,7 +332,7 @@ before each invocation and one after it (outcome, session, usage, cost, elapsed 
 it. `job status`, the attempt list and the TUI detail show resumed, fresh with its
 reason, or "resume discarded: <reason>", cost, time and tokens, marked incomplete or unavailable when not measured
 whole (a priced turn beside an unpriced one is the known subtotal, marked incomplete).
-Reviews are always fresh. Legacy qualified-context workers keep their own restore path.
+Legacy qualified-context workers keep their own restore path.
 
 What deterministic tests show is what Baton composed, placed, passed and
 bound. They do not show that the pinned CLI loads the home file by itself, or

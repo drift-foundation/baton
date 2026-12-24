@@ -153,6 +153,15 @@ class SourceRefusal(Exception):
     """
 
 
+class LoginInUse(SourceRefusal):
+    """Owner ruling 2026-12-24: the broker login is leased to another live holder and this delivery would refresh it
+    (`credential_broker.LoginInUse`): a wait, never an ending."""
+
+    def __init__(self, message, *, account, holders, root=None):
+        super().__init__(message)
+        self.account, self.holders, self.root = account, holders, root
+
+
 class SelectionChanged(SourceRefusal):
     """Job 05U (rounds 4 to 6): the registry no longer resolves a selection to
     what the attempt was admitted with. Nothing was read.
@@ -917,21 +926,7 @@ class UserCredentialSources:
                                        f"{was} this attempt was admitted with{again}; nothing is delivered from it", actual=actual)
             kind, what, admitted = ("directory", "broker account directory", target[3]) if brokered else ("file", "plain source", target[2])
 
-            def proved(*found):
-                # THE FILE, not only its path: the descriptor this read uses. Job 06F: of a brokered source, the root
-                # and account directories the broker opened (`broker_target`'s identity; the root `-` when there is
-                # none), through which it does everything else. Each is examined by `examine` alone (round 5, class
-                # A): one that could not be is held with that cause, never compared.
-                held = ["-" if one is None else examine("descriptor", one, f"the {what} {named} resolves to") for one in found]
-                hold = next((one for one in held if isinstance(one, Hold)), None)
-                if hold is not None:
-                    raise SelectionChanged(f"{hold.cause}; nothing is delivered from it", actual=dict(actual, unexaminable=hold.cause))
-                held = "/".join(held)
-                if held != admitted:
-                    raise SelectionChanged(
-                        f"the {what} {named} resolves to is " + ("absent now" if held.endswith("absent") else f"another {kind} now")
-                        + f", not the {kind} this attempt was admitted with" + (" (which was absent)" if admitted.endswith("absent") else "")
-                        + "; nothing is delivered from it", actual=dict(actual, **{kind: held}))
+            proved = descriptor_proof(admitted, kind=kind, what=what, named=named, actual=actual)
         if chosen[0].get("format") in credential_broker.BROKER_FORMATS:
             # Job 03B: the broker is the account's only refresher; the worker
             # receives an access-only file and never the refresh token.
@@ -946,11 +941,16 @@ class UserCredentialSources:
                         f"select a worker whose provider contract delivers a subscription file "
                         f"(Codex seeded home) or a Claude mounted-readonly worker")
             try:
+                from baton_v12.worker_manager.credentials import DELIVERING_INTO
                 delivered = credential_broker.access_only(
                     chosen[0]["path"], format=chosen[0]["format"], min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS,
                     refresher=self.refresher, token_endpoint=chosen[0]["token_endpoint"], client_id=chosen[0]["client_id"],
-                    root=chosen[0].get("broker_root"), proved=proved)
+                    root=chosen[0].get("broker_root"), proved=proved, holder=DELIVERING_INTO.get())
                 return delivered.decode("utf-8") if claude_text else delivered
+            except credential_broker.LoginInUse as refusal:
+                # Owner ruling 2026-12-24: a wait, never an ending; the caller holds the attempt and names each holder.
+                raise LoginInUse(f"the brokered credential for {named} waits: {refusal}", account=refusal.account,
+                                 holders=refusal.holders, root=credential_broker.root_of_source(chosen[0]["path"])) from None
             except credential_broker.BrokerRefusal as refusal:
                 raise SourceRefusal(f"the brokered credential for {named} is unavailable: {refusal}") from None
             except OSError as failure:
@@ -978,6 +978,29 @@ class UserCredentialSources:
                     f"file is not a credential, and delivering one would fail "
                     f"three layers away from its cause")
         return bearer
+
+
+def descriptor_proof(admitted, *, kind, what, named, actual=None):
+    """THE PROOF of the descriptors a read actually opened (`proved(*found)`), against the `admitted` identity
+    (`broker_target`'s directory identity, or a plain file's `dev:inode`): the file, not only its path. Job 06F: of a
+    brokered source, the root and account directories the broker opened (the root `-` when there is none), through
+    which it does everything else. Each is examined by `examine` alone (round 5, class A): one that could not be is
+    held with that cause, never compared. Shared by the delivery and the gate's read-only broker read (owner,
+    2026-12-24: one proof for both)."""
+    actual = actual or {}
+
+    def proved(*found):
+        held = ["-" if one is None else examine("descriptor", one, f"the {what} {named} resolves to") for one in found]
+        hold = next((one for one in held if isinstance(one, Hold)), None)
+        if hold is not None:
+            raise SelectionChanged(f"{hold.cause}; nothing is delivered from it", actual=dict(actual, unexaminable=hold.cause))
+        held = "/".join(held)
+        if held != admitted:
+            raise SelectionChanged(
+                f"the {what} {named} resolves to is " + ("absent now" if held.endswith("absent") else f"another {kind} now")
+                + f", not the {kind} this attempt was admitted with" + (" (which was absent)" if admitted.endswith("absent") else "")
+                + "; nothing is delivered from it", actual=dict(actual, **{kind: held}))
+    return proved
 
 
 def _worker_oauth(raw, *, subscription_file):

@@ -137,12 +137,18 @@ _DESCRIPTIONS = {
 }
 
 
-def with_own_instance(rest):
-    """`rest` with --instance defaulted to the command's own instance."""
-    if any(word == flag or word.startswith(flag + "=") for word in rest for flag in ("--instance", "--authority-store")):
+def with_own_instance(rest, *, required=True):
+    """`rest` with --instance defaulted to the command's own instance, as the dispatcher resolved it
+    (`command_line.take_own`, 09K: never resolved here). With none -- a release's command -- REQUIRED refuses naming
+    --instance; otherwise `rest` stays as given, so the caller's refusal names it."""
+    if command_errors.flags_given(rest, ("--instance", "--authority-store")):
         return list(rest)
+    from baton_v12 import command_line
     from tools import instance
-    return list(rest) + ["--instance", instance.own_selector()]
+    own = command_line.take_own()
+    if own is None and required:
+        raise instance.InstanceRefusal(instance.NO_OWN)
+    return list(rest) + (["--instance", own] if own else [])
 
 
 def _request(args):

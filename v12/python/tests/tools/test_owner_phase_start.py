@@ -2090,6 +2090,218 @@ class OwnerPhaseStart(native.HandoffJobCase):
         from baton_v12.worker_manager import review_cycles
         self.assertIsNone(review_cycles.integration_checkpoint(self.control, old['line_id']))
 
+    def uncertain_review(self):
+        """09V: a fresh Run's review that ends "uncertain", swept to its ending; the review attempt."""
+        from baton_v12.job_manager import sweep
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        producer = self.only_attempt(self.ops, 'implementation')
+        self.assertEqual(self.turn(self.control, 'implementation', producer, self.mounted(self.ops, 'implementation', producer),
+                                   edits={'harness.py': "print('uncertain candidate')\n"}), 0)
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = episodes.live_of(self.job, self.JOB_ID + '/review')['attempt_id']
+        report = {'schema': 'baton.review-uncertainty/1', 'findings': 'One criterion cannot be verified inside the Run.'}
+        self.assertEqual(self.turn(self.control, 'review', review, self.mounted(self.ops, 'review', review),
+                                   edits={'review-report.json': json.dumps(report)}), 0)
+        for _ in range(6):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        self.ops.close()
+        return producer, review
+
+    def uncertainty_view(self):
+        """09V: the shared status view of this Run (`job_observation.shared_job_view`, the join every surface reads)
+        and its DECISION actions for the held review uncertainty item."""
+        from baton_v12.job_manager import review_uncertainty
+        from tools import job_observation, job_status
+        document = job_status.read(instance.settings(instance.read(self.places['instance'])))
+        run = next(one for one in document['jobs'] if one['job_id'] == self.JOB_ID)
+        row = job_observation.shared_job_view(document, dict(job_word='ACTIVE', acting_run=run, observation_state='available',
+                                                             review_uncertainty=review_uncertainty.items_of(self.job)))
+        return row, [one for one in row['next_actions'] if one['reason'].startswith('Review uncertain')]
+
+    def run_printed(self, command, **operands):
+        """Run one printed status command exactly as shown, its `<placeholder>` words replaced; its JSON answer."""
+        import shlex
+        from contextlib import redirect_stdout
+        from tools import stack_command
+        from baton_v12 import command_line
+        words = shlex.split(command)
+        self.assertEqual(words[0], command_line.executable())
+        words = [operands.get(word, word) for word in words[1:]]
+        self.assertFalse([word for word in words if command_line.placeholder(word)], words)
+        stream = io.StringIO()
+        with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(stream):
+            self.assertEqual(stack_command.main(words), 0)
+        return json.loads(stream.getvalue())
+
+    def plain_status(self):
+        """The plain `status` text, as the owner reads it (`stack.status` over the live read)."""
+        from tools import job_status, stack
+        document = job_status.read(instance.settings(instance.read(self.places['instance'])))
+        stream = io.StringIO()
+        self.assertEqual(stack.status(os.path.dirname(self.places['instance']), stream=stream, reader=lambda: document), 0)
+        return stream.getvalue()
+
+    def held_uncertainty_exits(self):
+        """09V: an uncertain review, its Run at DECISION with exactly the item's four structured exits, each printed
+        by plain `status` too."""
+        producer, review = self.uncertain_review()
+        row, actions = self.uncertainty_view()
+        printed = self.plain_status()
+        for one in actions:
+            self.assertIn(one['command'], printed)
+        self.assertEqual(row['run_word'], 'DECISION', row)
+        # The explanation once in the headline, though the Job row and four exits all carry the item.
+        from tools import job_observation
+        self.assertEqual(row['run_reason'].count(job_observation.UNCERTAINTY_HELD), 1, row['run_reason'])
+        self.assertEqual([one['reason'].rsplit(': ', 1)[1] for one in actions],
+                         ['another round)', 're-review with owner verification)', 'cancel)', 'read the item)'])
+        self.assertTrue(all(one['verbatim'] for one in actions))
+        for one in actions:
+            self.assertNotIn('settle-attempt', one['command'])
+        # The phase names are the frozen records' keys, the Run and Job the Run's own.
+        self.assertIn("--phase implementation", actions[0]['command'])
+        self.assertIn("--phase review", actions[1]['command'])
+        self.assertIn('--candidate', actions[1]['command'])
+        self.assertIn('--verification', actions[1]['command'])
+        self.assertIn('job cancel ' + self.work + ' --run ' + self.JOB_ID, actions[2]['command'])
+        return producer, review, actions
+
+    def test_09V_an_uncertain_review_settles_and_owner_start_is_admitted_without_settle_attempt(self):
+        """09V: the uncertain ending settles its ATTEMPT (runtime destroyed, cleanup retained, allocation
+        released, ending settled) while its review STAGE stays without a verdict: not completed, so nothing that
+        depends on it opens and the Run admits nothing on its own. The owner's Start of another phase -- the
+        DECISION's "another round" exit, run as printed -- is admitted directly, no `run settle-attempt` first; it
+        answers the item and status follows the admitted attempt."""
+        from uuid import uuid4
+        from baton_v12.job_manager import ending, review_uncertainty, scheduler
+        from baton_v12.worker_manager import attempts
+        producer, review, actions = self.held_uncertainty_exits()
+        [item] = review_uncertainty.items_of(self.job)
+        self.assertEqual((item['state'], item['answered_by']), ('held-for-owner', None))
+        runtime = attempts.attempt_runtime_of(self.control, review)
+        self.assertEqual((runtime['execution_runtime'], runtime['cleanup']), ('destroyed', 'retained'))
+        live = episodes.live_of(self.job, self.JOB_ID + '/review')
+        self.assertEqual(live['attempt_id'], review)
+        settled = ending.settlement_of(self.job, self.JOB_ID + '/review', live['episode'])
+        self.assertEqual(settled['evidence']['outcome'], 'uncertain')
+        self.assertEqual(scheduler.allocation_of(self.job, review)['allocation_state'], 'released')
+        # While the item is held the review stage is answered, never completed, and the Run admits nothing on its own.
+        self.assertEqual(review_uncertainty.held_of(self.job, self.JOB_ID)['stage_id'], item['stage_id'])
+        from baton_v12.job_manager import native_handoffs
+        self.reconnect()
+        states = self.drive(self.job, self.ops, 'review', native_handoffs.ANSWERED_STATE)
+        self.assertNotEqual(states['review'], 'completed')
+        self.ops.close()
+        self.assertEqual(episodes.live_of(self.job, self.JOB_ID + '/implementation')['attempt_id'], producer)
+        # The read-only exit reads the held item.
+        self.assertEqual(self.run_printed(actions[3]['command'])['items'], review_uncertainty.items_of(self.job))
+        started = self.run_printed(actions[0]['command'], **{'<fresh-uuid>': str(uuid4()), '<ruling>': 'Owner ruling: the toolchain is certified.'})
+        self.assertNotEqual(started['attempt_id'], producer)
+        [item] = review_uncertainty.items_of(self.job)
+        self.assertEqual((item['state'], item['answered_by']), ('answered', started['operation_id']))
+        self.assertNotIn('exits', item)
+        self.assertIsNone(review_uncertainty.held_of(self.job, self.JOB_ID))
+        row, actions = self.uncertainty_view()
+        self.assertEqual(actions, [])
+        self.assertNotEqual(row['run_word'], 'DECISION', row)
+        self.assertNotIn('uncertain', row['run_reason'] or '')
+        self.assertEqual(episodes.live_of(self.job, self.JOB_ID + '/implementation')['attempt_id'], started['attempt_id'])
+
+    def test_09V_the_re_review_exit_reviews_the_same_candidate_with_owner_verification(self):
+        """09V: the DECISION's second exit, run as printed with the owner's candidate and verification, admits a
+        fresh review of the same candidate and answers the item."""
+        import subprocess, sys
+        from uuid import uuid4
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.job_manager import review_uncertainty
+        from baton_v12.worker_manager import attempts, review_cycles
+        producer, review, actions = self.held_uncertainty_exits()
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=producer, generation=attempts.assignment_of(self.control, producer)['generation'])
+        line = review_cycles.line_of(self.control, writer['line_id'])
+        candidate = dict(attempt_id=producer, base=line['declared_base'], correction=None,
+                         head=stage_execution._profile_of(self.composed_document(line_declared_base=self.base), None).head_of(line['line_path']))
+        argv = [sys.executable, '-c', "print('certified toolchain checked by the owner')"]
+        checked = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+        verification = Path(self.root, 'owner-verification.json')
+        verification.write_text(json.dumps(dict(schema='baton.owner-verification/1', attempt_id=producer, base=candidate['base'],
+            head=candidate['head'], argv=argv, status=checked.returncode, supplier='deterministic fixture',
+            context='the criterion the reviewer could not verify', report=checked.stdout)))
+        chosen = Path(self.root, 'candidate.json')
+        chosen.write_text(json.dumps(candidate))
+        started = self.run_printed(actions[1]['command'], **{'<fresh-uuid>': str(uuid4()), '<candidate.json>': str(chosen),
+                                   '<verification.json>': str(verification), '<reason>': 'Review again with the owner verification'})
+        self.assertNotEqual(started['attempt_id'], review)
+        self.assertEqual(started['stage_id'], self.JOB_ID + '/review')
+        self.assertEqual(started['evidence'][0]['digest'], digest_of_bytes(verification.read_bytes()))
+        self.assertEqual(started['candidate'], candidate)
+        # A re-review of a completed producer is no adoption: nothing was recovered or taken over.
+        from baton_v12.job_manager import manual_takeover
+        self.assertNotIn('adoption', started)
+        self.assertIsNone(manual_takeover.receipt_of(self.job, self.JOB_ID))
+        [item] = review_uncertainty.items_of(self.job)
+        self.assertEqual((item['state'], item['answered_by']), ('answered', started['operation_id']))
+        self.assertEqual(self.uncertainty_view()[1], [])
+
+    def test_09V_the_cancel_exit_cancels_the_run_and_answers_the_item(self):
+        """09V: the DECISION's cancel exit, run as printed, cancels this Run; the cancellation answers the item."""
+        from baton_v12.job_manager import cancellation, review_uncertainty
+        producer, review, actions = self.held_uncertainty_exits()
+        self.run_printed(actions[2]['command'], **{'<text>': 'Owner cancels the uncertain Run'})
+        self.assertIsNotNone(cancellation.fence_of(self.job, self.JOB_ID))
+        [item] = review_uncertainty.items_of(self.job)
+        self.assertEqual((item['state'], item['answered_by']), ('answered', cancellation.request_operation_id(self.JOB_ID)))
+        self.assertIsNone(review_uncertainty.held_of(self.job, self.JOB_ID))
+
+    def test_09V_every_built_in_review_exit_parses_and_its_start_takes_it(self):
+        """09V (owner round 4, 2026-12-24): an exit is offered only if the command it names accepts it. For every
+        built-in template's review phases, each printed Start exit is parsed by the Start command's own parser
+        (`owner_phase_start.operands`, given the argv the installed `run` dispatcher hands it) and its inputs pass
+        the real Start validation (`owner_phase_start.owner_inputs`: the phase's inputs, the candidate, and exactly
+        one `baton.owner-verification/1` document bound to the candidate or the pinned design checkpoint); a bad
+        verification document is refused. Nothing is mocked."""
+        from baton_v12 import command_line
+        from baton_v12.job_manager import design_approval, review_uncertainty, stage_roles
+        from tools import owner_phase_start as start_command
+        pin = dict(attempt_id='attempt-x', base='0' * 40, head='1' * 40)
+        line = {'declared_base': pin['base']}
+        valid = dict(schema='baton.owner-verification/1', **pin, argv=['true'], status=0, supplier='the owner',
+                     context='the criterion the reviewer could not verify', report='verified')
+        candidate, verification, bad = (Path(self.root, name) for name in ('candidate.json', 'verification.json', 'bad.json'))
+        candidate.write_text(json.dumps(dict(pin, correction=None)))
+        verification.write_text(json.dumps(valid))
+        bad.write_text('{}')
+
+        def given(one, document):
+            words = list(one['command'])
+            self.assertEqual(words[:3], [command_line.executable(), 'run', 'start-phase'])
+            fill = {'<candidate.json>': str(candidate), '<verification.json>': str(document), '<fresh-uuid>': 'request-x'}
+            rest = [fill.get(word, 'owner text' if command_line.placeholder(word) else word) for word in words[4:]]
+            return start_command.operands(rest + ['--job', words[3]])  # what `job_command._run_verb` hands Start
+
+        checked = []
+        for version, stages in stage_roles.TEMPLATE_STAGES.items():
+            pinned = pin if stage_roles.approval_review(stages) is not None else None
+            for review in (one for one in stages if stage_roles.is_review(one)):
+                exits = review_uncertainty.stage_exits(stages, self.JOB_ID, self.work, review['key'], self.places['instance'])
+                self.assertEqual([one['label'] for one in exits], ['another round', 're-review with owner verification', 'cancel'])
+                for one in exits[:2]:
+                    operands = given(one, verification)
+                    phase = operands['phase']
+                    held = pinned if phase == design_approval.retried_pair_of(stages)[1] else None
+                    taken, materials = start_command.owner_inputs(stages, phase, operands['candidate'], operands['evidence'],
+                                                                  line=line, pinned=held)
+                    checked.append((version, review['key'], one['label'], phase, taken is not None, len(materials)))
+                    if materials:
+                        refused = given(one, bad)
+                        with self.assertRaisesRegex(ContractRefusal, 'verification evidence'):
+                            start_command.owner_inputs(stages, phase, refused['candidate'], refused['evidence'], line=line, pinned=held)
+        # The approval-followed design review of design-code/2 retries against its pinned checkpoint: no candidate.
+        self.assertIn(('baton.v12.job-template.design-code/2', 'design-review', 're-review with owner verification', 'design-review', False, 1), checked)
+        self.assertIn(('baton.v12.job-template.design-code/2', 'review', 're-review with owner verification', 'review', True, 1), checked)
+        self.assertIn(('baton.v12.job-template.design-code/2', 'design-review', 'another round', 'design', False, 0), checked)
+        self.assertEqual(len(checked), 2 * sum(stage_roles.is_review(one) for stages in stage_roles.TEMPLATE_STAGES.values() for one in stages))
+
     def test_unresolved_rerun_never_falls_back_to_prior_acceptance(self):
         from baton_v12.job_manager import job_integration, review_verdicts, review_uncertainty, sweep
         from baton_v12.worker_manager import attempts, review_cycles
@@ -2110,8 +2322,13 @@ class OwnerPhaseStart(native.HandoffJobCase):
         self.assertEqual(len(review_uncertainty.items_of(self.job)), 1)
         with self.assertRaises(ContractRefusal):
             job_integration.accepted_candidate(self.job, 'job-a', self.ops, self.control)
+        # 09V: the uncertain ending settled like a verdict ending, so the owner's next Start is admitted (it was
+        # refused while the ending stayed owed) and answers the item -- and still nothing falls back to the prior
+        # acceptance.
+        rerun = self.select('review', 'after-unresolved-review')
+        self.assertEqual([item['answered_by'] for item in review_uncertainty.items_of(self.job)], [rerun['operation_id']])
         with self.assertRaises(ContractRefusal):
-            self.select('review', 'must-not-replace-unresolved-writer')
+            job_integration.accepted_candidate(self.job, 'job-a', self.ops, self.control)
 
     def test_completed_integration_is_immutable_and_exact_receipt_replays(self):
         from baton_v12.job_manager import job_integration
@@ -2896,10 +3113,99 @@ class InstalledFieldShape(unittest.TestCase):
         self.assertEqual(publication_recovery.decision_of(case.jobs, 'oversized-approval'), approval)
 
 
+class DependentOnUncertainReview(OwnerPhaseStart):
+    """09V(review r2 1): a REAL dependent Job, `job-b`, submitted with this Run, its stage gated on the Run's
+    review (`projection.gates_of`'s cross-Job gate). Only this class's own test runs here."""
+    for _name in [one for one in dir(OwnerPhaseStart) if one.startswith('test_')]:
+        locals()[_name] = None
+    del _name
+
+    def setUp(self):
+        def with_dependent(store, given):
+            if given is getattr(self, 'submission', None):
+                producer = given['jobs'][0]['stages'][0]
+                given = dict(given, jobs=[*given['jobs'], fixtures.job('job-b', stages=[
+                    dict(producer, work_id=fixtures.WORK_C, depends_on=[{'job_id': self.JOB_ID, 'kind': 'review'}])])])
+            return fixtures.admitted_submit(store, given)
+        with mock.patch(__name__ + '.submit', side_effect=with_dependent):
+            super().setUp()
+
+    def test_09V_a_dependent_job_stays_waiting_after_the_uncertain_ending(self):
+        """The uncertain ending settles the review attempt; the review stage is answered, never completed, so the
+        dependent Job's gate stays closed and it is never allocated, until the owner acts."""
+        from baton_v12.job_manager import native_handoffs, scheduler, status as projected_status, submission, sweep
+        [waiting] = submission.stages_of(self.job, 'job-b')
+        self.uncertain_review()
+        self.reconnect()
+        for _ in range(3):
+            sweep(self.job, self.ops, now=fixtures.NOW)
+        projected = next(one for one in projected_status(self.job, self.ops, observed_at=fixtures.NOW)['jobs'] if one['job_id'] == 'job-b')
+        [gate] = [one for one in projected['stages'][0]['gates'] if one['stage_id'] == self.JOB_ID + '/review']
+        self.assertEqual((gate['state'], gate['open']), (native_handoffs.ANSWERED_STATE, False))
+        self.assertNotEqual(projected['stages'][0]['state'], 'completed')
+        self.assertIsNone(scheduler.allocation_of(self.job, episodes.live_of(self.job, waiting['stage_id'])['attempt_id']))
+        self.ops.close()
+
+
 from tests.tools import test_design_approval as design_fixture
 
 
 class DesignReviewRecovery(design_fixture.DedicatedDesignCase):
+    def test_09V_an_uncertain_design_review_re_review_is_admitted_on_its_pinned_checkpoint(self):
+        """09V(review r2 2): design-code/2's design review ends uncertain. Its re-review exit takes no candidate
+        (the approval-followed review retries against its pinned design checkpoint). Run as printed with evidence that
+        is no `baton.owner-verification/1` document for that checkpoint it is refused; with one it is admitted, pins
+        that checkpoint and answers the item, and the approval gate is untouched."""
+        from uuid import uuid4
+        from contextlib import redirect_stdout
+        from baton_v12 import command_line
+        from baton_v12.job_manager import design_approval, review_uncertainty, sweep
+        from tools import stack_command
+        held = self.started_design()
+        self.assertEqual(self.turn(held.control, 'design', held.attempt_id, held.roots,
+            edits={'DESIGN.md': 'Design for review.\n', 'harness.py': "print('design')\n"}), 0)
+        self.drive(held.job, held.composed, 'design-review', 'waiting')
+        stage = self.job_id + '/design-review'
+        review = episodes.live_of(held.job, stage)['attempt_id']
+        report = {'review-report.json': json.dumps({'schema': 'baton.review-uncertainty/1', 'findings': 'Cannot verify one criterion.'})}
+        self.assertEqual(self.turn(held.control, 'review', review, self.mounted(held.composed, 'review', review), edits=report), 0)
+        for _ in range(6):
+            sweep(held.job, held.composed, now=fixtures.NOW)
+        [item] = review_uncertainty.items_of(held.job)
+        self.assertEqual(item['state'], review_uncertainty.HELD)
+        again = next(one for one in item['exits'] if one['label'] == 're-review with owner verification')
+        self.assertNotIn('--candidate', again['command'])
+        checkpoint = self.line(held)['current_checkpoint_id']
+        from baton_v12.worker_manager import review_cycles
+        evidence = review_cycles.checkpoint_of(held.control, checkpoint)['evidence']
+        pinned = dict(attempt_id=held.attempt_id, base=evidence['base'], head=evidence['head'])
+        held.composed.close()
+        self.a = self.authority()
+        self.a.grant_capability(native.OWNER, 'start-phase', scope=self.a.project_work(self.work)['scope'])
+        words = list(again['command'])
+        self.assertEqual(words[0], command_line.executable())
+
+        def printed(document):
+            verification = Path(self.root, str(uuid4()) + '.json')
+            verification.write_text(json.dumps(document))
+            fill = {'<fresh-uuid>': str(uuid4()), '<verification.json>': str(verification), '<reason>': 'Review again with the owner verification'}
+            stream = io.StringIO()
+            with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(stream):
+                self.assertEqual(stack_command.main([fill.get(word, word) for word in words[1:]]), 0)
+            return json.loads(stream.getvalue())
+        # Evidence that is not a baton.owner-verification/1 document for the pinned design checkpoint is refused.
+        with self.assertRaisesRegex(ContractRefusal, 'verification evidence'):
+            printed({'checked': 'the criterion the reviewer could not verify'})
+        self.assertEqual(episodes.live_of(held.job, stage)['attempt_id'], review)
+        receipt = printed(dict(schema='baton.owner-verification/1', **pinned, argv=['true'], status=0, supplier='the owner',
+                               context='the criterion the reviewer could not verify', report='verified'))
+        self.assertEqual(set(receipt['opened']), {stage})
+        self.assertIsNone(receipt['candidate'])
+        self.assertEqual(receipt['design_input'], dict(checkpoint_id=checkpoint, producer=held.attempt_id))
+        [item] = review_uncertainty.items_of(held.job)
+        self.assertEqual((item['state'], item['answered_by']), (review_uncertainty.ANSWERED, receipt['operation_id']))
+        self.assertIsNone(design_approval.continuation(held.job, self.job_id))
+
     def test_retry_before_launch_preserves_checkpoint_and_approval_gate(self):
         from baton_v12.job_manager import design_approval, scheduler
         from baton_v12.worker_manager import attempts

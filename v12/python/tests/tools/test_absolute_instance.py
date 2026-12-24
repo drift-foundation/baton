@@ -178,7 +178,7 @@ class AbsoluteInstance(unittest.TestCase):
             self.assertEqual(out, '')
         self.assertEqual(manual_takeover.owner.queued(self.case.job), [])
 
-    def parses_whole(self, words):
+    def parses_whole(self, words, also=()):
         """Run `baton-v12-stack WORDS` through the real dispatcher until a parser holding the real selector has
         parsed the whole remaining command line (the outermost parse returns the selector and no unparsed word);
         any argparse error anywhere fails. Stops there, before the verb acts. Returns the real selector seen."""
@@ -194,7 +194,7 @@ class AbsoluteInstance(unittest.TestCase):
                 depth[0] -= 1
             values = [value for value in vars(namespace).values() if isinstance(value, str)]
             # A composing verb (`job schedule`) hands its inner parser the instance's destination it read from it.
-            if depth[0] == 0 and not extras and {self.selector, os.path.dirname(self.selector)} & set(values):
+            if depth[0] == 0 and not extras and {self.selector, os.path.dirname(self.selector), *also} & set(values):
                 seen.append(self.selector)
                 raise Parsed
             return namespace, extras
@@ -320,10 +320,119 @@ class AbsoluteInstance(unittest.TestCase):
             'job record cite', 'job record verify', 'attempt logs locators', 'attempt logs read', 'attempt logs follow',
             'view', 'admin writer-preflight', 'run credential-recovery-withdraw', 'run review-uncertainty-items',
             'scheduler serve', 'admin recovery-check', 'attempt diagnostics']))
-        self.assertEqual(len(checked), 134)  # 14.5: + pool set-resources, pool models, job rounds; 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification; 06C: + job export, job load; 07V: + pool set-candidate-cap; 084: + pool set-tier, template add, template check, template list, template show
+        self.assertEqual(len(checked), 140)  # 14.6 (092 M1, M2): + mail setup, send, list, show, receive; (M3): + mail settle; 14.5: + pool set-resources, pool models, job rounds; 07D: + job end-host-run; 07H: + job complete-run; 07Y: + pool set-verification; 06C: + job export, job load; 07V: + pool set-candidate-cap; 084: + pool set-tier, template add, template check, template list, template show
         for must in ('account list', 'pool check', 'job status', 'status', 'instance start', 'admin run-store show', 'job end-host-run',
                      'pool set-verification', 'job rounds'):
             self.assertIn(must, checked)
+
+    # 09K (owner 2026-12-23; copilot rule round 3): the installed leaves that take no instance selection at all, and
+    # why -- everything else, omitted, runs on the command's own instance or (from a release) refuses naming --instance.
+    NEEDS_NO_INSTANCE = {
+        'instance bootstrap': 'creates an instance from install inputs',
+        'pool policy-identity': 'digests a policy file', 'pool install-images': 'loads images for a pool being built',
+        'pool compose-worker': 'composes a worker document from files',
+        'attempt logs locators': 'reads a --logs root it is given', 'attempt logs read': 'reads a --logs root it is given',
+        'attempt logs follow': 'reads a --logs root it is given', 'view': 'replays a snapshot file it is given',
+        'admin writer-preflight': 'qualifies a manifest it is given', 'admin recovery-check': 'checks a restored set it is given',
+        'attempt diagnostics': 'reads a status document it is given',
+        'run credential-recovery-withdraw': 'names its Run store (--store/--authority-uuid)',
+        'run review-uncertainty-items': 'names its Run store (--store/--authority-uuid)',
+        'scheduler serve': 'the serving process, started by `instance start` with its stores',
+    }
+
+    # 09K: a leaf that takes an instance operand it never needs, so from a release it refuses for its own reason.
+    INSTANCE_UNUSED = {'run publication-status': 'reads one committed decision by --decision-id',
+                       'job submit': 'reads its instance only with --request-id (refused naming --instance: below)'}
+
+    def unselected(self, argv, parser):
+        """`operands_for` without any instance selection (the Authority pair a leaf requires included)."""
+        words, kept, at = self.operands_for(argv, parser), [], 0
+        while at < len(words):
+            if words[at] in ('--authority-store', '--authority-uuid') and words[at] in {
+                    flag for action in parser._actions if '--authority-store' in [one for one in parser._actions
+                                                                                   for one in one.option_strings]
+                    for flag in action.option_strings}:
+                at += 2
+                continue
+            kept.append(words[at])
+            at += 1
+        return kept
+
+    def every_leaf(self):
+        """(argv, its parser, whether it takes an instance selection) of every installed leaf in the inventory."""
+        from tests.tools.test_command_refusals import INVENTORY
+        from tools import cli_renames, job_command, stack_command
+        for entry in json.loads(INVENTORY.read_text()):
+            argv = entry['argv']
+            if argv[0] == 'manager':
+                continue                          # an old family: refused naming its new spelling
+            parser = job_command.manual_create_parser() if '--mode' in argv else self.leaf_parser(argv)
+            stacked = getattr(stack_command.COMMANDS.get(argv[0]), 'selector_first', False) or any(
+                row.handler in ('tools.stack_command:lifecycle', 'tools.stack:admin_main') and tuple(argv[:len(row.new)]) == row.new
+                for row in cli_renames.RENAMES)
+            options = {flag for action in (parser._actions if parser else ()) for flag in action.option_strings}
+            yield argv, parser, stacked or bool({'--instance', '--authority-store'} & options)
+
+    def simulated_lookups(self):
+        """SIMULATED, AND ONLY THIS (as in the refusal-exit table): the Run or edge a verb names before its parse."""
+        from baton_v12.authority import Authority
+        from tools import item_selector, job_command
+        self.enterContext(mock.patch.object(item_selector, 'run', return_value=None))
+        self.enterContext(mock.patch.object(job_command, '_run_stores', lambda rest: contextlib.nullcontext((None, None, None))))
+        self.enterContext(mock.patch.object(Authority, 'prerequisite_edge', return_value={'work_id': self.case.work}))
+        self.enterContext(mock.patch.object(Authority, 'work_capture', return_value={'objective': 'parked'}))
+        # And `job satisfied-elsewhere`'s terminal-Run gate, which runs after the instance is resolved, before the parse.
+        self.enterContext(mock.patch.object(job_command, '_require_terminal_runs', return_value=None))
+
+    def test_09K_every_installed_leaf_omitting_the_instance_runs_on_its_own(self):
+        """09K: from an installed distro (`instance.own_selector` is this instance), EVERY leaf of the inventory given
+        no selection parses whole with this instance -- as --instance, its root, or its Authority store for a leaf
+        that takes only --authority-store/--authority-uuid (`job approve`, `job record read`) -- before it acts;
+        the leaves that take none are exactly `NEEDS_NO_INSTANCE`."""
+        self.simulated_lookups()
+        self.enterContext(mock.patch.object(instance, 'own_selector', lambda: self.selector))
+        authority = self.case.places['authority_store']
+        checked, none = [], []
+        for argv, parser, selecting in self.every_leaf():
+            if parser is None or not selecting:
+                none.append(' '.join(argv))
+                continue
+            with self.subTest(argv=argv):
+                self.assertEqual(self.parses_whole([*argv, *self.unselected(argv, parser)], also=(authority,)), self.selector)
+                checked.append(' '.join(argv))
+        self.assertEqual(sorted(none), sorted(self.NEEDS_NO_INSTANCE))
+        for must in ('status', 'tui', 'monitor', 'job status', 'job labels', 'job schedule', 'job close', 'job record read',
+                     'job approve', 'template list', 'template show', 'template check', 'run fresh-attempt',
+                     'run publication-inspect', 'run publication-decide', 'job submit', 'job list', 'pool check'):
+            self.assertIn(must, checked)
+
+    def test_09K_from_a_release_every_instance_leaf_refuses_naming_instance(self):
+        """09K: from a release's command (frozen, no instance of its own), every leaf that takes an instance and is
+        given none refuses naming --instance; none of them succeeds (template list/show/check included)."""
+        from tools import stack, stack_command
+        self.simulated_lookups()
+        def ran(*_, **__):
+            raise AssertionError('a stack verb acted without an instance')
+        for name in ('start', 'stop', 'status', 'monitor', 'tui', 'publish'):
+            self.enterContext(mock.patch.object(stack, name, ran))
+        self.enterContext(mock.patch.object(stack_command, 'frozen', lambda: True))
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=False))
+        os.environ.pop(stack.ROOT_ENV, None)
+        refused = []
+        for argv, parser, selecting in self.every_leaf():
+            if parser is None or not selecting or ' '.join(argv) in self.INSTANCE_UNUSED:
+                continue
+            with self.subTest(argv=argv):
+                status, out, errors = self.installed([*argv, *self.unselected(argv, parser)])
+                self.assertNotEqual(status, 0, out + errors)
+                self.assertIn('--instance', errors)
+                refused.append(' '.join(argv))
+        for must in ('status', 'tui', 'template list', 'template show', 'template check', 'job record read', 'job approve'):
+            self.assertIn(must, refused)
+        # `job submit` reads its instance only for a request (`--request-id`); then it refuses naming it too.
+        from tools import job_manager
+        with self.assertRaisesRegex(instance.InstanceRefusal, '--instance'):
+            job_manager._deployment_root(None)
 
     def test_a_template_and_a_dash_value_exit_parse_whole(self):
         """A missing value prints a template whose filled form parses whole; `-` is a value, not a missing one."""

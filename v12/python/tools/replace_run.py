@@ -40,7 +40,7 @@ def _refuse(message):
 
 
 def live_reason(jobs, control, authority, *, work_id, run, instance=None):
-    """Why Run `run` is still live, or None when it failed or was cancelled.
+    """Why Run `run` is still live, or None when it failed, was cancelled or (092 M3) completed held by mail.
 
     Replacement is for a Run that has ended: a cancellation whose shutdown is
     complete, or a failed phase with nothing still running, offered, answered
@@ -64,7 +64,12 @@ def live_reason(jobs, control, authority, *, work_id, run, instance=None):
             return "Run " + run + " is live: phase " + stage["kind"] + " has a pending owner Start"
     # 07W: a cancellation whose cleanup is outstanding is THE ONE GUARD's (`cancellation.require_cleaned`,
     # asked by the command before this), never a separate check here.
-    if job.get("cancellation") is None and not any(stage["state"] in _ENDED_STATES for stage in job["stages"]):
+    # 092 M3 (plan 3.3): A COMPLETED RUN HELD ONLY BY CROSS-TEAM MAIL it never handled (status's `mail.unhandled`,
+    # read by the one rule `mail_delivery.unhandled`) is replaced too -- the exit that hold prints; its candidate was
+    # never READY. Its integration is the replacement barrier's own rule (`run_replacement.acceptance`).
+    held_by_mail = bool((job.get("mail") or {}).get("unhandled"))
+    if job.get("cancellation") is None and not held_by_mail and not any(stage["state"] in _ENDED_STATES
+                                                                          for stage in job["stages"]):
         return "Run " + run + " is live: no phase failed and it was not cancelled"
     barrier = scheduler.replacement_barrier(jobs, authority, control, dict(work_id=work_id, predecessor=run, job_id=run))
     if barrier["holds"]:
@@ -392,12 +397,8 @@ def _refuse_new_text(argv):
     for flag in ("--instance", "--job"):
         pre.add_argument(flag, default=None)
     known, _ = pre.parse_known_args(argv)
-    selected = known.instance
-    if selected is None:
-        try:
-            selected = instance.own_selector()
-        except instance.InstanceRefusal:  # a source run with no own instance: the operand to fill, never a guess
-            selected = "<instance.json>"
+    # 09K: the instance as given or handed over by the dispatcher; none (a release's command): the operand to fill.
+    selected = known.instance or "<instance.json>"
     raise job_words.successor_refusal("`job replace-run` takes no " + ", ".join(named) + ": it reruns the Job's "
                                       "current text, acceptance and source", known.job or "<job>", selected)
 
@@ -418,9 +419,8 @@ def main(argv, *, clock=None, stream=None):
     _refuse_new_text(argv)
     args = parser.parse_args(argv)
     try:
-        # 059 (owner ruling 2026-12-16): omitted, the CLI's own instance.
-        selected = args.instance if args.instance is not None else instance.own_selector()
-        result = replace(instance.selector_path(selected), job=args.job, expect_run=args.expect_run,
+        # 059 (owner ruling 2026-12-16): omitted, the CLI's own instance -- handed over by the dispatcher (09K).
+        result = replace(instance.selector_path(instance.given(args.instance)), job=args.job, expect_run=args.expect_run,
                          request_id=args.request_id, reason=args.reason, clock=clock or _utc_clock(), tier=args.tier)
     except Refusal as refusal:
         raise ContractRefusal("refused", "precondition", str(refusal)) from refusal

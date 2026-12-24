@@ -8884,13 +8884,14 @@ class EveryDeliveryIsProvenAtTheLaunchPath(unittest.TestCase):
         def provider(provider, reference):
             return "unbound"
 
-        def for_attempt(attempt_id):
+        def for_attempt(attempt_id, holder=None):
             asked.append(attempt_id)
+            provider.holders.append(holder)
             if isinstance(answer, Exception):
                 raise answer
             return answer
 
-        provider.for_attempt = for_attempt
+        provider.for_attempt, provider.holders = for_attempt, []
         return provider, asked
 
     def test_a_starting_delivery_is_proven_and_materializes_the_bound_provider(self):
@@ -8899,6 +8900,9 @@ class EveryDeliveryIsProvenAtTheLaunchPath(unittest.TestCase):
         held = self.worker(provider)
         self.assertEqual(held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}, starting=True), ("delivery", None))
         self.assertEqual((asked, held.credential_home.materialized), ([self.ATTEMPT], [(self.ATTEMPT, bound)]))
+        # Owner ruling 2026-12-24: the gate is told the credential root this attempt delivers into, so a lease it
+        # left behind (a crash before its runtime started) never blocks its own retry.
+        self.assertEqual(provider.holders, [held.credential_home.volatile_root(self.ATTEMPT)])
 
     def test_a_held_delivery_materializes_nothing_and_travels_out_as_itself(self):
         from baton_v12.job_manager import account_pause

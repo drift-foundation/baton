@@ -61,6 +61,7 @@ cleanup uncertainty is not settlement and is not a free worker slot, and the
 frozen output may sit quarantined while the credential lifecycle stays open.
 """
 
+import contextvars
 import json
 import os
 import re
@@ -73,6 +74,11 @@ from ..contracts.errors import name_value
 from .. import durable
 from . import boundaries
 from ..provider_policy.home import MAX_SUBSCRIPTION_BYTES
+
+# Owner ruling 2026-12-24: THE CREDENTIAL ROOT A PROVIDER'S ANSWER IS BEING DELIVERED INTO, set by `materialize`
+# around each resolver call (None outside one). A brokered source leases the login's token to that root: the lease is
+# live while the root exists, and teardown (which removes it, after the container) is the holder's ending.
+DELIVERING_INTO = contextvars.ContextVar("baton_credential_root", default=None)
 from ..contracts.secrets import remember_file_secret, forget_file_secret, is_refreshable_login
 
 
@@ -526,7 +532,13 @@ class CredentialHome:
             for one in proved:
                 name = one["slot"]
                 resolver = getattr(credential_provider, "resolve_file", credential_provider) if name in files else credential_provider
-                answer = resolver(one["provider"], one["reference"])
+                # Owner ruling 2026-12-24: the root the answer is delivered into, so a broker login leases its token to
+                # this attempt for exactly as long as this root exists (`DELIVERING_INTO`).
+                entered = DELIVERING_INTO.set(root)
+                try:
+                    answer = resolver(one["provider"], one["reference"])
+                finally:
+                    DELIVERING_INTO.reset(entered)
                 if name in files:
                     if type(answer) is not bytes or not 0 < len(answer) <= MAX_SUBSCRIPTION_BYTES:
                         _refuse("subscription-login file is incomplete, not bytes or exceeds 1048576 bytes", code="limit")

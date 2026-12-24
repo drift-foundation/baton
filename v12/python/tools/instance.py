@@ -356,8 +356,33 @@ def own_selector():
             candidate = Path(executable).parent.parent / FILENAME
             if Path(executable).parent.name == DISTRO and candidate.is_file():
                 return selector_path(str(candidate))
-    raise InstanceRefusal("this command is not running from an installed instance, so it has no instance of its own; "
-                          "name one with --instance <instance.json>")
+    raise InstanceRefusal(NO_OWN)
+
+
+NO_OWN = ("this command is not running from an installed instance, so it has no instance of its own; "
+          "name one with --instance <instance.json>")
+
+
+def given(place):
+    """09K (copilot rule round 3): a leaf's --instance -- typed, or this command's own as the installed dispatcher
+    handed it over (`command_errors.own_instance`); a leaf never resolves the default itself, so omitted (a release's
+    command) it is refused naming --instance."""
+    if place is None:
+        raise InstanceRefusal(NO_OWN)
+    return place
+
+
+def authority_of(place):
+    """09K: (Authority store, Authority UUID) of the instance PLACE selects -- the `--authority-store`/`--authority-uuid`
+    form of an `--instance`, for a leaf that takes only those."""
+    document = read(selector_path(place))
+    return layout(document["destination"])["authority_store"], document["authority_uuid"]
+
+
+def destination_of(place):
+    """09K: the instance root PLACE names -- an instance.json names the directory holding it; a directory is itself
+    (the `--instance` of the verbs that take the deployment's root)."""
+    return os.path.dirname(os.path.realpath(str(place))) if os.path.isfile(str(place)) else str(place)
 
 
 def selector_path(place):

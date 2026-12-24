@@ -653,3 +653,31 @@ class TheLabelBoundIsMeasuredRatherThanChosen(unittest.TestCase):
                 # And it is still described, by its type, so the diagnostic is
                 # useful rather than merely safe.
                 self.assertIn("Hostile", str(caught.exception))
+
+
+class DerivedIdentities(unittest.TestCase):
+    """09M (092 M1): `derived` is THE ONE derivation of a step's identity from its request's, moved here from
+    `job_load` (which imports it) so mail derives message, thread and act ids by the same rule."""
+
+    REQUEST = "11111111-2222-4333-8444-555555555555"
+
+    def test_a_derived_identity_is_the_former_load_rule_and_stable(self):
+        from baton_v12.authority import identity, job_load
+        from uuid import UUID
+        self.assertIs(job_load.derived, identity.derived)
+        # Pinned from the rule as `job_load` stated it before the move: an exported Job loads to the same act ids.
+        self.assertEqual(identity.derived(self.REQUEST, WORK, "post", 3), "c0304997-8961-4b70-9aa9-e74e4aa4ca3a")
+        self.assertEqual(identity.derived(self.REQUEST, "mail"), "eb6c4824-4d32-4637-9d5e-e733030b4350")
+        self.assertEqual(UUID(identity.derived(self.REQUEST, "thread")).version, 4)
+        self.assertNotEqual(identity.derived(self.REQUEST, "mail"), identity.derived(self.REQUEST, "thread"))
+        self.assertIn("derived", identity.__all__)
+
+    def test_a_derived_identity_runs_nothing_it_is_given(self):
+        from baton_v12.authority import identity
+        ran = []
+        for parts in ((Hostile(ran),), (True,), (None,)):
+            with self.subTest(parts=type(parts[0]).__name__), self.assertRaises(Refusal):
+                identity.derived(self.REQUEST, *parts)
+        with self.assertRaises(Refusal):
+            identity.derived(Hostile(ran), "mail")
+        self.assertEqual(ran, [])

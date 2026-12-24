@@ -107,6 +107,23 @@ def custodian_answer(argv):
     carried = argv[where + 3] if len(argv) > where + 3 else None
     return verb, carried
 
+
+def staged_review_inputs(staged, inputs, source):
+    """A review container's input root as it SEES it, composed outside one: the frozen checkpoint's read-only bind
+    at `source` and every delivered input. The resume decision is a copy, since the worker reads it without
+    following a link, as the container's bind of the input root presents it (owner ruling 2026-12-24: a review
+    resumes like any stage); every other input is a link to the delivered file."""
+    for entry in sorted(os.listdir(inputs)):
+        target = os.path.join(staged, entry)
+        if os.path.lexists(target):
+            continue
+        if entry == "provider-resume.json":
+            with open(os.path.join(inputs, entry), "rb") as held, open(target, "xb") as copied:
+                copied.write(held.read())
+            continue
+        os.symlink(source if entry == "source" else os.path.join(inputs, entry), target)
+    return staged
+
 class TheContextServingBoundaryIsIsolated(unittest.TestCase):
     def setUp(self):
         from tests.manager.test_claude_context import ServingContextCase
@@ -4913,13 +4930,7 @@ class ComposedOneJobCase(ServingCase):
                                   role).stage._prepared[attempt_id]["boundary"]
         staged = os.path.join(self.root, "mounted-" + attempt_id[:12])
         os.makedirs(staged, exist_ok=True)
-        for entry in sorted(os.listdir(roots["inputs"])):
-            target = os.path.join(staged, entry)
-            if os.path.lexists(target):
-                continue
-            os.symlink(boundary["boundary"].source.place if entry == "source"
-                       else os.path.join(roots["inputs"], entry), target)
-        return dict(roots, inputs=staged)
+        return dict(roots, inputs=staged_review_inputs(staged, roots["inputs"], boundary["boundary"].source.place))
 
     def job_execution_for(self, role, attempt_id):
         """The Job context the serving deployment composed for this attempt.
@@ -14442,13 +14453,7 @@ class TwoBoundJobsTraverseServingAndCorrection(
         boundary = held["boundary"]
         staged = os.path.join(self.root, "mounted-" + attempt_id[:12])
         os.makedirs(staged, exist_ok=True)
-        for entry in sorted(os.listdir(roots["inputs"])):
-            target = os.path.join(staged, entry)
-            if os.path.lexists(target):
-                continue
-            os.symlink(boundary["boundary"].source.place if entry == "source"
-                       else os.path.join(roots["inputs"], entry), target)
-        return dict(roots, inputs=staged)
+        return dict(roots, inputs=staged_review_inputs(staged, roots["inputs"], boundary["boundary"].source.place))
 
     def line_of(self, composed, job_id):
         return self.deployment_of(composed).line_for(job_id)
@@ -21781,7 +21786,7 @@ class OrdinaryReviewUncertainty(ComposedOneJobCase):
 class OwnerPacedResearchTurns(ComposedOneJobCase):
     """Real Authority/Job/Worker stores, exchange, and custody; deterministic engine and provider."""
 
-    def provision(self, capacity, *, storage_depends=False, cold=False):
+    def provision(self, capacity, *, storage_depends=False, cold=False, model_free=False):
         from baton_v12.authority import Authority
         from baton_v12.contracts import digest
         from baton_v12 import provider_policy
@@ -21796,7 +21801,7 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
             self.given.update(schema=stage_execution.MULTI_CONFIG_SCHEMA, job_bindings=[], workers=[])
             for name in ("job_work_id", "review_work_id", "line_declared_base", "canonical_target_id"):
                 del self.given[name]
-        selected, identities = provider_fixtures.identities()
+        selected, identities = provider_fixtures.identities(without=provider_fixtures.MODEL_MEMBERS if model_free else ())
         profile = dict(identities["runtime_profile"], image_digest=self.config["image_digest"], network=self.config["network"])
         adapter = provider_policy.adapter(selected, network=self.config["network"], research=True)
         manifest = dict(self.manifest, outputs=research.outputs(), runtime_profile_digest=digest(profile),
@@ -22037,7 +22042,7 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
             "SELECT operation_id, state FROM operations WHERE kind='runtime.start' ORDER BY operation_id")]
         return commands, starts
 
-    def enter_worker(self, phase, *, contributor="fixture-reported"):
+    def enter_worker(self, phase, *, contributor="fixture-reported", model=None):
         import multiprocessing
         row = next(row for row in self.projection()["stages"] if row["stage_id"].endswith("/" + phase))
         attempt = row["attempt_id"]
@@ -22047,7 +22052,7 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
         # preserves that boundary while its deterministic provider waits.
         context = multiprocessing.get_context("spawn")
         channel, remote = context.Pipe()
-        runner = context.Process(target=_research_worker_exchange, args=(mounts, phase, remote, contributor))
+        runner = context.Process(target=_research_worker_exchange, args=(mounts, phase, remote, contributor, model))
         runner.start()
         remote.close()
         def stop():
@@ -22076,6 +22081,40 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
     def worker_turn(self, phase):
         self.enter_worker(phase)
         return self.finish_worker(phase)
+
+    def test_a_research_phase_runs_the_tier_maps_model_at_the_jobs_tier(self):
+        """09Y (owner rule 2026-12-24, no special roles for stages): with a tier map frozen into the pool generation,
+        a MANUAL research phase on a NEW MODEL-FREE worker is reserved, delivered, journalled and attributed by the
+        template stage's own functions: its reservation journals the map's entry for its provider at the Job's tier
+        (the start tier here), the launch journals and publishes it as the context's `operation` member, the real
+        adapter's provider argv names that model, and the attribution judged against the mapped identity matches and
+        the phase settles completed (deterministic provider; the instance's tier map simulated at `_tier_map`)."""
+        from baton_v12.job_manager import cost_tier, manual, native_handoffs
+        from baton_v12.worker_manager.model_attribution import assessment_of
+        mapped = {"claude": {"1": {"model": "claude-mapped-model", "level": "high",
+                                   "reported_identity": "claude-mapped-model"}}}
+        patcher = mock.patch.object(stage_execution, "_tier_map", return_value=mapped)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.provision(1, model_free=True)
+        worker = self.composed.deployment.given["workers"][-1]["deployment"]["provider_contract"]["selection"]
+        from tests.manager import provider_fixtures
+        self.assertFalse(set(provider_fixtures.MODEL_MEMBERS) & set(worker))
+        manual.start_phase(self.job, "study", "routing")
+        self.ticks()
+        self.assertEqual(len(self.engine.starts), 1, (self.last_report, self.projection()))
+        row = next(row for row in self.projection()["stages"] if row["stage_id"].endswith("/routing"))
+        attempt = row["attempt_id"]
+        self.assertEqual(cost_tier.attempt_record(self.job, attempt)["model"], "claude-mapped-model@high")
+        self.assertEqual(native_handoffs.delivered_selection(self.control, attempt),
+                         {"tier": 1, "provider": "claude", "model": "claude-mapped-model", "level": "high",
+                          "reported_identity": "claude-mapped-model"})
+        self.enter_worker("routing", contributor="claude-mapped-model", model="claude-mapped-model")
+        self.finish_worker("routing")
+        self.ticks()
+        phase = next(one for one in manual.snapshot(self.job)[0]["phases"] if one["phase"] == "routing")
+        self.assertEqual(phase["state"], "completed", phase)
+        self.assertEqual(assessment_of(self.control, attempt)["outcome"], "matched")
 
     def test_owner_success_returns_capacity_before_any_successor_is_selected(self):
         from baton_v12.job_manager import allocation_of, manual, manual_decision
@@ -22394,8 +22433,9 @@ class OwnerPacedResearchTurns(ComposedOneJobCase):
         return at(seconds)
 
 
-def _research_worker_exchange(mounts, phase, channel, contributor):
-    """Translate container mount names, then substitute only the provider process."""
+def _research_worker_exchange(mounts, phase, channel, contributor, model=None):
+    """Translate container mount names, then substitute only the provider process (09Y: whose argv names MODEL
+    when one is given)."""
     import subprocess
     import tempfile
     import baton_worker
@@ -22424,6 +22464,8 @@ def _research_worker_exchange(mounts, phase, channel, contributor):
                 raise ValueError("missing selected input or assignment in provider prompt")
             if argv[argv.index("--tools")+1] != "" or json.loads(argv[argv.index("--mcp-config")+1]) != {"mcpServers": {"baton": {"command": "/usr/bin/python3", "args": ["-Es", "/opt/baton/research_submission.py"]}}}:
                 raise ValueError("unexpected tool authority")
+            if model is not None and argv[argv.index("--model") + 1] != model:
+                raise ValueError("the research provider runs " + argv[argv.index("--model") + 1] + ", not " + model)
             channel.send("entered")
             if not channel.poll(20) or channel.recv() != "finish":
                 raise RuntimeError("simulated research provider lacked its release")

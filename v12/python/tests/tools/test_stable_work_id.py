@@ -234,9 +234,10 @@ class TheCompactIdLeadsEveryPresentation(StableWorkIdCase):
                 self.assertTrue(index.lines[index.selected].startswith("> " + self.compact + " "), index.lines)
                 session.key("open")
                 detail = session.frame(8, columns)
-                self.assertTrue(detail.lines[0].startswith(self.compact + " " + title[:4]), detail.lines[0])
-                self.assertEqual(detail.lines[0][:3], index.lines[index.selected][2:5])
-                self.assertTrue(detail.lines[0].endswith("…"), detail.lines[0])
+                named = detail.lines[job_tui.HEADER_ROWS - 1].lstrip()   # 09Q: the page's words are header row 2
+                self.assertTrue(named.startswith(self.compact + " " + title[:4]), detail.lines[:2])
+                self.assertEqual(named[:3], index.lines[index.selected][2:5])
+                self.assertTrue(named.endswith("…"), detail.lines[:2])
                 self.assertLessEqual(max(map(len, detail.lines)), columns)
                 self.assertEqual(session.state.job_id, selected)
                 session.key("back")
@@ -538,7 +539,11 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
             session.key('down')
         self.assertEqual(session.state.job_id, self.archived_job)
         session.key('open')
+        # 09R: the Phases list's first row is the Job's information; the next, the first phase (its reason whole).
+        session.key('home')
         detail = '\n'.join(session.frame(40, 220).lines)
+        session.key('down')
+        detail += '\n'.join(session.frame(40, 220).lines)
         self.assertIn(self.archived_job, detail)
         self.assertIn(self.captures[1]['work_id'], detail)
         self.assertIn('Historical reason retained', detail)
@@ -548,8 +553,15 @@ class ThreeCharacterLegacyIndex(StableWorkIdCase):
         # shown by `d` exactly as before; without it the phase shows its rounds.
         session.key('diagnostics')
         narrow = []
-        for _ in range(100):
-            narrow.extend(session.frame(8, 60).lines)
+        # 09R: each row of the Phases list (the Job's information, then each phase) read whole in its pane.
+        rows = 1 + len(job_tui._steps(session.view, session.view.job(session.state.job_id))[0])
+        session.key('home')
+        for _ in range(rows):
+            session.key('open')
+            for _ in range(100):
+                narrow.extend(session.frame(8, 60).lines[job_tui.HEADER_ROWS:])   # 09Q: the body, beneath the two header rows
+                session.key('down')
+            session.key('back')
             session.key('down')
         self.assertIn(self.archived_job, '\n'.join(narrow))
         self.assertIn(self.captures[1]['work_id'], '\n'.join(narrow))

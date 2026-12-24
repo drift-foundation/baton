@@ -591,6 +591,17 @@ read-only, and quitting leaves every Job as it was.
 python3 -m tools.job_tui --status "$DEST/state/status.json"      # the same program over a named document
 ```
 
+- **Header** (every page, two rows): row 1 is the tabs `[J Jobs][W Workers][? Help]`
+  on the left (each tab's key first, bold and underlined; `J`, `W` and `?` open
+  them from any page, and `Tab`/`Shift-Tab` cycle them) and, right-justified, the host's load and memory and the
+  `--version` line; row 2, right-justified, is the page's own words (the
+  counts, a Job's name and headline) and the instance's team and project. A
+  narrow terminal drops the host first, then shortens the version; on row 2 the
+  team and project go before the counts shorten. When the Job list lacks just
+  one row for its rows, the rule under the column titles gives way; a Run's
+  Details lacking room give up its summary, then its reason, before its Phases
+  list or pane. More head lines than that (admission, workers, roles) can still fill a 60x8
+  screen.
 - **List**: one row per Job in the snapshot's own order, with its recorded
   display name and headline. Duplicate names are shown as supplied, without ID
   suffixes. Older records without a usable name show their Job ID. Long names
@@ -604,13 +615,14 @@ python3 -m tools.job_tui --status "$DEST/state/status.json"      # the same prog
   syntax for CLI commands (`job status W1846`); selection inside the TUI
   still keys on full identities. Works from a snapshot an earlier producer
   published have no compact ID and render as before.
-- **Detail**: the selected Job's full Job ID (for CLI commands), headline,
-  reason and summary, then one row per
-  phase with its position and reason. The selected phase also shows its attempt
-  identity, recorded facts, timing and requested model.
-  The detail shows a phase's name before its role when it has one.
+- **Detail**: the selected Job's headline, reason and summary, then two tabs,
+  `[1 Phases]` and `[2 Messages N/M]` (see *Details tabs and panes* below). The
+  Job's information (full Job ID for CLI commands, project, progress, labels)
+  is the Phases list's first row. The detail shows a phase's name before its
+  role when it has one.
 - **Keys**: `↑`/`k` and `↓`/`j` move; `PgUp`, `PgDn`, `Home`, `End` jump;
-  `Enter` opens the selected Job; `Esc` goes back; `r` reads the snapshot now;
+  `Enter` opens the selected Job (`m` opens it on its Messages tab); `Esc` goes
+  back; `r` reads the snapshot now;
   `q` or `Ctrl-C` quits. In the index, `/` edits a search and Enter commits it.
   With a nonempty committed search, `n`/`p` navigate matching visible rows with
   wraparound. Without one, `n` leaves selection in place; while editing, it is text.
@@ -628,6 +640,69 @@ Ordinary creation records `display_name` in its durable creation receipt. The
 status projection reads that receipt in the same snapshot as the Job rows and
 publishes the optional `display_name` member. The TUI reads that member only;
 names never select Jobs, and no name backfill or store write occurs on refresh.
+
+### Details tabs and panes (09R)
+
+A Job's Details have two tabs; `1` and `2` open them, `Tab`/`Shift-Tab` cycle
+them, and the bottom key line starts with them (`1 phases  2 messages | J jobs
+W workers  ? help |`), so a narrow screen keeps the tab keys.
+
+- **1 Phases** is two panes stacked full width. The top is a compact list, one
+  row per attempt of each phase in the order they opened: `#`, phase, worker,
+  started, took, status and outcome
+  (`REJECT · 5 findings`, `proposal · 14 files`, `handoff` for a yielded
+  attempt); only explicitly marked findings are counted, so `Accepted. No
+  findings.` counts none. Worker, started and took come only from that exact
+  attempt's own evidence: the worker its provider-session record names, the
+  start of its attributed provider invocation (only the phase's current attempt
+  carries one) and its measured provider time (or that invocation's time); `—`
+  where the evidence is absent, never an episode's, offer's or acceptance's
+  time and never the phase's current worker. Its first row is the Job's information. The bottom is
+  the selected row in full: its head line and, for the phase's current attempt
+  only, what it owes the owner, then **Asked** (the Job's brief; for a later
+  producer round, the corrections the previous review requested; for a review,
+  the producer result it judges with its attached file names) and **Result**
+  (the report or verdict, each marked finding numbered as a block of its own,
+  each attached file). `↑↓`/`j k` move the list and show the row below; `Enter`
+  gives the bottom pane the keys (its rule turns to `=`); `Esc` returns to the
+  list. `d` shows the selected phase's diagnostics instead. Only the selected
+  row is laid out, and every phase summary, list row, phase pane, mail body and
+  message is formatted once per content (an id and a content digest) and width,
+  so a later frame or an unchanged refresh formats nothing again.
+- **2 Messages N/M** is the Job's whole conversation in time order: owner and
+  worker posts, mail, guidance inherited from the Run this one replaced
+  (`inherited from an earlier Run`), and the Run's main thread, each whole. Tags
+  come only from recorded evidence: `during 2 · review` when the message was
+  recorded inside that attempt's execution (from its attributed provider
+  invocation's start to that invocation's end or, without one, the attempt's
+  terminal record; only an attempt with no terminal record is still running),
+  `delivered to 3` when that attempt's launch delivery carried it (mail), else
+  `between phases`. Mail
+  addresses the Job, not a phase. `N` counts the new mail (incoming mail no
+  reply of ours answers yet; `job_tui.new_mail`, the count the Jobs list's MAIL
+  column is to reuse) and `M` every message; the label blinks while `N` is
+  above zero. It opens at the newest message and follows new ones until you
+  move. Only the messages in the window are laid out.
+- **A focused pane** (a phase after `Enter`, Messages, a Job without a Run) takes
+  vim's keys: `j`/`k`, `Ctrl-d`/`Ctrl-u` half a page, `Ctrl-f`/`Ctrl-b` a page,
+  `gg`/`G` top and end, `]`/`[` the next and previous section (finding, file or
+  message); `/` searches, `n`/`N` go to the next and previous match from the
+  last match (moving the view starts again from the view), every match is
+  highlighted, and a search that goes round an end says `search hit BOTTOM,
+  continuing at TOP` (or `Pattern not found: x`). `?` is Help on every page,
+  focused panes included; there is no `?` backward search (`/` then `N`). On
+  lists `n`, `g` and `G` keep their list meanings. Every footer shows `J`, `W`
+  and `?`, also after a committed search; a notice (a search wrap, `Pattern not
+  found`) sits above the key line, never in its place, and its row is kept
+  before the pane is placed, so the match stays shown. `n`/`N` go on from the
+  last match only until any other key acts or the pane's content changes; then
+  they start from the view.
+- `i` (the Run's main inbox) works on both tabs; `d` (diagnostics) works on the
+  Phases tab, and on Messages says to press `1`. The Phases and Messages tabs
+  read only what Details already read: the snapshot, the recorded rounds, the
+  Run's main thread and the Job's posts (`Authority.work_discussion`) with the
+  attempts' launch deliveries; nothing is stored. A source that cannot read posts or
+  the thread says so on the Messages tab and shows the rest.
 
 ### Command mode and the workers page (03T)
 
@@ -667,7 +742,7 @@ far as the terminal has room (columns x rows):
   incomplete: 20x2 shows only `:help lists every` of it. An answer to `Tab` shares
   the screen with the line being typed, so at 25 or more columns it needs 2
   rows; on 1 row only the typed line shows;
-- the help page drops its title and freshness line below 8 rows and scrolls
+- the help page drops its two-row header and freshness line below 8 rows and scrolls
   its lines above the key bar, so every line is reachable from 2 rows. On 1
   row (30x1, for example) it shows only its key bar, cut to the width. Below 8
   columns some of its lines are cut.
@@ -683,8 +758,8 @@ in one registry in `tools/job_tui.py` (`COMMANDS`: name, purpose, usage, help
 text, examples and its dispatch), which the dispatcher, both help pages and
 completion read; an entry without its help is refused when the module loads,
 so a command cannot exist without help. The key tables the page lists are
-`BINDINGS` (per screen) and `EVERYWHERE`. The `?` key still answers with the
-row and cell legend. Every command is navigation only: the TUI stays
+`BINDINGS` (per screen) and `EVERYWHERE`. The `?` key opens the same help page
+(the Help tab); its last section is the row and cell legend. Every command is navigation only: the TUI stays
 read-only, and the bottom bars still carry keys only.
 
 The workers page is read-only and reads the same published status snapshot as

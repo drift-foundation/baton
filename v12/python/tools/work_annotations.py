@@ -51,7 +51,7 @@ def _progress_line(places, job, text, operation_id, author=None):
     for option, value in (("--instance", places["instance"]), ("--text", text), ("--request-id", operation_id),
                           ("--as", author)):
         if value is not None:
-            words += [option + "=" + value] if value.startswith("-") else [option, value]
+            words += command_errors.option(option, value)
     return command_errors.command_text(words)
 
 
@@ -202,6 +202,25 @@ def _work_verbs(verbs, shared):
     shared(asking, acting=False)
 
 
+def _unreserved(taken):
+    """092 M2: `mail-` and `mailr-` thread names belong to `mail` commands, so owner guidance posted here can never be
+    read as another team's message. Refused before anything is opened, naming the `mail send` that writes there."""
+    from baton_v12 import mail
+    from baton_v12.authority.errors import Refusal
+    if taken.verb not in ("open-thread", "post") or not mail.reserved(taken.thread):
+        return
+    words = ["mail", "send", "--instance", taken.instance, "--job", taken.work, "--to", "<team>", "--subject",
+             "<subject>", "--body-file", "<file>"]
+    # The conversation the name meant, by its canonical (lowercased) spelling, as the Authority would store it.
+    named = taken.thread.lower()
+    if taken.verb == "post" and named.startswith(mail.THREAD_PREFIX) and mail.is_uuid(named[len(mail.THREAD_PREFIX):]):
+        words += ["--thread", named[len(mail.THREAD_PREFIX):]]
+    raise Refusal("the thread name " + repr(taken.thread) + " is reserved for cross-team mail (names starting with "
+                  + " or ".join(mail.RESERVED_PREFIXES) + "); write to another team with "
+                  + command_errors.command_text(words + ["--request-id", "<new-uuid>"])
+                  + ", or name another thread. Nothing was recorded")
+
+
 def _perform(taken, stream):
     from baton_v12.authority import Authority
     from baton_v12.authority.errors import Refusal
@@ -216,6 +235,7 @@ def _perform(taken, stream):
         print(json.dumps(value, indent=2, sort_keys=True), file=stream or sys.stdout)
 
     try:
+        _unreserved(taken)
         if taken.verb in READS:
             with Authority.open_readonly(places["authority_store"],
                                          expected_authority_uuid=selector["authority_uuid"]) as authority:

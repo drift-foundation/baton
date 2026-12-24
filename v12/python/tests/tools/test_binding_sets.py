@@ -12,6 +12,7 @@ the reservation cases run over a real Job store, a real pool activation and real
 No provider, no Docker: the selection is what the reservation journals and the assignment context delivers.
 """
 
+import shlex
 import unittest
 from unittest import mock
 
@@ -19,7 +20,7 @@ from baton_v12.contracts import ContractRefusal
 from baton_v12.job_manager import POOL_SCHEMA, activate_pool, cost_tier, model_catalog, reserve, scheduler
 from baton_v12.job_manager.scheduler import admission_impossible, release, role_assignment
 
-from tests.job_manager.fixtures import PROFILE, UUID, WORK_A, JobManagerCase, admitted_submit, job, planned, submission
+from tests.job_manager.fixtures import PROFILE, UUID, WORK_A, WORK_B, WORK_C, JobManagerCase, admitted_submit, job, planned, submission
 # THE MODULE AND NOT ITS CLASS: a module-level case class would be collected here too.
 from tests.tools import test_stage_execution as stage_cases
 from tools import stage_execution
@@ -148,16 +149,18 @@ class Store(JobManagerCase):
         super().setUp()
         self.jobs = self.store()
 
-    def submit(self, records, **extra):
-        """EXTRA: per stage key, more members of its submitted stage (e.g. `eligible_profiles`)."""
-        stages = [{"kind": one["key"], "work_id": WORK_A, "profile_name": "reference", "profile_digest": PROFILE,
-                   "depends_on": [{"job_id": "job-a", "kind": gate} for gate in one["depends_on"]], "stage": one,
-                   **extra.get(one["key"].replace("-", "_"), {})}
-                  for one in records]
-        admitted_submit(self.jobs, submission(jobs=[job("job-a", stages=stages)]))
+    def submit(self, records, runs=(("job-a", WORK_A),), **extra):
+        """EXTRA: per stage key, more members of its submitted stage (e.g. `eligible_profiles`). RUNS: each Run's
+        id and Work, every one with these stages."""
+        admitted_submit(self.jobs, submission(jobs=[job(job_id, stages=[
+            {"kind": one["key"], "work_id": work_id, "profile_name": "reference", "profile_digest": PROFILE,
+             "depends_on": [{"job_id": job_id, "kind": gate} for gate in one["depends_on"]], "stage": one,
+             **extra.get(one["key"].replace("-", "_"), {})}
+            for one in records]) for job_id, work_id in runs]))
 
-    def activate(self, workers, tier_map=MAP, start_tier=1):
-        frozen = model_catalog.frozen(dict(model_catalog.load(), start_tier=start_tier), None, tier_map)
+    def activate(self, workers, tier_map=MAP, start_tier=1, root=None):
+        """ROOT: the instance directory the generation freezes (its printed commands name it), else none."""
+        frozen = model_catalog.frozen(dict(model_catalog.load(), start_tier=start_tier), root, tier_map)
         document = {"schema": POOL_SCHEMA, "variant": "primary", "separation_class": "provider-diverse",
                     "workers": [{"worker_id": one["worker_id"], "lane": one["lane"], "provider": one["provider"],
                                  "participant": one["participant"], "profile_name": "reference",
@@ -166,11 +169,12 @@ class Store(JobManagerCase):
                     "catalog": frozen}
         activate_pool(self.jobs, document, {one["participant"]: one["canonical_principal"] for one in workers})
 
-    def dispatch(self, key):
-        """Reserve the live attempt of one stage, then release it as completed."""
-        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/" + key))
+    def dispatch(self, key, run="job-a", hold=False):
+        """Reserve the live attempt of one stage of RUN, then release it as completed (unless HOLD)."""
+        stage = planned(self.jobs, self.attempting(self.jobs, run + "/" + key))
         allocation = reserve(self.jobs, stage)
-        release(self.jobs, stage["attempt_id"], "completed")
+        if not hold:
+            release(self.jobs, stage["attempt_id"], "completed")
         return allocation, cost_tier.attempt_record(self.jobs, stage["attempt_id"])
 
 
@@ -406,6 +410,370 @@ class TheReservation(Store):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PAIR_1 = [record("implementation", "produce"), record("review", "review", ["implementation"])]
+OTHER = "sha256:" + "0" * 64  # a profile no stage of these Runs froze
+
+
+def set_tier_words(exits):
+    """The `pool set-tier` setter exits' words after the installed executable, in order."""
+    return [one["command"][1:] for one in exits if one["label"] == "set-tier" and one["command"]]
+
+
+def setter(provider, tier, instance="<instance>"):
+    return ["pool", "set-tier", provider, str(tier), "<model>@<level>", "--reported-identity", "<identity>",
+            "--instance", instance]
+
+
+class AFirstBindingSpreadsByLoad(Store):
+    """Owner ruling 2026-12-24 (a team's four review workers took all 26 review attempts on one of them while three
+    Jobs waited for it): among otherwise-equal binding sets, a Run's FIRST binding takes the workers busy with fewer
+    other Runs (`scheduler.worker_load`: the live reservations and bindings of Runs that are not terminal), then
+    worker id. Every stage stays sticky afterwards, reviews included."""
+
+    PAIR = [record("implementation", "produce"), record("review", "review", ["implementation"])]
+    RUNS = (("job-a", WORK_A), ("job-b", WORK_B), ("job-c", WORK_C))
+    WORKERS = [CLAUDE, pool_worker("claude-2", "implementation", "claude"), CODEX,
+               pool_worker("codex-2", "review", "codex")]
+
+    def setUp(self):
+        super().setUp()
+        self.submit(self.PAIR, runs=self.RUNS)
+        self.activate(self.WORKERS)
+
+    def load(self, ids, besides=None):
+        return scheduler.worker_load(self.jobs, ids, scheduler.load_settled(self.jobs, self.stage("job-c")),
+                                     besides=besides)
+
+    def stage(self, run):
+        return planned(self.jobs, self.attempting(self.jobs, run + "/implementation"))
+
+    def bound(self, run):
+        return {key: role_assignment(self.jobs, run, key)["worker_id"] for key in ("implementation", "review")}
+
+    def test_two_runs_needing_a_review_at_once_bind_different_idle_reviewers(self):
+        self.dispatch("implementation", "job-a")
+        self.assertEqual(self.bound("job-a"), {"implementation": "claude-1", "review": "codex-1"})
+        # Run A's workers are idle but bound to a Run still admitting work: Run B's first binding takes the others.
+        self.assertEqual(self.load(["claude-1", "claude-2", "codex-1", "codex-2"], besides="job-b"),
+                         {"claude-1": 1, "claude-2": 0, "codex-1": 1, "codex-2": 0})
+        self.dispatch("implementation", "job-b")
+        self.assertEqual(self.bound("job-b"), {"implementation": "claude-2", "review": "codex-2"})
+        # Both reviews are needed at once, and both run at once: neither Run waits for the other's reviewer.
+        first, _ = self.dispatch("review", "job-a", hold=True)
+        second, _ = self.dispatch("review", "job-b", hold=True)
+        self.assertEqual((first["worker_id"], second["worker_id"]), ("codex-1", "codex-2"))
+        # A Run's own binding is not load against itself; a live reservation is, whoever binds it.
+        self.assertEqual(self.load(["codex-1"], besides="job-a"), {"codex-1": 0})
+        self.assertEqual(self.load(["codex-1"], besides="job-c"), {"codex-1": 1})
+
+    def test_a_bound_stage_still_waits_for_its_own_worker(self):
+        self.dispatch("implementation", "job-a")
+        self.dispatch("implementation", "job-b")
+        # Equal load again (one Run each): worker id decides Run C's first binding.
+        self.dispatch("implementation", "job-c")
+        self.assertEqual(self.bound("job-c"), {"implementation": "claude-1", "review": "codex-1"})
+        held, _ = self.dispatch("review", "job-a", hold=True)
+        self.assertEqual(held["worker_id"], "codex-1")
+        # codex-2 is idle, yet Run C's review is bound to codex-1: it waits, never taking a fresh context elsewhere.
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-c/review"))
+        with self.assertRaisesRegex(ContractRefusal, "bound worker unavailable"):
+            reserve(self.jobs, stage)
+        self.assertIsNone(scheduler.allocation_of(self.jobs, stage["attempt_id"]))
+        release(self.jobs, held["assignment_id"], "completed")
+        self.assertEqual(reserve(self.jobs, stage)["worker_id"], "codex-1")
+
+    def test_a_terminal_run_loads_no_worker(self):
+        """Review r1: a Run `admission_drain.run_states` calls terminal (integrated, closed, cancelled...) binds no
+        load, whatever its deadline; the reservation reads that set before its transaction (`load_settled`)."""
+        self.dispatch("implementation", "job-a")
+        with mock.patch("baton_v12.job_manager.admission_drain.terminal_runs", lambda store, job_ids, *a: {"job-a"}):
+            self.assertEqual(self.load(["claude-1", "codex-1"]), {"claude-1": 0, "codex-1": 0})
+            self.dispatch("implementation", "job-b")
+        self.assertEqual(self.bound("job-b"), {"implementation": "claude-1", "review": "codex-1"})
+        # A Run whose every slot is bound binds nothing afresh: no load is read for it.
+        self.assertIsNone(scheduler.load_settled(self.jobs, self.stage("job-b")))
+
+
+class AnUnmappedSelectionIsRefusedAtReservation(Store):
+    """Owner ruling 2026-12-24: a stage whose worker's provider has no tier map entry at its tier is refused before any
+    reservation with one structured refusal: the stack's stop, that provider's own `pool set-tier PROVIDER TIER
+    <model>@<level> --reported-identity <id>` (the stack stopped), then the start."""
+
+    def test_a_template_stage_at_an_unmapped_tier_names_each_providers_setter(self):
+        self.submit([record("implementation", "produce"), record("review", "review", ["implementation"], tier=3)])
+        self.activate([CLAUDE, CODEX], root="/inst")
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/implementation"))
+        decision = admission_impossible(self.jobs, stage)
+        self.assertEqual((decision["state"], decision["filter"]), ("DECISION", "cost-tier"))
+        # Review r2: the ONE smallest sufficient mapping -- Claude at tier 3 alone admits the Run (Claude reviews,
+        # Codex produces at tier 1), so Codex's tier 3 is not asked for too.
+        self.assertEqual(set_tier_words(decision["exits"]), [setter("claude", 3, "/inst/instance.json")])
+        self.assertEqual([one.get("fill") for one in decision["exits"] if one["label"] == "set-tier"],
+                         [["<model>@<level>", "<identity>"]])
+        # `pool set-tier` changes the map only with the stack stopped: the stop first, the start last.
+        self.assertEqual([one["label"] for one in decision["exits"]], ["stop", "set-tier", "add-worker", "start"])
+        self.assertEqual(decision["advice"], cost_tier.UNTIERED_SET_ADVICE)
+        with self.assertRaises(ContractRefusal) as caught:
+            reserve(self.jobs, stage)
+        from baton_v12 import exits
+        self.assertEqual(set_tier_words(exits.carried(caught.exception)), set_tier_words(decision["exits"]))
+        self.assertIsNone(scheduler.allocation_of(self.jobs, stage["attempt_id"]))
+
+    def test_an_addressed_answer_review_on_an_unmapped_provider_names_its_setter(self):
+        """Review r1 EDGE: an answer addressed to a worker whose provider has no entry at the stage's tier is the same
+        structured refusal, its exits naming that provider's setter."""
+        self.submit([record("implementation", "produce"), record("review", "review", ["implementation"])])
+        self.activate([CLAUDE, CODEX, pool_worker("gemini-r", "review", "gemini")], root="/inst")
+        self.dispatch("implementation")
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/review"))
+        with mock.patch("baton_v12.job_manager.native_handoffs.pending_answer_destination",
+                        lambda store, stage: "baton.gemini-r" if stage["kind"] == "review" else None):
+            decision = admission_impossible(self.jobs, stage)
+            with self.assertRaises(ContractRefusal) as caught:
+                reserve(self.jobs, stage)
+        self.assertIn("no tier map entry serves tier 1 for it", decision["cause"])
+        self.assertEqual(set_tier_words(decision["exits"]), [setter("gemini", 1, "/inst/instance.json")])
+        from baton_v12 import exits
+        self.assertEqual(set_tier_words(exits.carried(caught.exception)), set_tier_words(decision["exits"]))
+
+
+class AFrozenProfileThePoolCannotRun(Store):
+    """09L (Drift 00D): a Run whose frozen profiles hold it off every binding set. When a worker
+    carrying a frozen profile COULD run the stage (its provider lacks only the tier map entry), the decision keeps
+    `pool set-tier` / `pool add-worker`; when NO pool change can admit it (`cost_tier.frozen_never`), it offers neither
+    and carries, as argv exits, the draft candidate, this Run's cancellation and -- when a fresh binding runs it --
+    `job replace-run`."""
+
+    INSTANCE = "/i/instance.json"
+
+    def installed(self):
+        from baton_v12.job_manager import worker_lock
+        return mock.patch.object(worker_lock, "selector_of", lambda store: self.INSTANCE)
+
+    def parse(self, exits):
+        """Every exit is an argv the installed parser takes once its `fill` words are filled."""
+        from baton_v12 import command_line
+        from tests.tools import test_cli_help as cli
+        filled = {"<text>": "why", "<file>": "/tmp/c.diff", "<new-uuid>": "00000000-0000-4000-8000-000000000001"}
+        for one in exits:
+            self.assertEqual(one["command"][0], command_line.COMMAND, one)
+            self.assertEqual(sorted(one.get("fill", [])), sorted(w for w in one["command"] if command_line.placeholder(w)))
+            words = [filled.get(word, word) for word in one["command"][1:]]
+            self.assertEqual(cli.invocation_problems(words, cli.installed_leaves()), [], one)
+
+    def shown(self, acts=None):
+        """What the owner SEES: the decision's status facts and its verbatim actions (`tools.job_observation`), over
+        ACTS' observations (default: nothing observed)."""
+        from baton_v12.job_manager import Unobserved, status
+        from tests.job_manager.fixtures import NOW
+        from tools import job_observation
+        document = status(self.jobs, acts or Unobserved(), observed_at=NOW)
+        row = next(one for one in document["jobs"] if one["job_id"] == "job-a")
+        view = job_observation.job_view(document, row)
+        facts = [fact for phase in view["phases"] for fact in phase["facts"]]
+        return facts, job_observation.decision_actions(row, view["phases"])
+
+    def through(self, stage, *, diverse=None, acts=None):
+        """COPILOT RULE (round 3): THE SAME STRUCTURED EXITS at every point -- the refusal admission really raises
+        (`reserve`), the manager's one report of a refusal (`manager._reason`), the status document's decision
+        (`job status`'s snapshot) and the rendered text (`job_observation`: each exit its own action and fact, a
+        template under its template label). Answers the exits."""
+        import shlex
+        from baton_v12 import command_line, exits as carried
+        from baton_v12.job_manager import manager
+        from tools import job_observation
+        patch = (mock.patch.object(scheduler, "run_diversity", lambda store, job_id: diverse) if diverse
+                 else mock.patch.object(scheduler, "run_diversity", scheduler.run_diversity))
+        with patch, self.installed():
+            with self.assertRaises(ContractRefusal) as caught:
+                reserve(self.jobs, stage)
+            facts, actions = self.shown(acts)
+            from baton_v12.job_manager import Unobserved, status
+            from tests.job_manager.fixtures import NOW
+            document = status(self.jobs, acts or Unobserved(), observed_at=NOW)
+        raised = carried.carried(caught.exception)
+        self.assertTrue(raised)
+        self.assertEqual(manager._reason(caught.exception)["exits"], raised)
+        held = next(one for job in document["jobs"] if job["job_id"] == "job-a" for one in job["stages"]
+                    if one.get("admission_impossible"))["admission_impossible"]
+        self.assertEqual(held["exits"], raised)
+        for one in raised:
+            if one["command"] is None:
+                continue
+            self.assertEqual(one.get("fill", []), command_line.fill_of(one["command"]))
+            line = shlex.join(one["command"])
+            label = command_line.template_label(one["fill"]) if one.get("fill") else job_observation.COMMAND_FACT
+            self.assertIn(label + line, facts)
+            self.assertIn({"command": line, "fill": one["fill"]} if one.get("fill") else {"command": line},
+                          [{key: action[key] for key in ("command", "fill") if key in action} for action in actions
+                           if action.get("verbatim")])
+            if one.get("fill"):
+                self.assertNotIn(job_observation.COMMAND_FACT + line, facts)
+        return raised
+
+    def test_drift_00d_review_admission_keeps_set_tier_when_the_frozen_reviewers_provider_lacks_only_the_tier(self):
+        # The Run bound Claude to produce and Codex (the review's frozen profile) to review; then the activated map
+        # lost Codex. A Claude reviewer of another profile is in the pool: the Run may not take it.
+        self.submit(PAIR_1)
+        self.activate([CLAUDE, CODEX])
+        self.dispatch("implementation")
+        self.activate([CLAUDE, CODEX, dict(pool_worker("claude-r", "review", "claude"), profile_digest=OTHER)],
+                      tier_map={"claude": MAP["claude"]})
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/review"))
+        decision = admission_impossible(self.jobs, stage)
+        self.assertEqual((decision["state"], decision["filter"]), ("DECISION", "cost-tier"))
+        self.assertIn("stage review (Review) runs at tier 1, and no tier map entry serves it for codex, the provider "
+                      "of every review worker this Run may bind (codex-1)", decision["cause"])
+        # A worker carrying the frozen profile CAN run it once Codex maps the tier: the remedy stays.
+        self.assertEqual(decision["fixes"], [scheduler.SET_TIER_FIX, scheduler._add_worker_fix("review"),
+                                             scheduler.CANCEL_FIX])
+        # Owner ruling 2026-12-24: the stack's stop first, then the setter (the map changes only with it stopped).
+        self.assertEqual([one["label"] for one in decision["exits"]][:3], ["stop", "set-tier", "add-worker"])
+        # And it works: the map entry back, the frozen reviewer is admitted.
+        self.activate([CLAUDE, CODEX], tier_map=MAP)
+        reviewed, said = self.dispatch("review")
+        self.assertEqual((reviewed["worker_id"], said["selection"]["provider"]), ("codex-1", "codex"))
+
+    def test_a_tier_2_run_whose_frozen_codex_reviewer_lacks_the_tier_keeps_the_pool_remedies_end_to_end(self):
+        """The possible case through every layer: the Run starts at tier 2, Codex (the review's frozen profile, as
+        Claude's) maps only tier 1, and a Claude reviewer of another profile is in the pool. Mapping Codex at tier 2
+        admits it, so the raised refusal carries the set-tier / add-worker exits, unchanged at every point."""
+        self.submit(PAIR_1)
+        self.activate([CLAUDE, CODEX, dict(pool_worker("claude-r", "review", "claude"), profile_digest=OTHER)],
+                      start_tier=2, root="/i")
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/implementation"))
+        decision = admission_impossible(self.jobs, stage)
+        self.assertEqual(decision["fixes"], [scheduler.SET_TIER_FIX, scheduler._add_worker_fix("implementation"),
+                                             scheduler.CANCEL_FIX])
+        raised = self.through(stage)
+        self.assertEqual([one["label"] for one in raised], ["stop", "set-tier", "add-worker", "start"])
+        self.assertEqual(raised[1]["command"][1:5], ["pool", "set-tier", "codex", "2"])
+        self.assertEqual(raised[1]["command"][-2:], ["--instance", self.INSTANCE])
+        self.activate([CLAUDE, CODEX], tier_map=dict(MAP, codex={"1": ASTRA, "2": ASTRA}), start_tier=2)
+        built, said = self.dispatch("implementation")
+        self.assertEqual(role_assignment(self.jobs, "job-a", "review")["worker_id"], "codex-1")
+
+    def test_the_two_worker_00d_pool_names_the_missing_codex_tier_not_independence(self):
+        """Review r1: the pool-wide diagnosis (one Claude worker cannot both produce and review) never masks the
+        Run's own cause: its bound Codex reviewer has no tier 2 entry."""
+        self.submit(PAIR_1)
+        self.activate([CLAUDE, CODEX])
+        self.dispatch("implementation")
+        self.activate([CLAUDE, CODEX], tier_map={"claude": MAP["claude"]})
+        decision = admission_impossible(self.jobs, planned(self.jobs, self.attempting(self.jobs, "job-a/review")))
+        self.assertIn("no tier map entry serves it for codex", decision["cause"])
+        self.assertNotIn("a review's worker must not be a producer's", decision["cause"])
+
+    def test_no_pool_change_admits_it_so_no_set_tier_or_add_worker_is_offered(self):
+        # Required diversity; every worker carrying the review's frozen profile runs Claude, as the producer does.
+        # The pool's Codex reviewer carries another profile: neither a tier map entry nor another worker helps.
+        self.submit(PAIR_1)
+        self.activate([CLAUDE, pool_worker("claude-2", "review", "claude"),
+                       dict(pool_worker("codex-r", "review", "codex"), profile_digest=OTHER)])
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/implementation"))
+        with mock.patch.object(scheduler, "run_diversity", lambda store, job_id: "required"), self.installed():
+            decision = admission_impossible(self.jobs, stage)
+        self.assertEqual((decision["state"], decision["filter"], decision["fixes"]), ("DECISION", "cost-tier", []))
+        self.assertIn("frozen profiles", decision["cause"])
+        self.assertIn("must run on a provider other than every producer's (required provider diversity)", decision["cause"])
+        self.assertIn("job replace-run keeps these frozen profiles and would hold the same way", decision["advice"])
+        # Nothing produced yet, so no candidate to export; a successor keeps the same profiles, so no replace-run:
+        # the cancellation pinned to this Run, a template naming its <text>.
+        raised = self.through(stage, diverse="required")
+        self.assertEqual([(one["label"], one["command"][1:], one["fill"]) for one in raised],
+                         [("cancel", ["job", "cancel", WORK_A, "--run", "job-a", "--instance", self.INSTANCE, "--reason",
+                                      "<text>"], ["<text>"])])
+        self.assertEqual(raised, decision["exits"])
+        self.parse(raised)
+        self.assertIsNone(scheduler.allocation_of(self.jobs, stage["attempt_id"]))
+        for line in [shlex.join(one["command"]) for one in raised]:
+            self.assertIn(line, decision["message"].replace("`", ""))
+
+    def test_at_review_admission_all_three_exits_reach_the_owner_end_to_end(self):
+        """Review r3 item 10 (owner round 4): the impossible case with ALL THREE exits, real. Two Claude workers bind
+        and production completes; Codex joins as an eligible PRODUCER (its profile is one only implementation froze);
+        the Run requires provider diversity. The review's only frozen-profile workers run Claude, as the bound producer
+        does: no pool change admits it, a candidate exists, and a successor -- Codex producing, Claude reviewing --
+        binds afresh at tier 1. Draft, Run-pinned cancel and replace travel identically through the raised refusal,
+        the manager report, the status document and the rendering."""
+        both = [{"profile_name": "reference", "profile_digest": PROFILE},
+                {"profile_name": "reference", "profile_digest": OTHER}]
+        self.submit(PAIR_1, implementation={"eligible_profiles": both})
+        claude_2 = pool_worker("claude-2", "review", "claude")
+        self.activate([CLAUDE, claude_2], root="/i")
+        self.dispatch("implementation")
+        self.activate([CLAUDE, claude_2, dict(pool_worker("codex-i", "implementation", "codex"), profile_digest=OTHER)],
+                      root="/i")
+        from tests.job_manager.fixtures import FakeOperations
+        acts = FakeOperations()
+        acts.frozen("job-a/implementation", "completed")
+        stage = planned(self.jobs, self.attempting(self.jobs, "job-a/review"))
+        raised = self.through(stage, diverse="required", acts=acts)
+        self.assertEqual([(one["label"], one["command"][1:], one["fill"]) for one in raised], [
+            ("draft", ["job", "candidate", WORK_A, "--instance", self.INSTANCE, "--diff", "<file>", "--draft"],
+             ["<file>"]),
+            ("cancel", ["job", "cancel", WORK_A, "--run", "job-a", "--instance", self.INSTANCE, "--reason", "<text>"],
+             ["<text>"]),
+            ("replace", ["job", "replace-run", WORK_A, "--instance", self.INSTANCE, "--expect-run", "job-a",
+                         "--request-id", "<new-uuid>", "--reason", "<text>", "--tier", "1"], ["<new-uuid>", "<text>"])])
+        with mock.patch.object(scheduler, "run_diversity", lambda store, job_id: "required"), self.installed():
+            decision = admission_impossible(self.jobs, stage)
+        self.assertEqual((decision["filter"], decision["fixes"], decision["exits"]), ("cost-tier", [], raised))
+        self.assertTrue(decision["advice"].startswith("export the candidate as a draft for owner review and a host fix"))
+        self.parse(raised)
+
+    def test_frozen_never_answers_only_when_no_tier_entry_and_no_added_worker_helps(self):
+        claude_2 = pool_worker("claude-2", "review", "claude")
+        workers = [CLAUDE, CODEX, claude_2]
+        only_claude = {"implementation": {"claude-1"}, "review": {"claude-2"}}
+        # A missing tier entry or a shared principal: a pool change helps.
+        self.assertFalse(cost_tier.frozen_never(PAIR, workers, MAP, START, candidates={"review": {"codex-1"}}))
+        self.assertFalse(cost_tier.frozen_never(PAIR_1, [CLAUDE, dict(claude_2, canonical_principal="principal:claude-1")],
+                                                MAP, START, candidates=only_claude))
+        # Required diversity with only Claude carrying either frozen profile: none does.
+        self.assertTrue(cost_tier.frozen_never(PAIR_1, workers, MAP, START, candidates=only_claude, diverse=True))
+        # A slot whose frozen profiles no pool worker with a provider carries is not judged (adding one may help).
+        self.assertFalse(cost_tier.frozen_never(PAIR_1, workers, MAP, START, candidates={"review": set()}, diverse=True))
+        # A bound producer of the reviewer's only provider: no pool change; a successor binds afresh.
+        held = {"implementation": {"claude-1", "codex-i"}, "review": {"claude-2"}}
+        pooled = workers + [pool_worker("codex-i", "implementation", "codex")]
+        self.assertTrue(cost_tier.frozen_never(PAIR_1, pooled, MAP, START, candidates={"review": {"claude-2"}},
+                                               fixed={"implementation": "claude-1"}, diverse=True))
+        self.assertEqual(cost_tier.replace_tiers(PAIR_1, pooled, MAP, candidates=held, diverse=True), [1])
+        with self.installed():
+            exits = cost_tier.never_exits(self.jobs, {"work_id": WORK_A, "job_id": "job-a"},
+                                          {"candidate": True, "replace": [1]})
+        self.assertEqual([one["label"] for one in exits], ["draft", "cancel", "replace"])
+        self.assertEqual(exits[2]["command"][-2:], ["--tier", "1"])
+        self.assertEqual([one["fill"] for one in exits], [["<file>"], ["<text>"], ["<new-uuid>", "<text>"]])
+        self.parse(exits)
+        # The draft is the review-admission exit (end to end in
+        # `test_at_review_admission_all_three_exits_reach_the_owner_end_to_end`). Rendered as a template:
+        from tools import job_observation
+        from baton_v12 import command_line
+        self.assertEqual(job_observation.exit_facts(job_observation.shown_exits(exits))[1],
+                         command_line.template_label(["<file>"]) + shlex.join(exits[0]["command"]))
+        self.assertEqual(exits[0]["command"][1:], ["job", "candidate", WORK_A, "--instance", self.INSTANCE, "--diff",
+                                                   "<file>", "--draft"])
+        # No instance names the store: one exit saying why, no command.
+        self.assertEqual([one["command"] for one in cost_tier.never_exits(
+            self.jobs, {"work_id": WORK_A, "job_id": "job-a"}, {"candidate": False, "replace": []})], [None])
+
+    def test_a_frozen_profile_no_present_worker_carries_is_not_judged_never(self):
+        """Review r1 EDGE: the review froze two profiles; the one Codex carried left with Codex. Re-adding it
+        admits the Run, so the remedy to add a worker stays."""
+        self.submit(PAIR_1, review={"eligible_profiles": [{"profile_name": "reference", "profile_digest": PROFILE},
+                                                          {"profile_name": "reference", "profile_digest": OTHER}]})
+        self.activate([CLAUDE, pool_worker("claude-2", "review", "claude"),
+                       dict(pool_worker("codex-r", "review", "codex"), profile_digest=OTHER)])
+        self.activate([CLAUDE, pool_worker("claude-2", "review", "claude")])
+        with mock.patch.object(scheduler, "run_diversity", lambda store, job_id: "required"):
+            decision = admission_impossible(self.jobs, planned(self.jobs, self.attempting(self.jobs, "job-a/implementation")))
+        self.assertEqual(decision["filter"], "cost-tier")
+        self.assertIn(scheduler.SET_TIER_FIX, decision["fixes"])
+        self.assertTrue([fix for fix in decision["fixes"] if fix.startswith("pool add-worker ")])
 
 
 class TheManagerServesDriftsResearch(stage_cases.StageCase):

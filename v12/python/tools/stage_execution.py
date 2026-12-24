@@ -1520,6 +1520,76 @@ def _bound(deployment, stage):
             deployment.target_for(job_id))
 
 
+def _resume_released(jobs, stage):
+    """Job 05K (review r4 F1): the allowance reserved for a resume that was KEPT is released at its attempt's
+    ending, exactly once, whatever the stage (owner ruling 2026-12-24); `None` for an attempt that reserved
+    nothing. A resume that failed never reaches this: `resume_abandoned` consumes it."""
+    from baton_v12.job_manager import job_control
+    return job_control.reconcile_resume(jobs, stage["attempt_id"], job_control.RESUME_RELEASED)
+
+
+class StageSessions:
+    """Job 05K: THE ONE provider-session resume decision, for a stage composition and for a worker with none (a
+    MANUAL operation, keyed by its frozen stage key: owner ruling 2026-12-24, no special case)."""
+
+    def __init__(self, deployment, *, role):
+        self.deployment = deployment
+        self.role = role
+
+    def resume_document_for(self, stage, delivery, *, home_root=None, excluded=()):
+        """Job 05K: the best-effort resume decision an attempt is delivered
+        beside its task (`provider-resume.json`), journalled under the attempt
+        first; `None` for an attempt with no provider delivery. Owner ruling
+        2026-12-24: EVERY stage is sticky, a review exactly like a producer --
+        eligibility is the stage's own earlier attempt on the same worker
+        (`session_continuity.decide`), never its kind or lane. The source is the
+        immediately preceding episode of THIS stage (a correction, a review's
+        next round, a retry or owner continue), so a replacement Run starts
+        fresh; `home_root` is where its transcript is proved."""
+        from baton_v12.job_manager import episodes
+        from baton_v12.worker_manager import session_continuity
+        if delivery is None:
+            return None
+        earlier = [one["attempt_id"] for one in episodes.episodes_of(self.deployment.jobs, stage["stage_id"])
+                   if one["episode"] < stage["episode"]]
+        # Review r3 F1: a Run whose stage and Job allowances were frozen
+        # before the resume allowance existed keeps them exactly, and so is
+        # never offered a resume its allowance could not also replace.
+        # Design K: nor is an attempt whose line could not be put back at a
+        # reviewed checkpoint if the resume failed (a first writer).
+        from baton_v12.job_manager import job_control
+        jobs, control, attempt_id = self.deployment.jobs, self.deployment.control, stage["attempt_id"]
+        frozen = None if job_control.resume_permitted(jobs, stage["job_id"]) else "allowance frozen before 05K"
+        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
+            frozen = session_continuity.unrestorable(control, attempt_id, self.deployment.generation_of(attempt_id))
+        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
+            # 084T (review r1 C-d): a model change within the stage starts a fresh context.
+            from baton_v12.job_manager import cost_tier
+            frozen = cost_tier.model_change(jobs, attempt_id, earlier)
+        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
+            # Round 9 (review r8 item 4): THE WRITER IS NAMED BEFORE IT DECIDES.
+            # This runs inside the attempt's host preparation window, in the
+            # manager process that holds it. A resume decided here and then
+            # interrupted by that manager's death is ended after the restart
+            # only behind proof that this process is gone
+            # (`resume_interrupted`), so an attempt whose preparing process
+            # cannot be named is never offered a resume.
+            from baton_v12.worker_manager import workspaces
+            process = manager_process()
+            standing = workspaces.standing_preparation(control, attempt_id)
+            if process is None or not standing:
+                frozen = "the preparing manager process could not be recorded"
+            for ordinal, _found in standing if process is not None else ():
+                session_continuity.record_preparer(control, attempt_id, ordinal, process)
+        # Review r4 F1: the Run's allowance for the one fresh successor is
+        # RESERVED before a resume is decided, so the walls already cover the
+        # successor this attempt may need; it is reconciled once at the ending.
+        return session_continuity.document_bytes(session_continuity.decide(
+            control, delivery=delivery, phase=self.role, names=earlier,
+            home_root=home_root, excluded=excluded, frozen=frozen,
+            reserve=lambda: job_control.reserve_resume(jobs, stage["job_id"], stage["stage_id"], attempt_id)))
+
+
 class StageComposition:
     """One role's MOUNT and ENDING, over the accepted stage drivers.
 
@@ -1643,55 +1713,9 @@ class StageComposition:
             episode=stage["episode"])
 
     def resume_document_for(self, stage, delivery, *, home_root=None, excluded=()):
-        """Job 05K: the best-effort resume decision an implementation or
-        design attempt is delivered beside its task (`provider-resume.json`),
-        journalled under the attempt first; `None` for every other role.
-        A review is always fresh. The source is the immediately preceding
-        episode of this stage (a correction, retry or owner continue), so a
-        replacement Run starts fresh; `home_root` is where its transcript is
-        proved."""
-        from baton_v12.job_manager import episodes
-        from baton_v12.worker_manager import session_continuity
-        if self.role not in session_continuity.ROLES or delivery is None:
-            return None
-        earlier = [one["attempt_id"] for one in episodes.episodes_of(self.deployment.jobs, stage["stage_id"])
-                   if one["episode"] < stage["episode"]]
-        # Review r3 F1: a Run whose stage and Job allowances were frozen
-        # before the resume allowance existed keeps them exactly, and so is
-        # never offered a resume its allowance could not also replace.
-        # Design K: nor is an attempt whose line could not be put back at a
-        # reviewed checkpoint if the resume failed (a first writer).
-        from baton_v12.job_manager import job_control
-        jobs, control, attempt_id = self.deployment.jobs, self.deployment.control, stage["attempt_id"]
-        frozen = None if job_control.resume_permitted(jobs, stage["job_id"]) else "allowance frozen before 05K"
-        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
-            frozen = session_continuity.unrestorable(control, attempt_id, self.deployment.generation_of(attempt_id))
-        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
-            # 084T (review r1 C-d): a model change within the stage starts a fresh context.
-            from baton_v12.job_manager import cost_tier
-            frozen = cost_tier.model_change(jobs, attempt_id, earlier)
-        if frozen is None and session_continuity.decision_of(control, attempt_id) is None:
-            # Round 9 (review r8 item 4): THE WRITER IS NAMED BEFORE IT DECIDES.
-            # This runs inside the attempt's host preparation window, in the
-            # manager process that holds it. A resume decided here and then
-            # interrupted by that manager's death is ended after the restart
-            # only behind proof that this process is gone
-            # (`resume_interrupted`), so an attempt whose preparing process
-            # cannot be named is never offered a resume.
-            from baton_v12.worker_manager import workspaces
-            process = manager_process()
-            standing = workspaces.standing_preparation(control, attempt_id)
-            if process is None or not standing:
-                frozen = "the preparing manager process could not be recorded"
-            for ordinal, _found in standing if process is not None else ():
-                session_continuity.record_preparer(control, attempt_id, ordinal, process)
-        # Review r4 F1: the Run's allowance for the one fresh successor is
-        # RESERVED before a resume is decided, so the walls already cover the
-        # successor this attempt may need; it is reconciled once at the ending.
-        return session_continuity.document_bytes(session_continuity.decide(
-            control, delivery=delivery, phase=self.role, names=earlier,
-            home_root=home_root, excluded=excluded, frozen=frozen,
-            reserve=lambda: job_control.reserve_resume(jobs, stage["job_id"], stage["stage_id"], attempt_id)))
+        """Job 05K: this stage's resume decision (`StageSessions`)."""
+        return StageSessions(self.deployment, role=self.role).resume_document_for(
+            stage, delivery, home_root=home_root, excluded=excluded)
 
     def resume_interrupted(self, worker, stage):
         """Round 9 (review r8 item 4; owner ruling 2026-12-16, split): END
@@ -1733,9 +1757,9 @@ class StageComposition:
         `resume-discarded` and the Run's reservation consumed. A cut
         anywhere re-enters here from the abandonment record.
 
-        Answers the ending; the caller reports it and starts nothing."""
-        if self.role not in ("implementation", "design"):
-            return None
+        Answers the ending; the caller reports it and starts nothing. Any
+        stage's (owner ruling 2026-12-24); a review's never-started settlement
+        has no line to return."""
         from baton_v12.job_manager import episodes, job_control
         from baton_v12.worker_manager import session_continuity, workspaces
         deployment = self.deployment
@@ -1874,9 +1898,12 @@ class StageComposition:
         the registered ending stays owed and the next tick asks again; the
         episode is not ended and no successor is opened over a line that is
         not proved restored.
+
+        A REVIEW (owner ruling 2026-12-24: it resumes like any stage) writes no
+        line, so step 2 is not owed: its read-only mount of the frozen
+        checkpoint is unchanged, and its one fresh successor reviews the same
+        checkpoint (`session_continuity.reads_only`).
         """
-        if self.role not in ("implementation", "design"):
-            return None
         from baton_v12.job_manager import episodes, job_control
         from baton_v12.worker_manager import session_continuity
         deployment = self.deployment
@@ -1885,23 +1912,29 @@ class StageComposition:
         if held is None:
             return None
         generation = assignment["generation"]
-        restored = review_cycles.abandoned_correction_of(control, attempt_id=attempt_id, generation=generation)
-        if restored is None:
+        reads_only = session_continuity.reads_only(control, attempt_id, generation)
+        restored = None if reads_only else review_cycles.abandoned_correction_of(control, attempt_id=attempt_id, generation=generation)
+        if reads_only or restored is None:
             try:
                 worker.abandon_attempt(attempt_id=attempt_id, reason=held["declaration"], stage=stage)
-                restored = self._line_restored(attempt_id, generation)
+                if reads_only:
+                    review_cycles.end_discarded_review(control, attempt_id=attempt_id)
+                else:
+                    restored = self._line_restored(attempt_id, generation)
             except (ContractRefusal, checkpoint_profiles.ProfileRefusal, OSError) as refused:
                 # A profile's own refusal (the reset or its validation failed)
                 # is a condition of this recovery like the manager's are: the
                 # same sentence, the same retry, the same exit. Batch D (06O x
                 # 05K): so is a file-system fault of 06O's capture of the
                 # discarded turn inside `abandon_attempt` (an unreadable
-                # leftover), which is retried until it can be read.
+                # leftover), which is retried until it can be read. A review's
+                # ending (no line to restore) is held the same way.
                 contract = isinstance(refused, ContractRefusal)
                 from baton_v12.job_manager import account_pause, worker_lock
                 leave = account_identities.cancel_exit(
                     deployment.jobs, worker_lock.selector_of(deployment.jobs), job_id=stage["job_id"], attempt_id=attempt_id,
-                    worker_id=None, reason="the line of a discarded resume could not be restored")
+                    worker_id=None, reason="the discarded resume of a review could not be ended" if reads_only
+                    else "the line of a discarded resume could not be restored")
                 # The exits travel STRUCTURED (status and the TUI print each
                 # command verbatim); the sentence below only repeats them.
                 # rc.11 batch D review (CORNER-LATER): it hands the SAME exits
@@ -1912,18 +1945,21 @@ class StageComposition:
                 # themselves are never shortened.
                 exits = _resume_exits(leave)
                 session_continuity.hold_restore(control, attempt_id, exits)
+                pending = (f"review attempt {attempt_id!r} is not yet ended" if reads_only else
+                           f"attempt {attempt_id!r} is not yet ended and its line is not yet restored")
                 raise ContractRefusal(
                     refused.category if contract else "refused", refused.code if contract else "precondition",
-                    f"{held['declaration']}: attempt {attempt_id!r} is not yet ended and its line is not "
-                    f"yet restored, so no fresh attempt is started ({_held_cause(refused)}). "
+                    f"{held['declaration']}: {pending}, so no fresh attempt is started ({_held_cause(refused)}). "
                     f"Nothing to run: the manager retries this on every tick. To stop instead, "
-                    + (account_pause.leave_said(leave) if leave.get("cancel") else self.correction_exit_for(stage)),
+                    + (account_pause.leave_said(leave) if reads_only or leave.get("cancel") else self.correction_exit_for(stage)),
                     durable=contract and refused.durable, exits=exits) from None
         ended = episodes.discard_resumed(deployment.jobs, control, stage_id=stage["stage_id"], attempt_id=attempt_id)
         job_control.reconcile_resume(deployment.jobs, attempt_id, job_control.RESUME_CONSUMED)
-        return {"attempt_id": attempt_id, "outcome": review_driver.RESUME_DISCARDED,
-                "resume_discarded": held["reason"], "restored": restored["operation_id"],
-                "checkpoint_id": restored["checkpoint_id"], "episode": ended["episode"]}
+        answer = {"attempt_id": attempt_id, "outcome": review_driver.RESUME_DISCARDED,
+                  "resume_discarded": held["reason"], "episode": ended["episode"]}
+        if restored is not None:
+            answer.update(restored=restored["operation_id"], checkpoint_id=restored["checkpoint_id"])
+        return answer
 
     def _line_restored(self, attempt_id, generation):
         """The abandoned correction's completed restore, performed by its
@@ -2094,10 +2130,16 @@ class StageComposition:
         # every later recomposition of the same delivery -- the restart's proof, the preparation record -- answers
         # exactly that document rather than composing a second one.
         control = getattr(deployment, "control", None)
-        journalled = (native_handoffs.delivered_of(control, stage["attempt_id"])
-                      if control is not None and stage.get("attempt_id") is not None else None)
-        if journalled is not None:
-            return native_handoffs.context_bytes(journalled)
+        # JOURNALLED UNDER THE ATTEMPT (review 2026-11-20T19-39-15Z R3) by the one delivery journal
+        # (`native_handoffs.journalled_context`, the MANUAL research operation's too): what this attempt was told is
+        # the host's durable fact about it, and the answer commit binds the reviewer's reply to THIS record.
+        return native_handoffs.journalled_context(control, stage.get("attempt_id"), lambda: self._assignment_document(
+            stage, jobs=jobs, control=control, job_id=job_id, outputs=outputs))
+
+    def _assignment_document(self, stage, *, jobs, control, job_id, outputs):
+        """The assignment context `handoff_document_for` journals and publishes (composed only when none is
+        journalled), or None."""
+        deployment = self.deployment
         # 084B3: THE ASSIGNMENT CONTEXT, ON EVERY ATTEMPT OF A TEMPLATE STAGE: the native handoff context (for a
         # handoff-capable Job) carrying the attempt's `stage` member -- the stage, the outputs it writes, the
         # selection it runs and whether its checkpoint delivers. The task and the Job input identity are unchanged.
@@ -2114,17 +2156,47 @@ class StageComposition:
             if document is None:
                 document = {"schema": native_handoffs.CONTEXT_SCHEMA, "role": self.role, "job_id": job_id}
             document['design_approval'] = approval['receipt']
-        if document is not None:
-            # JOURNALLED UNDER THE ATTEMPT (review 2026-11-20T19-39-15Z R3):
-            # what this attempt was told is the host's durable fact about it,
-            # written here where the document is composed and replayed by
-            # every later recomposition of the same delivery. The answer
-            # commit binds the reviewer's reply to THIS record, and the
-            # ending dispatches on it rather than on a recomposition.
-            native_handoffs.record_delivery(
-                control, attempt_id=stage["attempt_id"],
-                document=document)
-        return native_handoffs.context_bytes(document)
+        if self.role in ("implementation", "design", "review"):
+            # 092 M3 (plan 3.1): THE JOB'S WHOLE MAIL CONVERSATION, on every attempt, in this frozen journalled
+            # context -- independent of the inbox page, so an owner Start or a crowded inbox cannot displace it. The
+            # worker places it inline in its prompt (`provider_policy.conversation.placed`); a long prompt travels on
+            # stdin. 09S: THE BOUND IS THE WORKER'S, on the complete prompt it assembles (`conversation.over_bound`), and
+            # the host holds the Run when the worker refuses (`mail_refusal`). The host's one pre-check refuses only
+            # what the worker would: a conversation whose rendering alone is over the bound (`hold_unlaunchable`).
+            from baton_v12.job_manager import mail_delivery
+            member = mail_delivery.conversation(jobs, deployment.authority, job_id)
+            if member is not None:
+                if document is None:
+                    document = {"schema": native_handoffs.CONTEXT_SCHEMA, "role": self.role, "job_id": job_id}
+                document["conversation"] = member
+                mail_delivery.hold_unlaunchable(jobs, member, job_id=job_id, stage_id=stage["stage_id"],
+                                                attempt_id=stage["attempt_id"])
+        return document
+
+    def mail_refusal(self, stage, observed):
+        """09S (copilot ruling 2026-12-23): THE WORKER REFUSED THIS LAUNCH OVER THE MAIL BOUND, so the Run is held.
+
+        The worker measures the complete prompt it assembles and, over `conversation.MAX_PROMPT_BYTES`, faults its
+        work operation before any provider starts with the structured refusal: reason code
+        `fault_detail.MAIL_PROMPT` and `conversation.too_long`'s sentence. OBSERVED is this attempt's exchange
+        observation; when it carries that refusal on an attempt whose journalled context delivered a conversation,
+        the launch hold is journalled (`mail_delivery.held_launch`, replayed on every later look) and the status
+        projection shows the existing DECISION with its exits. Anything else answers None and records nothing."""
+        from baton_v12 import fault_detail
+        from baton_v12.job_manager import mail_delivery
+        from baton_v12.provider_policy import conversation
+        detail = (observed or {}).get("fault_detail")
+        if (self.role not in ("implementation", "design", "review") or (observed or {}).get("state") != "faulted"
+                or type(detail) is not dict or detail.get("reason_code") != fault_detail.MAIL_PROMPT
+                or not fault_detail.valid_detail(detail, stage["attempt_id"])):
+            return None
+        delivered = native_handoffs.delivered_of(self.deployment.control, stage["attempt_id"])
+        member = None if delivered is None else delivered.get("conversation")
+        if member is None:
+            return None
+        return mail_delivery.held_launch(self.deployment.jobs, member, conversation.too_long_bytes(detail["detail"]),
+                                         job_id=stage["job_id"], stage_id=stage["stage_id"],
+                                         attempt_id=stage["attempt_id"])
 
     def prepare_context(self, worker, stage):
         from baton_v12.worker_manager import provider_context, context_delivery
@@ -2616,7 +2688,9 @@ class StageComposition:
             #
             # DECIDED BEFORE THE FREEZE, deliberately: the ending is what
             # freezes the result, so the dispatch cannot wait for one.
-            answered = review_driver.end_response_from_result(
+            # Owner ruling 2026-12-24: a review resumes like any stage, so its ending, too, stops at a proved
+            # resume's attribution judgement with the owner's exits (`resume_unjudged`).
+            answered = self.naming_unjudged(stage, lambda: review_driver.end_response_from_result(
                 deployment.control, worker.port, context["adapter"],
                 attachment_id=prepared["attachment_id"],
                 disposition=context["disposition"],
@@ -2630,7 +2704,7 @@ class StageComposition:
                 # Authority decides, not this composition.
                 handoff=deployment.handoff_for(assignment["participant"],
                                                job_id),
-                govern=tokens.workspace_governance())
+                govern=tokens.workspace_governance()))
         else:
             # THE VERDICT IS THE REVIEWER'S AND IS READ OUT OF ITS OWN FROZEN
             # RESULT. W110772's accepted channel, and the reason this replaced
@@ -2641,8 +2715,15 @@ class StageComposition:
             # worse.
             # 06R: an accepted verdict's Reviewed-by note names this reviewer
             # from Baton's records (FILE-7).
+            # 092 M3 (plan 3.3): THE VERDICT BOUNDARY, DECIDED ONCE, THE MOMENT THE VERDICT HAS COMMITTED and before
+            # the ending's cleanup (`on_verdict`): the Job's mail recorded before the acceptance is what this Run must
+            # have handled; mail recorded after it goes to the Job's next Run. A replayed ending keeps the first
+            # boundary (`mail_delivery.at_verdict`).
+            from baton_v12.job_manager import mail_delivery
+            boundary = (None if job_id is None else
+                        lambda: mail_delivery.at_verdict(deployment.jobs, deployment.authority, job_id, attempt_id))
             with checkpoint_profiles.attributed(turn_attribution(worker.given, assignment, stage, self.deployment.control)):
-                answered = review_driver.end_review_from_result(
+                answered = self.naming_unjudged(stage, lambda: review_driver.end_review_from_result(
                     deployment.control, worker.port, context["adapter"],
                     attachment_id=prepared["attachment_id"],
                     disposition=context["disposition"],
@@ -2655,32 +2736,14 @@ class StageComposition:
                     reviewer_verification=self.reviewer_verification_for(stage),
                     # W275774: and the reviewer's own governed workspace, for the same
                     # reason the producer's is returned above.
-                    govern=tokens.workspace_governance())
-        if answered.get("uncertainty") is not None:
-            from baton_v12.job_manager import review_uncertainty
-            routing = deployment.authority.native_routing()
-            # 02K: THE ITEM IS ADDRESSED TO THE DECISION RECIPIENT, NOT TO THE
-            # ROUTING REVIEWER. 02J's rule is that a message runs as, and goes
-            # to, the participant it is addressed to; an uncertainty item is
-            # addressed to `decision_recipient` and `review_uncertainty.deliver`
-            # uses no reviewer session at all. Requiring the final reviewer to
-            # be `routing["reviewer"]` held every uncertainty from a pooled
-            # reviewer that was not the one configured to answer questions.
-            # What still holds, and says so: no routing configured, or a
-            # recipient who is the reviewer itself (not an independent owner).
-            if routing is None:
-                return dict(answered, owner_item=None,
-                            held_refusal={"category": "policy", "code": "routing"},
-                            held_reason="review uncertainty requires configured native decision routing; none is configured")
-            if routing["decision_recipient"] == assignment["participant"]:
-                return dict(answered, owner_item=None,
-                            held_refusal={"category": "policy", "code": "routing"},
-                            held_reason=f"review uncertainty is delivered to the configured decision recipient {routing['decision_recipient']!r}, which is this reviewer itself; an owner decision needs a distinct recipient")
-            item = review_uncertainty.deliver(deployment.jobs, deployment.control,
-                stage=stage, attachment_id=prepared["attachment_id"],
-                destination=routing["decision_recipient"],
-                recovery_digest=(None if self.recovery_document_for(stage) is None else json.loads(self.recovery_document_for(stage))["handoff_digest"]))
-            answered = dict(answered, owner_item=item)
+                    govern=tokens.workspace_governance(), on_verdict=boundary,
+                    # 09V: an explicit uncertainty is delivered to its owner inside the ending, which then
+                    # fences, cleans up and settles it exactly as it does a verdict (`_finished`).
+                    on_uncertain=lambda held: self._uncertainty_delivered(stage, assignment, prepared)))
+        if answered.get("outcome") == review_driver.RESUME_DISCARDED:
+            # Owner ruling 2026-12-24: a review's failed resume stopped its ending before anything of its answer was
+            # recorded, exactly as an implementation's does; `resume_abandoned` ends it and owes one fresh successor.
+            return self.resume_abandoned(worker, stage, assignment)
         from baton_v12.worker_manager import provider_context, context_delivery
         binding = provider_context.context_invocation_of(deployment.control, attempt_id)
         if self.role in ("implementation", "design") and (worker.given.get("provider_context") is not None or binding is not None):
@@ -2846,6 +2909,36 @@ class StageComposition:
             issue=True)
         return answered
 
+    def _uncertainty_delivered(self, stage, assignment, prepared):
+        """09V: a review's explicit uncertainty delivered to its owner (`review_uncertainty.deliver`), asked from
+        inside the review ending (`review_driver._ended_review`'s `on_uncertain`): `{"owner_item": item}`, or the hold
+        that delivers nothing, which the ending returns as it is."""
+        from baton_v12.job_manager import review_uncertainty
+        deployment = self.deployment
+        routing = deployment.authority.native_routing()
+        # 02K: THE ITEM IS ADDRESSED TO THE DECISION RECIPIENT, NOT TO THE
+        # ROUTING REVIEWER. 02J's rule is that a message runs as, and goes
+        # to, the participant it is addressed to; an uncertainty item is
+        # addressed to `decision_recipient` and `review_uncertainty.deliver`
+        # uses no reviewer session at all. Requiring the final reviewer to
+        # be `routing["reviewer"]` held every uncertainty from a pooled
+        # reviewer that was not the one configured to answer questions.
+        # What still holds, and says so: no routing configured, or a
+        # recipient who is the reviewer itself (not an independent owner).
+        if routing is None:
+            return dict(owner_item=None,
+                        held_refusal={"category": "policy", "code": "routing"},
+                        held_reason="review uncertainty requires configured native decision routing; none is configured")
+        if routing["decision_recipient"] == assignment["participant"]:
+            return dict(owner_item=None,
+                        held_refusal={"category": "policy", "code": "routing"},
+                        held_reason=f"review uncertainty is delivered to the configured decision recipient {routing['decision_recipient']!r}, which is this reviewer itself; an owner decision needs a distinct recipient")
+        item = review_uncertainty.deliver(deployment.jobs, deployment.control,
+            stage=stage, attachment_id=prepared["attachment_id"],
+            destination=routing["decision_recipient"],
+            recovery_digest=(None if self.recovery_document_for(stage) is None else json.loads(self.recovery_document_for(stage))["handoff_digest"]))
+        return {"owner_item": item}
+
     def _finished(self, worker, stage, assignment, answered):
         """Everything after the driver, in the order the fence requires.
 
@@ -2937,12 +3030,7 @@ class StageComposition:
                     f"receipt for it; an ending is acknowledged after its "
                     f"gate is discharged, not instead of it",
                     category="refused", code="precondition")
-        if self.role in ("implementation", "design"):
-            # Job 05K (review r4 F1): the allowance reserved for a resume
-            # that was KEPT is released here, exactly once. A resume that
-            # failed never reaches this line: `resume_abandoned` consumes it.
-            from baton_v12.job_manager import job_control
-            job_control.reconcile_resume(self.deployment.jobs, stage["attempt_id"], job_control.RESUME_RELEASED)
+        _resume_released(self.deployment.jobs, stage)
         ending.settle_ending(self.deployment.jobs, stage,
                              assignment=assignment,
                              evidence=self._evidence(answered, routed,
@@ -3101,7 +3189,7 @@ class StageComposition:
                 return worker._given_for(stage)["review_route"]
         elif answered.get("outcome") not in (
                 "correction", native_handoffs.ANSWERED_OUTCOME,
-                native_handoffs.ESCALATED_OUTCOME):
+                native_handoffs.ESCALATED_OUTCOME, review_driver.UNCERTAIN_OUTCOME):
             return worker._given_for(stage)["review_route"]
         checkpoint = review_cycles.checkpoint_of(control, answered["checkpoint_id"])
         writer = review_cycles.writer_of(control, checkpoint["writer_id"])
@@ -3132,7 +3220,8 @@ class StageComposition:
         for record, member in (("checkpoint", "fence"),
                                ("released", "fence"),
                                ("verdict_record", "review_fence"),
-                               ("response_record", "response_fence")):
+                               ("response_record", "response_fence"),
+                               ("uncertainty_record", "fence")):
             fence = (answered.get(record) or {}).get(member) or {}
             intent = fence.get("intent") or {}
             held = intent.get("authority_operation_id")
@@ -3197,7 +3286,8 @@ class StageComposition:
         for record, member in (("checkpoint", "fence"),
                                ("released", "fence"),
                                ("verdict_record", "review_fence"),
-                               ("response_record", "response_fence")):
+                               ("response_record", "response_fence"),
+                               ("uncertainty_record", "fence")):
             fence = (answered.get(record) or {}).get(member) or {}
             gate = (fence.get("fenced") or {}).get("gate")
             if gate:
@@ -7985,6 +8075,7 @@ class StageExecution:
         if intake.owner_start_cleanup_of(control, attempt_id=attempt) is None:
             self.settle_ended_attempt(stage=stage)
         review_cycles.end_retained_review(control, attempt_id=attempt)
+        _resume_released(jobs, stage)
         return ending.settle_ending(jobs, stage, assignment=intent["assignment"], evidence=evidence)
 
     # -- handles -------------------------------------------------------------
@@ -10394,7 +10485,7 @@ def provider_separation(workers):
         return SEPARATION_CLASS  # Legacy, with its recorded identity unchanged.
     if len({one["provider"] for one in selections}) > 1:
         return "provider-diverse"
-    if len({one["requested_model"] for one in selections}) > 1:
+    if len({one.get("requested_model") for one in selections}) > 1:  # 09Y: a model-free worker names none
         return "same-provider/different-model"
     return "same-provider/same-model-fresh-context"
 
@@ -10408,16 +10499,21 @@ def assignment_selection(jobs, attempt_id, given):
             or ((given or {}).get("provider_contract") or {}).get("selection"))
 
 
+def worker_accounts(deployment):
+    """THE ONE READING of the accounts a worker delivers: its credential-source references, sorted (`worker_identity`;
+    09Y: `pool check`'s worker line)."""
+    return sorted({str(slot.get("reference")) for slot in ((deployment or {}).get("credential_profile") or {}).values()
+                   if type(slot) is dict and slot.get("reference")})
+
+
 def worker_identity(worker, catalog=None, destination=None):
     """05C (SCH-3b): vendor, family and model from the catalog for the worker's
     selected model; account is its credential-source reference(s)."""
     from baton_v12.job_manager import model_catalog
     deployment = worker["deployment"]
     selection = deployment["provider_contract"]["selection"]
-    references = sorted({str(slot.get("reference")) for slot in (deployment.get("credential_profile") or {}).values()
-                         if type(slot) is dict and slot.get("reference")})
     return model_catalog.identity(selection.get("provider"), selection.get("requested_model"),
-                                  ",".join(references) or None, worker["worker_id"], catalog,
+                                  ",".join(worker_accounts(deployment)) or None, worker["worker_id"], catalog,
                                   level=selection.get("reasoning_level"))
 
 
@@ -10455,7 +10551,7 @@ def turn_attribution(given, assignment, stage, control=None):
     from baton_v12.provider_policy import attribution
     from baton_v12.worker_manager import model_attribution
     attempt_id = (stage or {}).get("attempt_id")
-    assigned = (native_handoffs.delivered_stage(control, attempt_id)
+    assigned = (native_handoffs.delivered_selection(control, attempt_id)
                 if control is not None and attempt_id is not None else None)
     return model_attribution.turn_attribution(
         attribution.assigned_selection(((given or {}).get("provider_contract") or {}).get("selection"), assigned),
@@ -10865,6 +10961,7 @@ def operations_from(document, job_store, control_store, *, engine_run=None,
                     lifetime_policy=lifetime_policy,
                     job_task=single_worker.job_task_reader(job_store), worker_id=one["worker_id"],
                     works=_works_served(given, one),
+                    sessions=StageSessions(deployment, role=one["role"]) if one["role"] == "research" else None,
                     stage=(None if one["role"] == "research" else
                            StageWorkerComposition(deployment, worker_id=one["worker_id"], given=one["deployment"],
                                                   role=one["role"])

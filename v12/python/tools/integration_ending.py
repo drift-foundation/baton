@@ -28,7 +28,7 @@ def _settled(argv, *, verb, ending, help_attempt, clock, stream, description=Non
     parser.add_argument('--attempt', required=True, help=help_attempt)
     command_errors.request_id(parser, dest='operation')
     args = parser.parse_args(argv)
-    selector = instance.selector_path(args.instance) if args.instance else instance.own_selector()
+    selector = instance.selector_path(instance.given(args.instance))
     selected = instance.read(selector)
     clock = clock or _utc_clock()
     with JobStore.open_readonly(selected['job_store'], authority_uuid=selected['authority_uuid'], incarnation='integration-ending-reader', clock=clock) as jobs:

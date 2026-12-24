@@ -1274,9 +1274,17 @@ def assignment_stage(store, *, job_id, stage_key, outputs, selection=None):
     return assignment.check_stage({"key": record["key"], "name": record["name"], "role": record["role"],
                                    "kind": record["kind"],
             "instructions": record.get("instructions"), "produces": stage_roles.stage_outputs(record, outputs),
-            "tier": selection.get("tier", record.get("tier")), "provider": selection.get("provider"),
+            **selection_member(selection, record.get("tier")), "checkpoint": checkpoint})
+
+
+def selection_member(selection, tier=None):
+    """THE ONE PROJECTION of the selection an assignment runs into the members its context delivers (a template
+    stage's `stage` member and, 09Y, the MANUAL research operation's `operation` member): its tier (TIER when the
+    selection names none), provider, model, level and reported identity."""
+    selection = selection or {}
+    return {"tier": selection.get("tier", tier), "provider": selection.get("provider"),
             "model": selection.get("requested_model"), "level": selection.get("reasoning_level"),
-            "reported_identity": selection.get("reported_identity"), "checkpoint": checkpoint})
+            "reported_identity": selection.get("reported_identity")}
 
 
 def assignment_context(store, custody, authority, *, role, job_id, stage_id, stage_key, episode, outputs,
@@ -1288,27 +1296,62 @@ def assignment_context(store, custody, authority, *, role, job_id, stage_id, sta
     held = delivered_context(store, custody, authority, role=role, job_id=job_id, stage_id=stage_id,
                              episode=episode)
     member = assignment_stage(store, job_id=job_id, stage_key=stage_key, outputs=outputs, selection=selection)
+    name = "stage"
+    if member is None:
+        member, name = assignment_operation(store, job_id=job_id, stage_key=stage_key, selection=selection), "operation"
     if member is None:
         return held
     if held is None:
         held = {"schema": CONTEXT_SCHEMA, "role": role, "job_id": job_id}
-    held["stage"] = member
+    held[name] = member
     return held
 
 
-def delivered_stage(control, attempt_id):
-    """The `stage` member this attempt was delivered, read from its journalled delivery (`delivered_of`), or `None`
-    for an attempt delivered none. Every reader of what an assignment ran (attribution, commit trailers) asks this,
-    never a recomposition."""
+def assignment_operation(store, *, job_id, stage_key, selection=None):
+    """09Y (owner ruling 2026-12-24): THE `operation` MEMBER the MANUAL research operation's attempt is delivered --
+    the tier map's selection its reservation journalled (`cost_tier.journal_mapped`), as `assignment_stage` delivers
+    a stage's -- or `None`: any other key, or no tier map selection applied (the worker runs its own)."""
+    from . import stage_roles
+    from .scheduler import stage_record
+    if not stage_roles.is_research_operation(stage_key, stage_record(store, {"job_id": job_id, "kind": stage_key})):
+        return None
+    if type(selection) is not dict or "tier" not in selection:  # the worker's own composed selection names no tier
+        return None
+    return assignment.check_operation(selection_member(selection))
+
+
+def delivered_stage(control, attempt_id, name="stage"):
+    """The `stage` member this attempt was delivered (NAME `operation`: its operation member), read from its
+    journalled delivery (`delivered_of`), or `None` for an attempt delivered none, held to its shared checker."""
     delivered = delivered_of(control, attempt_id)
-    held = None if delivered is None else delivered.get("stage")
+    held = None if delivered is None else delivered.get(name)
     if held is not None:
         try:
-            assignment.check_stage(held)
+            (assignment.check_stage if name == "stage" else assignment.check_operation)(held)
         except ValueError as refused:
-            _refuse(f"the journalled delivery of attempt {name_value(attempt_id)} carries a stage member this build "
+            _refuse(f"the journalled delivery of attempt {name_value(attempt_id)} carries a {name} member this build "
                     f"does not read: {refused}", category="integrity", code="schema")
     return held
+
+
+def delivered_selection(control, attempt_id):
+    """WHAT ONE ASSIGNMENT RAN, as its journalled delivery names it: the `stage` member, else (09Y, the MANUAL
+    research operation) the `operation` member -- each carries the one `selection_member` projection. Every reader
+    of what an assignment ran (attribution, commit trailers) asks this, never a recomposition."""
+    return delivered_stage(control, attempt_id) or delivered_stage(control, attempt_id, "operation")
+
+
+def journalled_context(control, attempt_id, compose):
+    """THE ONE DELIVERY JOURNAL of an assignment context (a template stage's and the MANUAL research operation's
+    alike): a replay answers the journalled bytes; else COMPOSE's document is journalled under the attempt
+    (`record_delivery`) and its bytes answered. `None` when nothing is delivered."""
+    journalled = delivered_of(control, attempt_id) if control is not None and attempt_id is not None else None
+    if journalled is not None:
+        return context_bytes(journalled)
+    document = compose()
+    if document is not None and control is not None:
+        record_delivery(control, attempt_id=attempt_id, document=document)
+    return context_bytes(document)
 
 
 def retained_continuation(result, receipt, classified):

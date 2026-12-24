@@ -80,8 +80,13 @@ class TheRetainedCapturesAreWhatTheyClaim(unittest.TestCase):
             self.assertNotIn("persistent", model_catalog.capability("codex", model)["values"])
         # 084T: and no release tier places any pair at all (the instance's tier map names each tier's model@level).
         self.assertFalse([one for one in model_catalog.load()["models"] if "tier" in one])
-        # The decided rule (owner 2026-12-18, 06D) is stated as a rule, with no default level.
-        self.assertIn("Every provider worker names both its model and its reasoning level", said)
+        # The decided rule is stated as a rule, with no default level: the tier map, not the worker, names both
+        # (owner rulings 2026-12-20/21 and 2026-12-24 superseding 2026-12-18's worker-named model and level).
+        self.assertIn("Every assignment runs a model at a reasoning level, both from the instance's tier map", said)
+        self.assertIn("A worker names no model and no level: the tier map (`pool set-tier`) names the model@level each "
+                      "assignment runs", said)
+        self.assertIn("There is no default.", said)
+        self.assertNotIn("Every provider worker names both its model and its reasoning level", said)
         self.assertIn("Baton passes any of them, and no release tier places `persistent`", said)
         self.assertNotIn("default for Astra", said)
         self.assertNotIn("open owner decision", said)

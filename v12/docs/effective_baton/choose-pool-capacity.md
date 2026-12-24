@@ -8,12 +8,11 @@ When adding capacity, add workers per account. A Job keeps the worker that holds
 baton-v12-stack pool check --instance I
 ```
 
-Add a worker with the instance stopped (a serving instance refuses, naming the stop command), naming its account, model, reasoning level, reported identity and the job template it serves (its `--role` is recorded and restricts nothing); `--request-id K` is a fresh UUID:
+Add a worker with the instance stopped (a serving instance refuses, naming the stop command), naming its account and the job template it serves (never a model: the tier map below names the `model@level` each assignment runs) (its `--role` is recorded and restricts nothing); `--request-id K` is a fresh UUID:
 
 ```sh
 baton-v12-stack pool add-worker codex-team-review-2 --instance I --request-id K \
-  --role review --account codex-team --model gpt-6.3-astra --reasoning-level medium \
-  --reported-identity gpt-6.3-astra --template implementation-review/4
+  --role review --account codex-team --template implementation-review/4
 ```
 
 Each worker's CPU and memory caps are its own: 2 CPUs and 4 GiB unless `pool add-worker` names `--cpus N --memory SIZE`, and `pool set-resources W --cpus N --memory SIZE --instance I` changes them on a stopped instance. Size them against the host, and remember that memory is usually the tighter limit: the caps of the workers that may run at once should fit in the host's RAM with room left for the host. A worker's caps are a ceiling: a phase uses more than 2 CPUs and 4 GiB only when its template stage asks for it (`resource_limits`), and in this release no template a Job can be created from does, so raised caps do not yet speed up a Run. `pool check` prints each worker's caps:

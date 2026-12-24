@@ -17,7 +17,7 @@ from unittest import mock
 from baton_v12.job_manager import templates
 from tests.manager import disk_roots
 from tests.tools.test_creation_ports import entry, stand_in_pool
-from tools import creation_ports, instance, stack_command
+from tools import creation_ports, instance, stack_command, template_command
 
 WRITES = {"produce": [{"output": "proposal", "max_bytes": 104857600}, {"output": "handoff"}],
           "review": [{"output": "findings"}, {"output": "logs"}, {"output": "response"}]}
@@ -90,20 +90,20 @@ class TemplateCommand(unittest.TestCase):
 
     def test_check_names_each_stage_and_the_install_command_and_installs_nothing(self):
         place = self.write(drift())
-        code, out, err = self.invoke("check", place)
+        code, out, err = self.invoke("check", place, "--instance", self.selector)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("drift-staged/1 is valid (sha256:", out)
         self.assertIn("research        'Research'  role research, produce, tier 2\n", out)
         self.assertIn("design          'Design'  role design, produce, then owner approval\n", out)
         self.assertIn("review          'Review'  role review, review, provider codex\n", out)
         self.assertNotIn("workers", out)
-        self.assertIn("template add " + place + " --instance '<instance.json>'", out)
+        self.assertIn("template add " + place + " --instance " + self.selector, out)  # 09K: the instance checked against
         self.assertFalse(self.installed.exists())
 
     def test_a_checked_built_in_names_no_install_it_would_refuse(self):
         place = self.root / "copy.json"
         place.write_bytes(templates.builtin_bytes("implementation-review/4"))
-        code, out, err = self.invoke("check", str(place))
+        code, out, err = self.invoke("check", str(place), "--instance", self.selector)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("implementation-review/4 is valid", out)
         self.assertNotIn("template add", out)
@@ -112,11 +112,11 @@ class TemplateCommand(unittest.TestCase):
         document = drift()
         document["stages"][0]["produces"] = list(reversed(WRITES["produce"]))
         place = self.write(document)
-        err = self.refused(self.invoke("check", place), "out of Baton's order")
+        err = self.refused(self.invoke("check", place, "--instance", self.selector), "out of Baton's order")
         self.assertIn("baton-v12-stack template check " + place, err)
         document = drift()
         document["stages"][-1]["approval"] = "owner"
-        self.refused(self.invoke("check", self.write(document)), "at most one approval")
+        self.refused(self.invoke("check", self.write(document), "--instance", self.selector), "at most one approval")
 
     def test_a_worker_template_tier_and_provider_are_checked_by_the_file_rules(self):
         """084B2a: a stage names no worker template (an unknown member now), and its tier and provider are held to
@@ -124,7 +124,7 @@ class TemplateCommand(unittest.TestCase):
         document = drift()
         document["stages"][2]["workers"] = "implementation-review/4"
         place = self.write(document)
-        err = self.refused(self.invoke("check", place), "workers")
+        err = self.refused(self.invoke("check", place, "--instance", self.selector), "workers")
         self.assertIn("template check " + place, err)
         document = drift()
         document["stages"][0]["tier"] = -1
@@ -134,7 +134,7 @@ class TemplateCommand(unittest.TestCase):
         # A FRACTIONAL TIER names the tier and its fix (review r1 #5).
         document = drift()
         document["stages"][0]["tier"] = 1.5
-        self.refused(self.invoke("check", self.write(document)), "'research''s tier is a non-negative integer",
+        self.refused(self.invoke("check", self.write(document), "--instance", self.selector), "'research''s tier is a non-negative integer",
                      "remove it to run at the Job's default tier")
         # A SELECTOR NAMING NO INSTANCE is refused, never echoed as valid (review r1 EDGE).
         code, out, err = self.invoke("check", self.write(drift()), "--instance",
@@ -145,7 +145,9 @@ class TemplateCommand(unittest.TestCase):
         # only the Run's `--provider-diversity required` asks for another provider.
         document = drift()
         document["stages"][2]["provider"] = "codex"
-        code, out, err = self.invoke("check", self.write(document))
+        # SIMULATED, AND ONLY THIS: this file rule's case asks nothing of the pool (09K: check always names an instance).
+        with mock.patch.object(template_command, "_runnable", return_value=None):
+            code, out, err = self.invoke("check", self.write(document), "--instance", self.selector)
         self.assertEqual((code, err), (0, ""))
         self.assertIn("drift-staged/1 is valid", out)
 
@@ -190,7 +192,8 @@ class TemplateCommand(unittest.TestCase):
                       + self.selector, err)
         self.assertIn("template check " + place + " --instance " + self.selector, err)
         asked = len(self.asked)
-        self.assertEqual(self.invoke("check", place)[0], 0)
+        # 09K (owner 2026-12-23): without --instance -- a release's command -- check reads no pool and is refused.
+        self.refused(self.invoke("check", place), "--instance")
         self.assertEqual(len(self.asked), asked)
 
     def test_084B2b_add_refuses_a_template_its_pool_cannot_run_before_any_effect(self):
@@ -221,7 +224,7 @@ class TemplateCommand(unittest.TestCase):
         self.assertFalse(self.installed.exists())
 
     def test_list_and_show_read_the_built_ins_and_the_installed_templates(self):
-        code, out, err = self.invoke("list")
+        code, out, err = self.invoke("list", "--instance", self.selector)
         self.assertEqual((code, err), (0, ""))
         for name in templates.BUILTINS:
             self.assertIn(name + "  built-in  sha256:", out)
@@ -234,16 +237,19 @@ class TemplateCommand(unittest.TestCase):
         self.assertIn("drift-staged/1  installed  sha256:", out)
         code, out, err = self.invoke("show", "drift-staged/1", "--instance", self.selector)
         self.assertEqual((code, err, out), (0, "", pathlib.Path(place).read_text()))
-        code, out, err = self.invoke("show", "implementation-review/4")
+        code, out, err = self.invoke("show", "implementation-review/4", "--instance", self.selector)
         self.assertEqual(out.encode(), templates.builtin_bytes("implementation-review/4"))
-        err = self.refused(self.invoke("show", "drift-staged/1"), "name --instance")
-        self.assertIn("template list --instance '<instance.json>'", err)
+        # 09K (owner 2026-12-23): every verb reads one instance; a release's command names it or is refused.
+        for verb in (["list"], ["show", "drift-staged/1"], ["show", "implementation-review/4"], ["check", place]):
+            self.refused(self.invoke(*verb), "--instance")
+        err = self.refused(self.invoke("show", "absent/1", "--instance", self.selector), "or one installed in this instance")
+        self.assertIn("template list --instance " + self.selector, err)
 
     def test_add_from_source_without_an_instance_names_the_operand(self):
         self.refused(self.invoke("add", self.write(drift())), "--instance")
 
     def test_an_unreadable_file_is_refused_with_the_fix(self):
-        self.refused(self.invoke("check", os.path.join(str(self.root), "absent.json")), "cannot read the template file")
+        self.refused(self.invoke("check", os.path.join(str(self.root), "absent.json"), "--instance", self.selector), "cannot read the template file")
 
 
 if __name__ == "__main__":

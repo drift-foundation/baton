@@ -22,8 +22,10 @@ implementation's member spelling is an implementation detail of that host, not
 the contract.  This is a port by obligation, not a transliteration.
 """
 
+import hashlib
 import json
 import re
+from uuid import UUID
 
 from .errors import Refusal, label_of, name_of, type_name_of
 
@@ -38,6 +40,7 @@ __all__ = [
     "check_generation", "check_text", "check_timestamp",
     "check_opaque_id", "opaque_id_fault",
     "gate_token", "parse_gate",
+    "derived",
 ]
 
 V11 = "v11"
@@ -528,3 +531,14 @@ def parse_gate(gate):
     if at < 1:
         return None
     return {"kind": gate[:at], "detail": gate[at + 1:]}
+
+
+def derived(operation_id, *parts):
+    """A stable UUIDv4-shaped identity for one step of one request: the SHA-256 of the request's id and the step's
+    parts, one per line, as a version-4 UUID. The same request and parts always derive the same id, so an exact
+    retry derives exactly the ids its first run used. THE ONE COPY (Job 09M): `job load` derives each loaded act's
+    operation id by it, and mail derives a message id, a thread id and each recording act's id by it."""
+    if type(operation_id) is not str or any(type(part) not in (str, int) for part in parts):
+        raise Refusal("a derived identity is derived from a request id (text) and text or integer parts")
+    digest = hashlib.sha256("\n".join((operation_id,) + tuple(str(part) for part in parts)).encode("utf-8")).digest()
+    return str(UUID(bytes=digest[:16], version=4))

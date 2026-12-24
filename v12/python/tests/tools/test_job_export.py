@@ -475,7 +475,7 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         fresh = self.fresh_instance()
         _, err = self.load(fresh, path, expected=2)
         order = [job['job_id'] for job in exported['jobs'] if job['job_id'] in (self.first, self.second)]
-        self.assertIn(' names no template for Job ' + ', '.join(order) + ' (', err)
+        self.assertIn(' names no template for open Job ' + ', '.join(order) + ' (', err)
         self.assertIn('set each one\'s `template` member', err)
         self.assertIn('"template": "implementation-review/4"', err)
         self.assertIn('nothing was loaded', err)
@@ -522,17 +522,139 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         output = os.path.join(self.root, 'null.json')
         out, _ = self.stack('job', 'export', '--instance', self.selector, '--output', output)
         path, exported = output, json.loads(Path(output).read_text())
-        # Review r2: the export names the edits before the load it prints.
-        first, then = [line for line in out.splitlines() if line.startswith(('first, ', 'then, '))]
-        self.assertIn(' names no template for Job ' + ', '.join(job['job_id'] for job in exported['jobs']), first)
-        self.assertIn('`job load` refuses the file until then', first)
-        self.assertIn(' job load --input ' + output, then)
+        opened = [job['job_id'] for job in exported['jobs'] if job['state'] == 'open']
+        self.assertEqual(sorted(opened), sorted((self.first, self.second)))
+        # Review r2, 09J (D5): the export's next step is the load with --template, naming the open Jobs it is for.
+        (then,) = [line for line in out.splitlines() if line.startswith('next, ')]
+        self.assertIn(' job load --input ' + output + ' --request-id NEW_UUID --template TEMPLATE', then)
+        self.assertIn('TEMPLATE: the template the open Job(s) ' + ', '.join(opened) + ' run next', then)
         fresh = self.fresh_instance()
-        _, err = self.load(fresh, path, expected=2)
-        self.assertIn(' names no template for Job ' + ', '.join(job['job_id'] for job in exported['jobs']), err)
+        request = str(uuid4())
+        with self.assertRaises(job_export.LoadRefusal) as raised:
+            stack_command.main(['job', 'load', '--instance', fresh, '--input', path, '--project', self.creation_project,
+                                '--request-id', request])
+        err = str(raised.exception)
+        # 09J (D5): closed Jobs need no template; only the open ones are named, with --template as the exit.
+        self.assertIn(' names no template for open Job ' + ', '.join(opened) + ' (', err)
+        self.assertIn('--template T', err)
         self.assertIn('set each one\'s `template` member', err)
         self.assertIn('nothing was loaded', err)
+        (exit,) = raised.exception.exits
+        self.assertEqual(exit['label'], 'template')
+        self.assertEqual(exit['fill'], ['<template>'])
+        self.assertEqual(exit['command'][-12:], ['job', 'load', '--instance', fresh, '--input', path, '--request-id', request,
+                                                 '--project', self.creation_project, '--template', '<template>'])
         self.assertEqual(self.works(fresh), {})
+        # The exit, filled, loads: open Jobs take the template, closed Jobs record none.
+        self.stack(*exit['command'][-12:-1], self.NAMED)
+        _, again = self.export(fresh, 'again.json', fill=False)
+        self.assertEqual({job['job_id']: job['template'] for job in again['jobs']},
+                         {job['job_id']: self.NAMED if job['state'] == 'open' else None for job in exported['jobs']})
+
+    # -- 09J (owner ruling D5 2026-12-23): closed Jobs need no template; --template names the open ones' -------------
+
+    def test_09J_closed_jobs_with_a_null_template_load_and_record_none(self):
+        path, exported = self.export(self.selector, 'closed.json', fill=False)
+        for job in exported['jobs']:
+            if job['state'] == 'open':
+                job['template'] = self.NAMED
+        Path(path).write_text(json.dumps(exported))
+        closed = [job['job_id'] for job in exported['jobs'] if job['state'] == 'closed']
+        self.assertTrue(closed)
+        fresh = self.fresh_instance()
+        out, _ = self.load(fresh, path)
+        self.assertIn(str(len(exported['jobs'])) + ' loaded, 0 unchanged', out)
+        self.assertEqual({w for w, row in self.works(fresh).items() if row['status'] == 'closed'}, set(closed))
+        with instance.read_stores(instance.read(fresh), incarnation='09J-test') as (authority, store):
+            for work in closed:
+                self.assertIsNone(job_export.job_template(authority, store, work))
+                self.assertIsNone(store.operation_record(job_export.KIND_TEMPLATE + ':' + work))
+            self.assertEqual(job_export.job_template(authority, store, self.first), self.NAMED)
+        # The same file again changes nothing (a closed Job's null matches the none it holds).
+        out, _ = self.load(fresh, path)
+        self.assertIn('0 loaded, ' + str(len(exported['jobs'])) + ' unchanged', out)
+
+    def test_09J_a_bound_request_replays_and_a_new_template_on_it_is_named(self):
+        """Review r1: --template added to a request bound without it is named as the difference; a bound request
+        replays without reading the installed templates again (an unreadable one does not block the replay)."""
+        from baton_v12.job_manager import templates
+        path, _ = self.export(self.selector, 'bound.json')
+        fresh = self.fresh_instance()
+        with_template, without = str(uuid4()), str(uuid4())
+        first, _ = self.load(fresh, path, with_template, '--template', self.NAMED)
+        self.load(fresh, path, without)
+        _, err = self.load(fresh, path, without, '--template', self.NAMED, expected=2)
+        self.assertIn('--template (not named when recorded, this command names ' + repr(self.NAMED) + ')', err)
+        place = os.path.join(instance.read(fresh)['destination'], templates.INSTALLED_DIRECTORY)
+        os.makedirs(place, exist_ok=True)
+        Path(place, 'broken-1.json').write_text('not json')
+        replayed, _ = self.load(fresh, path, with_template, '--template', self.NAMED)
+        self.assertEqual(replayed, first, 'the same request id replays its first result')
+
+    def test_09J_template_names_each_open_job_lacking_one_in_a_mixed_file(self):
+        path, exported = self.export(self.selector, 'mixed.json', fill=False)
+        by_id = {job['job_id']: job for job in exported['jobs']}
+        by_id[self.first]['template'] = 'design-code/1'           # an open Job naming its own keeps it
+        del by_id[self.second]['template']                        # an open Job without the member takes --template
+        by_id[self.done]['template'] = 'implementation-review/2'  # a closed Job naming one keeps it
+        Path(path).write_text(json.dumps(exported))
+        fresh = self.fresh_instance()
+        _, err = self.load(fresh, path, expected=2)
+        self.assertIn(' names no template for open Job ' + self.second + ' (', err)
+        self.assertNotIn(self.first + ' (', err.split('names no template', 1)[1])
+        self.assertEqual(self.works(fresh), {})
+        request = str(uuid4())
+        first, _ = self.load(fresh, path, request, '--template', 'implementation-review/3')
+        self.assertIn(str(len(exported['jobs'])) + ' loaded, 0 unchanged', first)
+        _, again = self.export(fresh, 'again.json', fill=False)
+        carried = {job['job_id']: job['template'] for job in again['jobs']}
+        self.assertEqual(carried, {work: {self.first: 'design-code/2', self.second: 'implementation-review/3',
+                                          self.done: 'implementation-review/2'}.get(work) for work in by_id})
+        # Replay: the same request id with the same --template replays its first result and changes nothing.
+        before = self.works(fresh)
+        replayed, _ = self.load(fresh, path, request, '--template', 'implementation-review/3')
+        self.assertEqual(replayed, first, 'the same request id replays its first result')
+        self.assertEqual(self.works(fresh), before)
+        # The same id with another --template is other arguments, naming it; nothing changes.
+        _, err = self.load(fresh, path, request, '--template', 'implementation-review/4', expected=2)
+        self.assertRegex(err, 'already bound to `job load` with other arguments: .*--template')
+        self.assertEqual(self.works(fresh), before)
+        # A fresh request with the same --template: every Job is already there, unchanged.
+        out, _ = self.load(fresh, path, None, '--template', 'implementation-review/3')
+        self.assertIn('0 loaded, ' + str(len(exported['jobs'])) + ' unchanged', out)
+
+    def test_09J_a_template_no_template_list_names_is_refused_naming_the_list(self):
+        from baton_v12.job_manager import research, templates
+        path, _ = self.export(self.selector, 'bad.json', fill=False)
+        fresh = self.fresh_instance()
+        for bad in ('team-review/9', research.TEMPLATE):
+            with self.assertRaises(job_export.LoadRefusal) as raised:
+                stack_command.main(['job', 'load', '--instance', fresh, '--input', path, '--project', self.creation_project,
+                                    '--request-id', str(uuid4()), '--template', bad])
+            err = str(raised.exception)
+            self.assertIn(shlex.join(['--template', bad]) + ' is no template of this instance; it is one `template list` names ('
+                          + ', '.join(sorted(templates.BUILTINS)) + ')', err)
+            self.assertIn('nothing was loaded', err)
+            (exit,) = raised.exception.exits
+            self.assertEqual((exit['label'], exit['command'][-4:]), ('list', ['template', 'list', '--instance', fresh]))
+        # Review r1: a T that is no NAME/N at all, or a bare name, is refused the same way, carrying the list.
+        for bad in ('not a template', 'implementation-review'):
+            with self.assertRaises(job_export.LoadRefusal) as raised:
+                stack_command.main(['job', 'load', '--instance', fresh, '--input', path, '--project', self.creation_project,
+                                    '--request-id', str(uuid4()), '--template', bad])
+            self.assertIn(shlex.join(['--template', bad]) + ' is no template of this instance; it is one `template list` names (',
+                          str(raised.exception))
+            (exit,) = raised.exception.exits
+            self.assertEqual((exit['label'], exit['command'][-4:]), ('list', ['template', 'list', '--instance', fresh]))
+        self.assertEqual(self.works(fresh), {})
+
+    def test_09J_the_load_words_keep_an_operand_that_begins_with_a_dash(self):
+        """Review r1: `--project=-release` (a valid project name) stays one word in the rerun, so it parses back."""
+        words = job_export._load_words('/i/instance.json', '-jobs.json', 'R', '-release', 'implementation-review/4')
+        self.assertEqual(words, ['job', 'load', '--instance', '/i/instance.json', '--input=-jobs.json', '--request-id', 'R',
+                                 '--project=-release', '--template', 'implementation-review/4'])
+        parsed = job_export._load_parser('job load').parse_args(words[2:])
+        self.assertEqual((parsed.input, parsed.project, parsed.template), ('-jobs.json', '-release', 'implementation-review/4'))
 
     def test_084S_a_built_in_name_this_release_lacks_is_never_offered_template_add(self):
         path, _ = self.with_templates('999.json', {self.first: 'implementation-review/999'})
@@ -690,6 +812,9 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         argv = [word.replace(job_export.NEW_INSTANCE_DIR, held['destination'], 1)
                 if word.startswith(job_export.NEW_INSTANCE_DIR) else word for word in shlex.split(printed)]
         argv = [str(uuid4()) if word == 'NEW_UUID' else word for word in argv]
+        # 09J (D5): the Run-less open Jobs take --template; the printed blank is filled with the template they run next.
+        self.assertEqual(argv[argv.index('--template') + 1], job_export.TEMPLATE_FILL)
+        argv = [self.NAMED if word == job_export.TEMPLATE_FILL else word for word in argv]
         self.assertEqual(argv[0], held['command'])
         self.assertNotEqual(os.path.dirname(argv[0]), os.path.dirname(release))
         self.assertEqual(argv[1:3], ['job', 'load'])
@@ -703,7 +828,6 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
                             instance.verify(held)
                     else:
                         instance.verify(held)
-        self.named(output)  # 084S: the operator names the Run-less Jobs' templates first
         loaded, _ = self.stack(*argv[1:])
         self.assertIn(' loaded, 0 unchanged', loaded)
         self.assertEqual(set(self.works(fresh)), {job['job_id'] for job in json.loads(Path(output).read_text())['jobs']})

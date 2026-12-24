@@ -79,6 +79,70 @@ class ArgumentParser(argparse.ArgumentParser):
             raise CommandRefusal(message)
         super().error(message)
 
+    def parse_known_args(self, args=None, namespace=None):
+        """09K (owner 2026-12-23): the dispatcher's own instance, or a forwarded --instance, in this leaf's form."""
+        if args is None:
+            args = sys.argv[1:]
+        return super().parse_known_args(own_instance(self, list(args)), namespace)
+
+
+# 09K: the operands that select an instance (or name its Authority store); any given is the operator's choice.
+# `--authority-uuid` alone is not one (beside a Run store, `--store`, it names that store's Authority), nor is a
+# leaf's `--root` (an integration root) -- except the stack's own (`root_selects`), the alternative to --instance.
+SELECTIONS = ("--instance", "--authority-store")
+AUTHORITY_FORM = ("--authority-store", "--authority-uuid")
+
+
+def own_instance(parser, args):
+    """09K (owner 2026-12-23, PushCoin; copilot rule round 3): ARGS as this leaf PARSER takes its instance.
+
+    The dispatcher resolved this command's own instance once (`command_line.OWN`); the first parser that takes a
+    selection (`--instance`, or only `--authority-store`/`--authority-uuid`) and was given none takes it
+    (`command_line.take_own`), as `--instance=<own>` or that instance's Authority pair. An `--instance` forwarded to a
+    leaf that takes only the pair (`job record read J`, `job approve J`) is given in that form (`instance.authority_of`).
+    A selection the operator gave -- a choice of a group --instance is in (`pool check --inputs`) included -- stands;
+    a release's or a source run's command has no own instance, so ARGS stay as typed and the leaf refuses naming
+    --instance. Help is never given a default."""
+    words = args[:args.index("--")] if "--" in args else args
+    if any(word in ("-h", "--help") for word in words):
+        return args
+    options = {flag for action in parser._actions for flag in action.option_strings}
+    pair = [flag for flag in AUTHORITY_FORM if flag in options]
+    if "--instance" not in options and "--authority-store" in pair and flags_given(words, ("--instance",)) \
+            and not flags_given(words, AUTHORITY_FORM):
+        return _authority_form(args, pair)
+    if "--instance" not in options:
+        pair = pair if "--authority-store" in pair else []
+    stack_root = getattr(parser, "root_selects", False) and flags_given(words, ("--root",))
+    # Round 4 (owner 2026-12-23): an operator's selector wins and the default is never injected beside it -- for a
+    # leaf that takes the Authority pair, either half of it (`job list --authority-uuid U` is the operator's).
+    chosen = SELECTIONS + (AUTHORITY_FORM if "--authority-store" in options else ())
+    if not ("--instance" in options or pair) or flags_given(words, chosen) or stack_root or any(
+            any("--instance" in one.option_strings for one in group._group_actions)
+            and any(flags_given(words, one.option_strings) for one in group._group_actions)
+            for group in parser._mutually_exclusive_groups):
+        return args
+    from baton_v12 import command_line
+    own = command_line.take_own()
+    if own is None:
+        if pair and any(action.required for action in parser._actions if "--authority-store" in action.option_strings):
+            # A leaf that takes its Authority only as the pair says which instance it needs, as every other does.
+            parser.error("no instance named: give --instance <instance.json> (or --authority-store with --authority-uuid)")
+        return args
+    given = [*option("--instance", own, attached=True), *args]
+    return given if "--instance" in options else _authority_form(given, pair)
+
+
+def _authority_form(args, pair):
+    """ARGS with their one --instance (before `--`) replaced by the PAIR operands of the instance it names."""
+    from tools import cli_renames, instance
+    end = args.index("--") if "--" in args else len(args)
+    place, head = cli_renames._take(args[:end], "--instance")
+    rest = head + args[end:]
+    store, uuid = instance.authority_of(place)
+    return [*(option("--authority-store", store, attached=True) if "--authority-store" in pair else ()),
+            *(option("--authority-uuid", uuid, attached=True) if "--authority-uuid" in pair else ()), *rest]
+
 
 # 035 (owner RULINGS 2026-12-13): ONE idempotency operand on every owner and
 # operator command. The CLI spells it `--request-id`; the owners keep their
@@ -114,6 +178,14 @@ def command_text(words):
     every word quoted by the one rule (a `<placeholder>` too), so a paste splits back into exactly these words."""
     import shlex
     return shlex.join(installed_argv(words))
+
+
+def option(flag, value, *, attached=False):
+    """09J: the words of option FLAG with VALUE, joined (`--project=-release`) when VALUE begins with "-": spelled
+    apart, the installed parser reads such a value as an option. ATTACHED joins them always (one word, the spelling
+    the own-instance default hands a leaf parser, whatever VALUE holds)."""
+    value = str(value)
+    return [flag + "=" + value] if attached or value.startswith("-") else [flag, value]
 
 
 def named(argv, fill=()):

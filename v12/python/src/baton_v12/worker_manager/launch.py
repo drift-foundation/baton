@@ -514,10 +514,12 @@ def launch_document(*, session, contract, role, transport=None,
         document["transport"] = document.get("transport")
         document["job_execution"] = _job_execution(job_execution)
     if provider_context is not None:
-        # 084C3: A PRODUCER'S context: its lane (this role, derived from the stage's frozen kind) is a producing
-        # lane (`session_continuity.resumes`, the one reader); the stage key, which a team names freely, is not read.
-        from . import session_continuity
-        if job_execution is None or not session_continuity.resumes(role) or transport != exchange.EXCHANGE_TRANSPORT:
+        # 084C3: THE LEGACY QUALIFIED CONTEXT is a producer's restore path (its own, unchanged by best-effort
+        # resume): its lane (this role, derived from the stage's frozen kind) is a producing lane; the stage key,
+        # which a team names freely, is not read.
+        from ..job_manager import stage_roles
+        if job_execution is None or not stage_roles.is_producer(stage_roles.key_stage(role)) \
+                or transport != exchange.EXCHANGE_TRANSPORT:
             _denied("provider context requires a producer's Job exchange")
         document["schema"] = CONTEXT_SCHEMA
         document["provider_context"] = _context_delivery(provider_context, document["job_execution"])

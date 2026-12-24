@@ -245,7 +245,7 @@ def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=Tr
     profile = deployment.get("credential_profile") if type(deployment) is dict else None
     selections = sorted({(slot.get("provider"), slot.get("reference")) for slot in (profile or {}).values()
                          if type(slot) is dict and slot.get("reference")}, key=str)
-    accounts, unresolved = set(), []
+    accounts, unresolved, logins = set(), [], set()
     if not selections:
         return dict(accounts=[], unresolved=[])
     place = deployment.get("credential_sources")
@@ -269,13 +269,41 @@ def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=Tr
                           root=_held_root(selector, cache) if fix is not None and pairs is not None else None)
         elif entry.get("format") in credential_broker.BROKER_FORMATS:
             accounts.add(os.path.basename(os.path.dirname(entry["path"])))
-            target = dict(target=user_credentials.broker_target(entry["path"], entry.get("token_endpoint"), entry.get("client_id")))
+            target = dict(target=user_credentials.broker_target(entry["path"], entry.get("token_endpoint"), entry.get("client_id")),
+                          path=entry["path"], format=entry["format"], token_endpoint=entry.get("token_endpoint"),
+                          client_id=entry.get("client_id"), broker_root=entry.get("broker_root"))
+            if target["target"][0] == "broker":
+                logins.add(tuple(target["target"][1:]))
         else:
             # A plain (unbrokered) source is no broker account: nothing to pause.
             target = dict(target=_plain_target(entry["path"])) if pairs is not None else None
         if pairs is not None:
             pairs[(provider, reference)] = target
-    return dict(accounts=sorted(accounts), unresolved=unresolved)
+    # Owner ruling 2026-12-24: each broker login's full source identity (its account name first), when there is one.
+    return dict(accounts=sorted(accounts), unresolved=unresolved, **({"logins": sorted(logins)} if logins else {}))
+
+
+def in_use(pairs, *, selector=None, key=(), holder=None):
+    """Owner ruling 2026-12-24: the broker's answer for the first broker login of `pairs` (`of_deployment`'s) that a
+    delivery into `holder` (the asking attempt's credential root, whose own lease never blocks it) could not take
+    now -- a refresh is due and another holder's lease is live -- as `{said, holders, fix}`
+    (`fix` the `account add` of another login, `account_command.next_login`), or None when every login is free."""
+    from tools import account_command, credential_broker, user_credentials
+    for pair, one in sorted(pairs.items(), key=str):
+        if one.get("format") not in credential_broker.BROKER_FORMATS or tuple(one["target"])[:1] != ("broker",):
+            continue
+        # The delivery's own directory proof (`descriptor_proof`) against the identity this same read resolved.
+        proved = user_credentials.descriptor_proof(one["target"][3], kind="directory", what="broker account directory",
+                                                   named=f"{pair[0]}:{pair[1]}")
+        holders = credential_broker.in_use(one["path"], format=one["format"], token_endpoint=one["token_endpoint"],
+                                           client_id=one["client_id"], root=one["broker_root"], holder=holder, proved=proved,
+                                           min_validity_seconds=user_credentials.MIN_WORKER_VALIDITY_SECONDS)
+        if holders:
+            account = one["target"][1]
+            name = account_command.next_login(account, credential_broker.root_of_source(one["path"]))
+            return dict(said=str(credential_broker.LoginInUse(account, holders)), holders=holders,
+                        fix=fresh_line(selector, ["account", "add", name], *key) if name else None)
+    return None
 
 
 def of_workers(workers, *, selector=None, pooled=True, cache=None):
@@ -418,18 +446,19 @@ def gate(jobs, deployment, *, worker_id, role, pooled=False, bind_role=True):
     (journalling the diagnostic and its remedy), and answers the selection."""
     from baton_v12.job_manager import account_pause, worker_lock
 
-    def admit(attempt_id, *, job_id=None, stage_id=None, failure_key=None, seen=None):
+    def admit(attempt_id, *, job_id=None, stage_id=None, failure_key=None, seen=None, holder=None):
         selector, pairs = worker_lock.selector_of(jobs), {}
         held = of_deployment(deployment, worker_id=worker_id, selector=selector, pooled=pooled, pairs=pairs)
         # Round 6: the binding of THIS read, pair by pair. The gate journals it with a selection it decides
         # now, and holds this pass to the one an earlier pass journalled.
         bound = {pair: one["target"] for pair, one in pairs.items()}
+        busy = in_use(pairs, selector=selector, key=("login-in-use", attempt_id), holder=holder)
         decided = account_pause.admit_unpooled(jobs, attempt_id=attempt_id, role=role, worker_id=worker_id,
                                                accounts=held["accounts"], unresolved=held["unresolved"], selector=selector,
                                                job_id=job_id, stage_id=stage_id, failure_key=failure_key, bind_role=bind_role,
                                                repair=_repair(deployment, held, worker_id=worker_id, selector=selector, pairs=pairs), bound=bound,
                                                leave=lambda run: cancel_exit(jobs, selector, job_id=run, attempt_id=attempt_id,
-                                                                             worker_id=worker_id))
+                                                                             worker_id=worker_id), in_use=busy)
         if seen is not None:
             seen["bound"] = bound
         return decided
@@ -526,6 +555,23 @@ class _Bound:
         return account_pause.Held("refused", "precondition", str(changed) + said + ": "
                                   + ("cannot be examined: " + "; ".join(unexaminable) + "; " if unexaminable else "") + exits)
 
+    def _in_use(self, busy):
+        """The journalled hold of a read the broker refused because its login is in use (`account_pause.hold_in_use`)."""
+        from baton_v12.job_manager import account_pause, worker_lock
+        from tools import account_command, credential_broker
+
+        selection = self._selection
+        name = account_command.next_login(busy.account, busy.root)
+        fix = fresh_line(worker_lock.selector_of(self._store), ["account", "add", name], "login-in-use", self._attempt_id) if name else None
+        try:
+            account_pause.hold_in_use(self._store, dict(
+                attempt_id=self._attempt_id, job_id=selection.get("job_id"), stage_id=selection.get("stage_id"),
+                failure_key=selection.get("failure_key"), **({"pooled": True} if selection.get("pooled") else {}),
+                role=self._role, worker_id=self._worker_id, accounts=sorted(selection["accounts"]), unresolved=[]),
+                dict(said=str(credential_broker.LoginInUse(busy.account, busy.holders)), holders=busy.holders, fix=fix))
+        except account_pause.LoginInUse as held:
+            return held
+
     def _resolve(self, provider, reference, **given):
         from tools import user_credentials
 
@@ -533,6 +579,9 @@ class _Bound:
             # The registry reader itself holds the source it is about to read to the journalled selection.
             try:
                 return self._inner.resolve(provider, reference, canonical=self._canonical, **given)
+            except user_credentials.LoginInUse as busy:
+                # Owner ruling 2026-12-24: the broker refused to refresh a login another live holder uses: a wait.
+                raise self._in_use(busy) from None
             except user_credentials.SelectionChanged as changed:
                 # The selection changed between the gate and this read. An ordinary hold, never an ending. (A pair
                 # the selection ITSELF binds as unresolved, and that still resolves to nothing, did not change: the
@@ -574,9 +623,11 @@ class Delivery:
             raise AttributeError(name)
         return getattr(self._inner, name)
 
-    def for_attempt(self, attempt_id):
+    def for_attempt(self, attempt_id, holder=None):
+        """`holder`: the credential root this attempt delivers into (owner, 2026-12-24: its own surviving lease
+        never blocks its retry)."""
         seen = {}
-        selection = self._gate(attempt_id, seen=seen)
+        selection = self._gate(attempt_id, seen=seen, holder=holder)
         return _Bound(self._inner, store=self._jobs, attempt_id=attempt_id, selection=selection, bound=seen["bound"], **self._given)
 
 

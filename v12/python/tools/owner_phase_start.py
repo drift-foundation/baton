@@ -86,6 +86,28 @@ def _inputs(candidate, evidence, line):
     return held, materials
 
 
+def owner_inputs(stages, kind, candidate, evidence, *, line, pinned=None, actor=None):
+    """09V: THE ONE validation of the inputs given to an owner Start of phase KIND, `(candidate, materials)`: the
+    inputs the phase takes (`owner.start_inputs`), the candidate and evidence files (`_inputs`: a review's exact
+    candidate binds its owner verification), and for the review that takes no candidate (the approval-followed
+    design review) evidence that is exactly one `baton.owner-verification/1` document for its PINNED checkpoint
+    (`attempt_id`, `base`, `head`). Start calls it; printed exits are tested against it."""
+    owner.require_inputs(stages, kind, candidate=candidate)
+    candidate, materials = _inputs(candidate, evidence, line)
+    if pinned is not None and candidate is None and materials:
+        manual_direction.verification(dict(pinned, correction=None), materials, actor=actor)
+    return candidate, materials
+
+
+def _pinned(control, design_input):
+    """The candidate identity a pinned design input names (its producer and checkpoint's base and head), or None."""
+    if design_input is None:
+        return None
+    from baton_v12.worker_manager import review_cycles
+    evidence = review_cycles.checkpoint_of(control, design_input['checkpoint_id'])['evidence']
+    return dict(attempt_id=design_input['producer'], base=evidence['base'], head=evidence['head'])
+
+
 def _reviewer_ceased(control, attempt_id):
     """Positive cessation of the failed design reviewer, either way it ended.
 
@@ -201,10 +223,12 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                     owner.refuse(f"the recovered input already belongs to its selected implementation successor "
                                  f"{recovered['attempt_id']} on Run {recovered['job_id']}, so no further Start resumes this line"
                                  + implementation_recovery.next_action(recovered, instance=selector_path))
-            candidate, evidence = _inputs(candidate, evidence, line)
+            # 09V: the given inputs by the one rule a printed exit is checked against too (`owner_inputs`); the
+            # approval-followed review's verification is bound to its pinned design checkpoint.
+            design_input = _design_input(jobs, control, rows, stage, line) if stage['kind'] == approval_review else None
+            candidate, evidence = owner_inputs(stage_roles.job_stages(jobs, job_id), stage['kind'], candidate, evidence,
+                                               line=line, pinned=_pinned(control, design_input), actor=actor)
             profile = stage_execution._profile_of(configuration, None)
-            if candidate is not None and stage['kind'] == designing:
-                owner.refuse(f"{designing} Start resumes the retained draft against the original brief; it takes no candidate")
             if line is not None:
                 if line['state'] == 'writing' and not producing:
                     owner.refuse('review requires a published checkpoint; resume the retained writer phase first')
@@ -219,13 +243,12 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                         owner.refuse('candidate belongs to another development line')
             if provider is not None:
                 manual_direction.provider_workers(jobs, stage, provider)
-            if reviewing and not manual_direction.adopting(candidate):
+            if reviewing and not manual_direction.recovering(control, candidate):
                 custody.reviewable(control, line)
             if manual_direction.adopting(candidate):
                 if not reviewing or not body or not body.strip():
                     owner.refuse('adoption needs review and a nonblank owner reason')
                 manual_direction.verification(candidate, evidence, actor=actor)
-            design_input = _design_input(jobs, control, rows, stage, line) if stage['kind'] == approval_review else None
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
                                       body=body, candidate=candidate, evidence=evidence, provider=provider, design_input=design_input)
         try:
@@ -249,7 +272,7 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
                               lambda _: dict({key: observed[key] for key in ('assignment', 'generation_counter', 'route')}, line=observed_line))
             if selection.get('provider') is not None:
                 manual_direction.nominate_provider(jobs, stage, selection['provider'], operation=operation, actor=actor)
-            if manual_direction.adopting(selection['candidate']):
+            if manual_direction.recovering(control, selection['candidate']):
                 from baton_v12.job_manager import manual_takeover
                 manual_takeover.take(jobs, authority, job_id, operation_id=operation + ':manual', actor=actor)
             recovery = _failed_input(configuration, jobs, control, authority, selection)
@@ -323,6 +346,8 @@ def _failed_input(configuration, jobs, control, authority, selection):
     from baton_v12.job_manager import failure_analysis
     from baton_v12.worker_manager import failure_cause, frozen_output_of
     from baton_v12.job_manager import owner_phase_start as selected_start, stage_roles
+    if manual_direction.rereviewing(control, selection['candidate']):
+        return None
     adopt = manual_direction.adopting(selection['candidate'])
     # 084C3: the selected stage's FROZEN record and its exact producer classify the recovery, never a key's word.
     selected, producing = selected_start.recovered_producer(jobs, selection['job_id'], selection['stage_kind'])
@@ -431,13 +456,21 @@ def answer_requests(jobs, control, *, clock):
 
 def main(argv, *, clock=None, stream=None):
     from tools.job_manager import _utc_clock
+    given = operands(argv)
+    result = start(given.pop('instance'), **given, clock=clock or _utc_clock())
+    print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
+    return 0
+
+
+def operands(argv):
+    """The Start operands of the installed argv (its files read; `--verification` one more evidence reference)."""
     parser = command_errors.ArgumentParser(description=__doc__)
     for name in ('instance', 'job', 'phase'):
         parser.add_argument('--' + name, required=True)
     command_errors.request_id(parser, dest='operation', required=True)
     parser.add_argument('--body')
     parser.add_argument('--provider', help='eligible configured provider for this declared phase')
-    parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; correction null adopts into review')
+    parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; with correction null a review re-reviews it, or adopts a verification-failed producer')
     parser.add_argument('--verification', help='owner-verification JSON file; retain its exact bytes and digest as evidence')
     parser.add_argument('--evidence', action='append', default=[], help='JSON path/digest reference (repeatable)')
     args = parser.parse_args(argv)
@@ -447,10 +480,8 @@ def main(argv, *, clock=None, stream=None):
     if args.verification is not None:
         path = Path(args.verification).absolute()
         evidence.append(dict(path=str(path), digest=digest_of_bytes(path.read_bytes())))
-    result = start(args.instance, job_id=args.job, phase=args.phase, operation_id=args.operation, body=args.body,
-                   candidate=candidate, evidence=evidence, provider=args.provider, clock=clock or _utc_clock())
-    print(json.dumps(result, sort_keys=True), file=stream or sys.stdout)
-    return 0
+    return dict(instance=args.instance, job_id=args.job, phase=args.phase, operation_id=args.operation, body=args.body,
+                candidate=candidate, evidence=evidence, provider=args.provider)
 
 
 def _settle_prior(configuration, jobs, control, rows, selected):

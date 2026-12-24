@@ -11,6 +11,22 @@ def adopting(candidate):
     return type(candidate) is dict and candidate.get('correction', False) is None
 
 
+def rereviewing(custody, candidate):
+    """09V: an exact candidate (correction null) whose producer already completed asks a re-review pinned to that
+    retained checkpoint, owner verification as review input. Nothing failed, so nothing is recovered, adopted or
+    taken over; custody's Start still requires the candidate to be the line's current checkpoint."""
+    from ..worker_manager import frozen_output_of
+    if not adopting(candidate) or type(candidate.get('attempt_id')) is not str or not candidate['attempt_id']:
+        return False
+    frozen = frozen_output_of(custody, candidate['attempt_id'])
+    return frozen is not None and frozen['disposition'] == 'completed'
+
+
+def recovering(custody, candidate):
+    """An adopting candidate that is not a re-review: review adoption of a verification-failed producer."""
+    return adopting(candidate) and not rereviewing(custody, candidate)
+
+
 def verification(candidate, materials, *, actor):
     """Validate the exact input-to-review binding shared by CLI and smoke check."""
     if not adopting(candidate) or set(candidate) != {'attempt_id', 'base', 'head', 'correction'}:

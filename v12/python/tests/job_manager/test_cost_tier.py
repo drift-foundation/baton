@@ -152,6 +152,66 @@ class TheJobTier(TierCase):
         allocation, record = self.reserved("review")
         self.assertEqual((record["tier"], record["reason"]), (1, "owner"))
 
+    def research(self, kind="research", attempt="research-attempt-1"):
+        """Journal the reservation of one MANUAL operation attempt of Run job-a on the pool's first worker (the
+        reservation's own call, `cost_tier.journal` with no binding-set tiering), in one store transaction."""
+        stage = {"job_id": "job-a", "kind": kind, "stage_id": "job-a/" + kind, "episode": 1, "attempt_id": attempt,
+                 "work_id": driver.WORK_A}
+        selected = scheduler.pool_workers(self.jobs)[0]
+        from baton_v12.job_manager.store import job_signature
+        self.jobs.transact("test-09y-" + attempt, "test.09y", job_signature("test.09y", {"attempt": attempt}),
+                           lambda connection: (
+            cost_tier.journal(self.jobs, connection, stage, selected, None), {})[1])
+        return cost_tier.attempt_record(self.jobs, attempt)
+
+    def test_the_manual_research_operation_runs_the_map_entry_at_the_jobs_tier(self):
+        """09Y (owner ruling 2026-12-24): the research operation is no template stage, yet it runs the tier map's
+        entry for its worker's provider at the Job's tier (the owner's, else the start tier), delivered as the
+        assignment context's `operation` member; other operations run no tier selection."""
+        from baton_v12.job_manager import native_handoffs
+        self.pool(worker("impl-claude", "implementation", "claude"), start_tier=2)
+        record = self.research()
+        self.assertEqual((record["tier"], record["reason"], record["model"]), (2, "start", "claude-opus-5-5@high"))
+        selection = cost_tier.assigned_selection(self.jobs, "research-attempt-1")
+        self.assertEqual(native_handoffs.assignment_operation(self.jobs, job_id="job-a", stage_key="research",
+                                                              selection=selection),
+                         {"tier": 2, "provider": "claude", "model": "claude-opus-5-5", "level": "high",
+                          "reported_identity": "claude-opus-5-5"})
+        # THE PUBLISHED CONTEXT, by the template stage's own composer (`assignment_context`): the operation member.
+        composed = native_handoffs.assignment_context(self.jobs, None, None, role="research", job_id="job-a",
+                                                      stage_id="job-a/research", stage_key="research", episode=1,
+                                                      outputs=[], selection=selection)
+        self.assertEqual(composed, {"schema": native_handoffs.CONTEXT_SCHEMA, "role": "research", "job_id": "job-a",
+                                    "operation": {"tier": 2, "provider": "claude", "model": "claude-opus-5-5",
+                                                  "level": "high", "reported_identity": "claude-opus-5-5"}})
+        # The worker's own composed selection (no tier map applied) delivers no operation member.
+        self.assertIsNone(native_handoffs.assignment_operation(self.jobs, job_id="job-a", stage_key="research",
+                                                               selection={"provider": "claude", "cli_build": "1"}))
+        cost_tier.record_owner_tier(self.jobs, work_id=driver.WORK_A, tier=1, request_id="r-1", origin="job create")
+        record = self.research(attempt="research-attempt-2")
+        self.assertEqual((record["tier"], record["reason"], record["model"]), (1, "owner", "claude-sonnet-5-5@medium"))
+        self.assertIsNone(self.research("publication", "publication-attempt-1"))
+        self.assertIsNone(native_handoffs.assignment_operation(
+            self.jobs, job_id="job-a", stage_key="publication",
+            selection=cost_tier.assigned_selection(self.jobs, "research-attempt-1")))
+
+    def test_a_research_operation_with_no_map_entry_is_refused_naming_set_tier(self):
+        self.pool(worker("impl-claude", "implementation", "claude"), tier_map={"codex": {"1": ASTRA}})
+        with self.installed(), self.assertRaises(ContractRefusal) as raised:
+            self.research()
+        self.assertIn("the research phase of Run job-a runs on worker impl-claude (provider claude), and no tier map "
+                      "entry serves the Job's tier 1 for it", raised.exception.message)
+        self.assertIn("pool set-tier", raised.exception.message)
+        self.assertIsNone(cost_tier.attempt_record(self.jobs, "research-attempt-1"))
+        # Owner ruling 2026-12-24: ONE STRUCTURED REFUSAL naming that provider's own setter at the Job's tier.
+        self.assertEqual(self.setters(raised.exception), [
+            ["pool", "set-tier", "claude", "1", "<model>@<level>", "--reported-identity", "<identity>", "--instance",
+             self.INSTANCE]])
+
+    def setters(self, refusal):
+        from baton_v12 import exits
+        return [one["command"][1:] for one in exits.carried(refusal) if one["label"] == "set-tier"]
+
     def test_a_design_proposed_tier_is_never_read(self):
         """O12 (owner 2026-12-21): only the Job's default and each stage's own tier."""
         from baton_v12.job_manager import design_approval
@@ -173,20 +233,23 @@ class TheJobTier(TierCase):
         self.assertEqual(impossible["fixes"][0], scheduler.SET_TIER_FIX)
         # R144 (review r2 #9): the advice is prose; the instance's commands travel as the decision's exits, and the
         # status lines print each argv whole.
-        self.assertEqual(impossible["advice"], cost_tier.UNTIERED_ADVICE)
-        self.assertEqual(impossible["exits"], cost_tier.untiered_exits({"instance": self.INSTANCE}))
-        # R144 (review r3 item 9): the owner SEES all three commands -- set-tier, stop, start -- each verbatim, as a
+        self.assertEqual(impossible["advice"], cost_tier.UNTIERED_SET_ADVICE)
+        # Owner ruling 2026-12-24: the set-tier exits are each lacking provider's own setter at the stage's tier.
+        self.assertEqual(impossible["exits"], cost_tier.untiered_exits({"instance": self.INSTANCE},
+                                                                       needs=[("claude", 3), ("codex", 3)]))
+        self.assertEqual([one["command"][1:5] for one in impossible["exits"] if one["label"] == "set-tier"],
+                         [["pool", "set-tier", "claude", "3"], ["pool", "set-tier", "codex", "3"]])
+        # R144 (review r3 item 9): the owner SEES every command -- stop, each set-tier, start -- each verbatim, as a
         # decision action and as a status fact, never 0.
         import shlex
         with self.installed():
             facts, actions = self.shown_decision()
         lines = [shlex.join(one["command"]) for one in impossible["exits"] if one["command"]]
-        self.assertEqual([line.split(" --")[0].split(" ", 1)[1] for line in lines],
-                         ["pool set-tier", "instance stop", "instance start"])
+        self.assertEqual([" ".join(line.split(" ")[1:3]) for line in lines],
+                         ["instance stop", "pool set-tier", "pool set-tier", "instance start"])
         self.assertEqual(actions, lines)
-        from tools import job_observation
         for line in lines:
-            self.assertIn(job_observation.COMMAND_FACT + line, facts)
+            self.assertTrue(any(fact.endswith(line) for fact in facts), line)
         self.assertEqual(scheduler.allocation_rows(self.jobs, "job-a/implementation"), [])
 
     def test_a_historical_escalation_or_design_record_is_never_authority(self):

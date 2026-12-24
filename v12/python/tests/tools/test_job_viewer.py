@@ -1857,7 +1857,8 @@ class JobsAndRunsAreNamedApart(ViewerCase):
         document["works"].append(dict(authority_uuid=UUID, work_id="0000000a-W3", display_id="00K", display_name="Ship it",
                                       status="open", phase="active", job_id="job-b"))
         printed = self.status_lines(document)
-        rows = [line for line in printed if line.startswith("Job ") and " | " in line]
+        # `status` also lists the fixture's parked Job (00J Later); the two named alike are told apart by display ID.
+        rows = [line for line in printed if line.startswith("Job ") and " Ship it " in line and " | " in line]
         self.assertEqual([row.split(" | ")[0] for row in rows], ["Job 00H Ship it (job-a)", "Job 00K Ship it (job-b)"], printed)
         self.assertTrue(rows[0].endswith(": UNSATISFIED · QUEUED"), rows[0])  # closed earlier Job, its Run not settled
         self.assertTrue(rows[1].endswith(": QUEUED"), rows[1])

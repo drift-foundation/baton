@@ -1820,10 +1820,6 @@ class DurableIsTheOnlyFileReplacer(unittest.TestCase):
         # Kept with a reason: DIRECTORY moves, not file replacements.
         "src/baton_v12/job_manager/publication_execution.py": 1,  # an interrupted staging tree set aside
         "src/baton_v12/worker_manager/context_delivery.py": 1,    # a staged generation tree published
-        # Kept with a reason: the carried transcript's staging is synced as a FILE while its validating
-        # sink runs, before the destination HOME is opened; `durable.move` publishes it. The rule counts
-        # that function's file fsync beside its O_DIRECTORY opens.
-        "src/baton_v12/worker_manager/provider_home.py": 1,
         # F1b (07O SITES.md): routed by the next slice.
         "tools/authoring_enforcement.py": 3,
         "tools/authoring_shutdown.py": 1,
@@ -2479,9 +2475,7 @@ PINNED_COMMAND_TEXT = [
     ('FLAG', 'tools/manual_job.py', '_owner_actor', 'af52a7f2d0855fa8'),
     ('FLAG', 'tools/manual_job.py', 'main', '207d20da7ff45a3f'),
     ('FLAG', 'tools/manual_job.py', 'main', '207d20da7ff45a3f'),
-    ('FLAG', 'tools/pool_apply.py', '_add_worker', '49f4b555fac97642'),
     ('FLAG', 'tools/pool_apply.py', '_add_worker', '5d269cf5561cc9d7'),
-    ('FLAG', 'tools/pool_apply.py', '_add_worker', '7437ba776f0051dc'),
     # 084B1a, moved by 084T to the one spelling: `set_tier_argv` returns argv words; the scan reads its
     # `--reported-identity=` + identity list element (the attached spelling any identity parses as) as a hand-built FLAG.
     ('FLAG', 'src/baton_v12/job_manager/model_catalog.py', 'set_tier_argv', '2e61387684751ffe'),

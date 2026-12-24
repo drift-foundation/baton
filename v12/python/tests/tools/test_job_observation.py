@@ -220,7 +220,7 @@ class SharedObservation(unittest.TestCase):
         source = ast.parse(Path(model.__file__).read_text())
         imports = {alias.name for node in ast.walk(source) if isinstance(node, ast.Import) for alias in node.names}
         # 082: the one command renderer (`baton_v12.command_line`, pure text) owns the template label.
-        self.assertEqual(imports, {"datetime", "json", "math", "shlex", "baton_v12.command_line"})
+        self.assertEqual(imports, {"datetime", "json", "math", "re", "shlex", "baton_v12.command_line"})
         # 08V: the product imports are the shared episode-ending words and (09H) 099's worker-cap arithmetic, modules
         # that themselves import nothing.
         self.assertEqual({node.module for node in ast.walk(source) if isinstance(node, ast.ImportFrom)},
@@ -1555,12 +1555,13 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
             test_job_tui.read(session)
             painted = "\n".join(session.frame(24, 120).lines)
             session.key("open")
+            session.key("end")    # 09R: the review's row; its pane says why it is held
             opened = "\n".join(session.frame(24, 120).lines)
         for text in (painted, opened):
             self.assertIn("BLOCKED", text)
         self.assertNotIn("Review held: review report missing", painted)
         self.assertIn("Review held: review report missing", opened)
-        self.assertIn("review (role)" + " " * 9 + "held", opened)
+        self.assertRegex(opened, r"\n> 2  review \(role\)  +— +— +— +held")   # 09R: the Phases list row
 
     def test_the_hold_survives_its_runtime_stopping_on_every_surface(self):
         """M386388 after expiry reclaim: the same frozen attempt, now ceased.
@@ -1590,6 +1591,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
                     test_job_tui.read(session)
                     painted = "\n".join(session.frame(24, 120).lines)
                     session.key("open")
+                    session.key("end")    # 09R: the review's row; its pane says why it is held
                     opened = "\n".join(session.frame(24, 120).lines)
                 for text in (status, listed, detail, painted, opened):
                     self.assertIn(expected, text)
@@ -1597,7 +1599,7 @@ class AFrozenReviewWithoutAReportIsBlocked(unittest.TestCase):
                 self.assertNotIn("Review held: review report missing", painted)
                 for text in (status, listed, detail, opened):
                     self.assertIn("Review held: review report missing", text)
-                self.assertIn("review (role)" + " " * 9 + row, opened)
+                self.assertRegex(opened, r"\n> 2  review \(role\)  +— +— +— +" + row)   # 09R: the Phases list row
         # A stopped review that never froze is no hold; genuine parallel work still leads.
         doc = self.job({"disposition": "unable", "review_report": "missing"})
         doc["jobs"][0]["stages"][1]["attempt_diagnostics"]["cause"] = stopped
@@ -2098,7 +2100,9 @@ class ReviewReportVisibility(report_fixtures.SelectedBase):
         held, end = self.review(json.dumps({"schema": "baton.review-uncertainty/1", "findings": "Cannot decide"}))
         self.check(None, end)
         self.assertIn("uncertainty", end)
-        self.assertIn("owner decision", end["held_reason"])
+        # 09V: delivered to its owner, the uncertain ending settles like a verdict ending.
+        self.assertEqual((end["outcome"], end["cleaned_up"], end["verdict_id"]), ("uncertain", True, None))
+        self.assertIsNotNone(end["owner_item"])
         from baton_v12.job_manager import review_uncertainty
         [item] = review_uncertainty.items_of(held.job)
         self.assertEqual(item["destination"], "baton.slaw")

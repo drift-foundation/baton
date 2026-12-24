@@ -886,7 +886,7 @@ def hard_eligible(store, stage):
     return _eligible_workers(store, stage, before_tier=True)
 
 
-def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_only=False):
+def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_only=False, settled=None):
     """Shared reservation/status eligibility; this read never reserves a worker. SLOT_ONLY (084T): only the facts of
     the stage itself -- lane, profile, image upgrade and independence -- that a binding set's other slots are held to
     before their stage runs (`cost_tier.narrow`); nothing an attempt or its authors decide."""
@@ -940,13 +940,20 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
         eligible = [worker for worker in eligible if worker["participant"] == destination]
         # 084T (review r2 C-b): and only what the Run may run there -- its tier map entry, its named provider.
         from . import cost_tier
-        eligible, answer_cause = cost_tier.answer_candidates(store, stage, eligible)
+        eligible, answer_cause, needs = cost_tier.answer_candidates(store, stage, eligible)
         if answer_cause is not None:
+            # Owner ruling 2026-12-24: the same structured refusal as a template stage's -- the stack's stop, each
+            # lacking entry's own `pool set-tier`, then the start, as exits (`cost_tier.untiered_exits`).
+            held_exits = cost_tier.untiered_exits(cost_tier.facts(store), needs=needs) if needs else None
             refusal = ContractRefusal("refused", "precondition", f"stage {name_value(stage['stage_id'])} answers a "
                                       f"request addressed to {name_value(destination)}, and {answer_cause}")
             refusal.impossible = _decision("cost-tier", stage["stage_id"],
                                            f"it answers a request addressed to {destination}, and {answer_cause}",
-                                           [SET_TIER_FIX, CANCEL_FIX])
+                                           [SET_TIER_FIX, CANCEL_FIX], cost_tier.UNTIERED_SET_ADVICE if needs else None,
+                                           held_exits)
+            if held_exits:
+                from .. import exits as carried_exits
+                carried_exits.attach(refusal, held_exits)
             raise refusal
         if not eligible:
             # SAY WHICH FACT REMOVED IT, in the order the filters ran above.
@@ -987,7 +994,7 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
     tiering = None
     if destination is None and eligible:
         from . import cost_tier
-        eligible, tiering = cost_tier.narrow(store, stage, eligible)
+        eligible, tiering = cost_tier.narrow(store, stage, eligible, settled=settled)
         survivors.append(("cost-tier", list(eligible)))
     if not eligible:
         # 05B (owner 2026-12-16): AN EMPTY CANDIDATE SET IS NEVER A WAIT. No
@@ -1005,6 +1012,11 @@ def _eligible_workers(store, stage, excluded=None, *, before_tier=False, slot_on
                 f"{name_value(stage['profile_digest'])} after hard "
                 f"independence exclusions", durable=True)
         refusal.impossible = impossible
+        if impossible.get("exits"):
+            # 09L (review r2): THE RAISED REFUSAL CARRIES THE DECISION'S EXITS, attached once here, so every layer that
+            # reports it (`manager._reason`, `exits.carried`) prints the same commands.
+            from .. import exits as carried_exits
+            carried_exits.attach(refusal, impossible["exits"])
         raise refusal
     return generation, lane, eligible, ranks, tiering
 
@@ -1138,9 +1150,13 @@ def _add_worker_fix(lane):
 def _decision(filter_name, stage_id, cause, fixes, advice=None, exits=None):
     """R144: EXITS, when given, are the decision's instance-resolved commands as data (`baton_v12.exits`), beside the
     05B fix templates; readers print each argv verbatim (`job_observation.impossible_commands`)."""
+    from .. import command_line
     fixes = list(fixes)
+    # 09L: a decision whose only commands are its exits names those (`command_line.named`, templates labelled).
+    shown = fixes or [command_line.named(one["command"], one.get("fill")) if one["command"] else one["text"]
+                      for one in exits or []]
     message = (f"stage {name_value(stage_id)} can never be admitted as frozen: {cause}. Owner decision needed"
-               + (f" ({advice})" if advice else "") + ": " + " | ".join(fixes))
+               + (f" ({advice})" if advice else "") + ": " + " | ".join(shown))
     return dict(state="DECISION", filter=filter_name, stage_id=stage_id, cause=cause, fixes=fixes,
                 **({"advice": advice} if advice else {}), **({"exits": exits} if exits else {}), message=message)
 
@@ -1184,6 +1200,11 @@ def _emptied(store, stage, lane, generation, survivors, chosen, tiering=None):
         # is not helped by another worker.
         fixes = ([CANCEL_FIX] if (tiering or {}).get("awaits") else [_add_worker_fix(lane), CANCEL_FIX]
                  if (tiering or {}).get("unbound") else [SET_TIER_FIX, _add_worker_fix(lane), CANCEL_FIX])
+        if (tiering or {}).get("never") is not None:
+            # 09L (Drift 00D): no tier map entry and no added worker can admit it (`cost_tier.frozen_never`): neither
+            # is offered; its exits, as argv data, are the draft candidate, this Run's cancellation and a successor Run
+            # at each tier a fresh binding runs whole (`cost_tier.never_exits`). No 05B template beside them.
+            fixes, held_exits = [], cost_tier.never_exits(store, stage, tiering["never"])
     else:
         # 05C (SCH-3b): required diversity is a floor at the VENDOR level.
         pool = {w["worker_id"]: w for w in active_pool_document(store).get("workers", [])}
@@ -1223,7 +1244,10 @@ def admission_impossible(store, stage, excluded=None):
     try:
         generation, lane, eligible, _, tiering = _eligible_workers(store, stage, excluded)
     except ContractRefusal as refusal:
-        return getattr(refusal, "impossible", None)
+        # 09L (review r2): the decision's exits are the raised refusal's own (`exits.carried`), never rebuilt.
+        from .. import exits as carried_exits
+        impossible, held = getattr(refusal, "impossible", None), carried_exits.carried(refusal)
+        return dict(impossible, exits=held) if impossible is not None and held else impossible
     from .native_handoffs import pending_answer_destination
     locks = worker_lock.applying(store)
     kind, stage_id = stage["kind"], stage["stage_id"]
@@ -1426,6 +1450,8 @@ def reserve(store, stage, *, excluded=None, publish_exclusions=False, temp_space
     # 05U: the selector a WAIT refusal prints, resolved before the transaction (DB-1).
     from . import account_pause
     pause_selector = account_pause.selector_before(store)
+    # Owner ruling 2026-12-24: the terminal Runs a first binding's load leaves out, read before the transaction.
+    settled = load_settled(store, stage)
     signature = job_signature(
         "allocation.reserve", {"assignment_id": assignment_id,
                                "stage_id": stage["stage_id"],
@@ -1463,7 +1489,7 @@ def reserve(store, stage, *, excluded=None, publish_exclusions=False, temp_space
         correction_hold.require_unheld(store, stage["job_id"],
                                        f"reserving a worker for stage "
                                        f"{name_value(stage['stage_id'])}")
-        generation, lane, eligible, ranks, tiering = _eligible_workers(store, stage, excluded)
+        generation, lane, eligible, ranks, tiering = _eligible_workers(store, stage, excluded, settled=settled)
         # 02Y: A LOCKED WORKER TAKES NO NEW ADMISSION, bound or not; its
         # live allocations are left alone.
         from . import worker_lock
@@ -1545,10 +1571,14 @@ def reserve(store, stage, *, excluded=None, publish_exclusions=False, temp_space
             # 084T: under a tier map the binding sets already ranked the slot's candidates (SCH-3b among the
             # feasible sets); that order is kept. Then THE ONE ORDER (`preference`, 084L2) that
             # `cost_tier.binding_sets` ranks by too: identity distance, then a worker composed for the stage's lane.
+            # Owner ruling 2026-12-24: then the worker busy with fewer other Runs (`worker_load`), then SCH-3a's least
+            # recently assigned, then worker id.
             mapped = list((tiering or {}).get("sets") or ())
+            load = ({} if settled is None else
+                    worker_load(store, [worker["worker_id"] for worker in available], settled, besides=stage["job_id"]))
             available.sort(key=lambda worker: (mapped.index(worker["worker_id"]) if worker["worker_id"] in mapped else 0,
                            *preference(ranks.get(worker["worker_id"], 0), int(not home_lane(worker, lane))),
-                           last.get(worker["worker_id"], ""), worker["worker_id"]))
+                           load.get(worker["worker_id"], 0), last.get(worker["worker_id"], ""), worker["worker_id"]))
         selected = available[0]
         policy = (temp_space(generation, selected["worker_id"])
                   if temp_space is not None else None)
@@ -2436,6 +2466,38 @@ def slot_assignment(store, job_id, role):
         row.pop("assignment_id")
         return dict(row, job_id=job_id, role=role)
     return None
+
+
+def worker_load(store, worker_ids, settled, *, besides=None):
+    """Owner ruling 2026-12-24: THE ONE LOAD MEASURE a first binding is spread by. For each of WORKER_IDS, the number
+    of Runs other than BESIDES it is busy with: the Runs that are not terminal holding an unreleased allocation of it
+    (`admission_drain.live_allocations`) or binding it to a slot (`admission_drain.outstanding_bindings`), SETTLED
+    being the terminal Runs (`load_settled`, read before the caller's transaction). A preference among otherwise-equal
+    choices only (`cost_tier.binding_sets`, `reserve`): it never makes a worker ineligible and never moves a
+    binding."""
+    from .admission_drain import live_allocations, outstanding_bindings
+    busy = {one: set() for one in worker_ids}
+    for row in outstanding_bindings(store, settled=settled):
+        busy.get(row["worker_id"], set()).add(row["job_id"])
+    live = live_allocations(store, settled=settled)
+    if live:
+        runs = {stage["stage_id"]: stage["job_id"] for stage in submission.stage_rows(store)}
+        for row in live:
+            busy.get(row["worker_id"], set()).add(runs.get(row["stage_id"], row["stage_id"]))
+    return {one: len(held - {besides}) for one, held in busy.items()}
+
+
+def load_settled(store, stage):
+    """Owner ruling 2026-12-24: the terminal Runs `worker_load` leaves out, read BEFORE a reservation's transaction
+    (`admission_drain.terminal_runs` is asked outside one) -- or None when the reservation of STAGE binds nothing
+    afresh (`cost_tier.binds_afresh`), so no load is read."""
+    from . import cost_tier
+    from .admission_drain import bound_runs, terminal_runs
+    if not cost_tier.binds_afresh(store, stage):
+        return None
+    held = {row["stage_id"] for row in allocation_rows(store) if row["allocation_state"] != "released"}
+    jobs = set(bound_runs(store)) | {one["job_id"] for one in submission.stage_rows(store) if one["stage_id"] in held}
+    return terminal_runs(store, sorted(jobs))
 
 
 def answer_allocation(store, assignment_id):

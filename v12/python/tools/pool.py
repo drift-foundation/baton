@@ -1400,19 +1400,7 @@ def _composed_work(held, work_id):
 def compose(place, *, into, stream=sys.stdout, admit_into_pool=False,
             **selection):
     """Compose, write ONE new file, and only then -- if asked -- admit."""
-    chosen = selection.get("provider_selection") or {}
     held = read_configuration(place)
-    if chosen.get("requested_model"):
-        # 05Q (review r3): and the vendor of the entries naming its model
-        # and its model@level, against this instance's catalog (its overlay
-        # included), before anything is written.
-        from baton_v12.job_manager import model_catalog
-        try:
-            catalog = model_catalog.for_instance(model_catalog.destination_of(held))
-            model_catalog.resolve(chosen.get("provider"), chosen["requested_model"], catalog)
-            model_catalog.resolve_pair(chosen.get("provider"), chosen["requested_model"], chosen.get("reasoning_level"), catalog)
-        except model_catalog.CatalogRefusal as refusal:
-            raise PoolRefusal(str(refusal) + ". Nothing was changed.") from None
     answer = composed(held, **selection)
     body = json.dumps(answer["worker"], indent=1, sort_keys=True) + "\n"
     written = _written_fresh(into, body)
@@ -1512,32 +1500,31 @@ def repository_bound(worker):
 
 
 def recompose_template(worker, deployment, selector=None):
-    """06D: THE ONE repair of a worker naming no reasoning level: `pool
-    compose-worker` generated from the flags it requires and the operands
-    the worker's document records, plus `--reasoning-level <level>`; then
-    the worker is replaced (remove-worker, add-worker --worker), generated
-    the same way."""
+    """06D: THE ONE repair of a worker whose selection a check refuses (09Y: one naming no provider; its own model,
+    level and identity are history the tier map supersedes): `pool compose-worker` generated from the flags it
+    requires and the operands the worker's document records; then the worker is replaced (remove-worker,
+    add-worker --worker), generated the same way."""
     from baton_v12.job_manager import templates
     held = recorded_composition(worker)
     chosen = held["provider_selection"] or {}
     short = templates.short_name(composed_for(worker))
     recorded = {"deployment": deployment, "worker_id": held["worker_id"], "role": held["role"],
                 "participant": held["participant"], "image_reference": None, "image_digest": held["image_digest"],
-                **{key: chosen.get(key) for key in ("cli_build", "provider", "requested_model", "reported_identity")},
+                **{key: chosen.get(key) for key in ("cli_build", "provider")},
                 **({"service_tier": chosen["service_tier"]} if "service_tier" in chosen else {}),
                 "network": held["network"], "credential_sources": held["credential_sources"],
                 "credential": held["credentials"] or [None], **(held["resource_bounds"] or {}),
                 "workspace_group": held["workspace_group"], "task_document": held["task_document"],
                 "record": held["record_path"], "checkout": None, "work_id": held["work_id"], "template": short,
                 **({"verifier_layout": None} if held["verifier_layout"] else {"legacy_verifier_layout": True})}
-    command, fill = template(generated(VERB_COMPOSE, recorded), ["--reasoning-level", "<level>"])
+    command, fill = template(generated(VERB_COMPOSE, recorded))
     remove = generated("remove-worker", {"worker_id": worker.get("worker_id"), "instance": selector,
                                          "request_id": "<remove-request-id>"})
     add = add_worker_words(None, selector, template=short, worker_id=worker.get("worker_id"),
                            request_id="<add-request-id>", document="<into>")
     replace = [shlex.join(template(words)[0]) for words in (remove, add)]
     return {"label": "recompose", "command": command, "fill": fill,
-            "text": "compose it again naming its level, then replace it: `" + "` and `".join(replace) + "`"}
+            "text": "compose it again, then replace it: `" + "` and `".join(replace) + "`"}
 
 
 def add_worker_words(role, selector="<instance.json>", template="<template>", **named):
@@ -1655,6 +1642,76 @@ def check(place, *, stream=sys.stdout):
     return 0
 
 
+# 09Y (DESIGN SCH-3c, owner rulings 2026-12-20/21, Job 084 item 1): the flags that named a worker's own model, level
+# or reported identity, per verb. The tier map names each assignment's, so they are no longer options: `main` reads
+# them from the words before parsing (`removed_in`) and refuses them by one structured refusal (`removed_choice`),
+# never argparse's usage error and whatever word follows them.
+REMOVED_CHOICES = {"add-worker": ("--model", "--reported-identity", "--reasoning-level"),
+                   "compose-worker": ("--requested-model", "--reported-identity", "--reasoning-level")}
+
+
+def removed_in(words):
+    """`(verb, removed flags WORDS names, in the order typed)`: WORDS is the `pool` command's own, its verb first."""
+    verb = words[0] if words else None
+    named = [word.split("=", 1)[0] for word in words]
+    return verb, sorted((flag for flag in REMOVED_CHOICES.get(verb, ()) if flag in named), key=named.index)
+
+
+def _verb_options(verb):
+    """The option strings `pool VERB` takes (its parser's own), so a removed flag's retry never drops one."""
+    import argparse
+    for action in command_line()._actions:
+        if isinstance(action, argparse._SubParsersAction) and verb in action.choices:
+            return set(action.choices[verb]._option_string_actions)
+    return set()
+
+
+def _parses(words):
+    """Whether WORDS is a `pool` command line this parser takes (nothing printed)."""
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            command_line().parse_args(words)
+    except (SystemExit, command_errors.CommandRefusal):
+        return False
+    return True
+
+
+def removed_choice(verb, words, removed):
+    """09Y: THE ONE REFUSAL of a removed model/level/identity flag (`removed_in`), raised before anything is parsed:
+    the tier map chooses each assignment's model, so the exits are the same command without them, then
+    `pool_apply.tier_map_steps`. The retry drops every removed flag with its value. A `flag=VALUE` word goes whole; a
+    bare FLAG takes the word after it as its value unless that word is another removed flag, one of the verb's own
+    options (`--memory=16G` stays: owner ruling 2026-12-24, no other flag is ever dropped) or the command without it
+    is not one this parser takes (`--model W ...`: W is the worker id) -- the first such reading, values taken first
+    (owner ruling 2026-12-24: a removed flag's value never stays in the printed retry)."""
+    import itertools
+    from tools import cli_renames, pool_apply
+    flags = set(removed)
+    bare = [index for index, word in enumerate(words) if word in flags]
+    joined = {index for index, word in enumerate(words) if word.split("=", 1)[0] in flags and "=" in word}
+    options = _verb_options(verb)
+    takeable = [index for index in bare if index + 1 < len(words) and index + 1 not in set(bare) | joined
+                and words[index + 1].split("=", 1)[0] not in flags | options]
+
+    def without(taken):
+        dropped = set(bare) | joined | {index + 1 for index in taken}
+        return [word for index, word in enumerate(words) if index not in dropped]
+
+    readings = [without(chosen) for count in range(len(takeable), -1, -1)
+                for chosen in itertools.combinations(takeable, count)]
+    kept = next((one for one in readings if _parses(one)), readings[0])
+    place = cli_renames._take(kept, "--instance")[0] or "<instance>"
+    return pool_apply._refusal(
+        "`pool " + verb + "` takes no " + ", no ".join(removed) + ": a worker is a provider account in an image, and "
+        "the instance's tier map chooses the model@level (and the identity its provider reports) each assignment "
+        "runs. Read the model menu with `pool models`, map a tier with `pool set-tier`, and run the command without "
+        + ("it" if len(removed) == 1 else "them") + " (the commands below).",
+        ("again", ["pool", *kept], "the same command without " + " and ".join(removed)),
+        *pool_apply.tier_map_steps(place))
+
+
 class _Renamed(argparse.Action):
     """04S: the deployment.json-only admit is gone from `add-worker`; say the new spelling."""
 
@@ -1719,12 +1776,6 @@ def command_line():
                         help="the instance's default verification command, as ONE string split like a shell line "
                              "(e.g. 'sh tests/verify.sh'; `job create --verification` instead takes one word per flag); "
                              "the first worker writes the instance's task document from it")
-    adding.add_argument("--model", default=None, help="the selected model (required; the model catalog gives its vendor, family and cost tier)")
-    adding.add_argument("--reported-identity", default=None,
-                        help="the exact identity the provider reports for --model")
-    adding.add_argument("--reasoning-level", default=None, metavar="LEVEL",
-                        help="the model's reasoning level, passed verbatim to the provider CLI on every start (required "
-                             "with --model; the CLI decides which levels it accepts)")
     adding.add_argument("--participant", default=None, help="default: worker.W")
     adding.add_argument("--image-reference", default=None, help="override the image record (with --image-digest, "
                                                                 "--cli-build and a verifier layout)")
@@ -1742,8 +1793,8 @@ def command_line():
     adding.add_argument("--template", default=None, metavar="T",
                         help="required (07U): the job template the worker is composed for, e.g. implementation-review/4; "
                              "naming a configured worker W with only --template rebuilds it in place for T from its own "
-                             "recorded selections (network, image, layout, participant, account, model and record "
-                             "kept, the record read again: a repository record from --checkout)")
+                             "recorded selections (network, image, layout, participant, account and record kept, the "
+                             "record read again: a repository record from --checkout)")
     resources_arguments(adding, "the worker's ")
     removing = verbs.add_parser(
         "remove-worker", help="drop one worker from the instance's install-inputs.json and apply it with the "
@@ -1870,17 +1921,10 @@ def command_line():
                                 "publication)")
     composing.add_argument("--provider", default=None,
                            help="explicitly opt in to provider policy /2")
-    composing.add_argument("--requested-model", default=None)
-    composing.add_argument("--reported-identity", default=None,
-                           help="owner-selected exact identity reported for the selector")
     composing.add_argument("--service-tier", default=None,
                            help="optional provider service tier, only where "
                                 "the selected provider and CLI build realize "
                                 "it; omitted means none is requested")
-    composing.add_argument("--reasoning-level", default=None,
-                           help="the reasoning level of --requested-model, "
-                                "passed verbatim to the provider CLI on every "
-                                "start (every role but publication)")
     composing.add_argument("--network", default=None,
                            help="the approved OCI network name (every role "
                                 "but publication, which reaches none)")
@@ -1956,8 +2000,12 @@ def main(argv=None, *, stream=None, runner=None):
     stream = sys.stdout if stream is None else stream
     from baton_v12.worker_manager import temp_space
     from tools import worker_image_upgrade, pool_policy, worker_image_install
-    taken = command_line().parse_args(argv)
+    words = sys.argv[1:] if argv is None else list(argv)
+    verb, removed = removed_in(words)
+    taken = None if removed else command_line().parse_args(argv)
     try:
+        if removed:
+            raise removed_choice(verb, words, removed)
         if taken.verb == "policy-identity":
             print(worker_image_upgrade.file_identity(read_configuration(taken.deployment)), file=stream)
             return 0
@@ -1970,12 +2018,11 @@ def main(argv=None, *, stream=None, runner=None):
             return check(taken.inputs, stream=stream)
         if taken.verb in (VERB, "remove-worker"):
             from tools import pool_apply
-            # 05Q: an unset --reasoning-level is no operand, so a request
-            # receipt written before the option existed still replays; 07U:
-            # nor is an unset --template (a receipt from before it existed); 099: nor unset --cpus / --memory.
+            # 07U: an unset --template is no operand, so a request receipt written before the option existed still
+            # replays; 099: nor unset --cpus / --memory; 09Y: nor the removed model flags (refused above).
             selection = {name: value for name, value in sorted(vars(taken).items())
                          if name not in ("request_id", "instance")
-                         and not (name in ("reasoning_level", "template", "cpus", "memory") and value is None)}
+                         and not (name in ("template", "cpus", "memory") and value is None)}
             if taken.verb == VERB:
                 perform = lambda said: pool_apply.add_worker(taken.instance, taken.worker_id, taken, stream=said,
                                                              runner=runner)
@@ -2047,13 +2094,9 @@ def main(argv=None, *, stream=None, runner=None):
                     role=taken.role, participant=taken.participant,
                     image_reference=taken.image_reference,
                     image_digest=taken.image_digest,
-                    provider_selection=(dict({"provider": taken.provider,
-                        "requested_model": taken.requested_model,
-                        "reported_identity": taken.reported_identity,
-                        "cli_build": taken.cli_build},
-                        **({} if taken.service_tier is None else {"service_tier": taken.service_tier}),
-                        **({} if taken.reasoning_level is None else {"reasoning_level": taken.reasoning_level}))
-                        if any(value is not None for value in (taken.provider, taken.requested_model, taken.reported_identity, taken.service_tier, taken.reasoning_level)) else None),
+                    provider_selection=(dict({"provider": taken.provider, "cli_build": taken.cli_build},
+                        **({} if taken.service_tier is None else {"service_tier": taken.service_tier}))
+                        if any(value is not None for value in (taken.provider, taken.service_tier)) else None),
                     resource_bounds={"cpu_millis": taken.cpu_millis, "memory_bytes": taken.memory_bytes},
                     cli_build=taken.cli_build, network=taken.network,
                     credential_sources=taken.credential_sources,
@@ -2077,8 +2120,6 @@ def main(argv=None, *, stream=None, runner=None):
             # 06D: this same command, in the owner's own spelling, naming what it lacks.
             adding = taken.verb == VERB
             flag = {"provider": ("--account", "<account>") if adding else ("--provider", "<provider>"),
-                    "identity": ("--reported-identity", "<identity>"),
-                    "model": ("--model" if adding else "--requested-model", "<model>"), "level": ("--reasoning-level", "<level>"),
                     "template": ("--template", "<template>")}
             command, fill = template(["pool", *(sys.argv[1:] if argv is None else argv)],
                                      [word for one in missing for word in flag[one]])

@@ -216,6 +216,12 @@ def _template(operands):
     return template_command.main(operands)
 
 
+def _mail(operands):
+    """092 M1: `mail setup|send|list|show`, cross-team mail (v12/docs/MAIL.md)."""
+    from tools import mail_command
+    return mail_command.main(operands)
+
+
 def _noun(name, fallback=None, own=None):
     """01L S6a: a new noun whose verbs the rename table owns.
 
@@ -294,6 +300,8 @@ COMMANDS = {
     "pool": _pool,
     # 084A1: job templates are files a team installs (DESIGN SCH-1c).
     "template": _template,
+    # 092 M1: cross-team mail between the teams of one host.
+    "mail": _mail,
 }
 
 
@@ -316,6 +324,7 @@ COMMAND_HELP = {
     "admin": "Store conversion, display IDs, recovery sets and writer qualification.",
     "attempt": "Read one attempt's logs and diagnostics.",
     "template": "Check, install, list and show job templates (JSON files).",
+    "mail": "Set up this team's mailbox and send, list and show messages to other teams.",
 }
 
 
@@ -375,26 +384,39 @@ def main(argv=None):
     # 082 (review r1): every command an owner below names completes with THIS selector, as the operator typed it.
     end = argv.index("--") if "--" in argv else len(argv)
     chosen = next((typed(word.split("=", 1)[1]) for word in argv[:end] if word.startswith(INSTANCE + "=")), None)
+    resolved = []
     if chosen is None and not command_errors.flags_given(argv[:end], AUTHORITY_PAIR):
         # Review r2: with --instance omitted a verb runs on this command's own instance (`instance.own_selector`, 059),
         # so that is the selector its printed commands name; none (a source run) leaves the labelled blank.
         # J143 (review r1 C-a): read ONCE, here, before any store is opened (DB-1), and never for a command that
         # names its Authority by store and UUID: that pair is checked before any default (05O).
-        from tools import instance
-        try:
-            chosen = instance.own_selector()
-        except (instance.InstanceRefusal, OSError, ValueError):
-            chosen = None
+        chosen = _own()
+        resolved.append(chosen)
+    # 09K (round 3): THE ONE resolution of the default instance. The leaf that takes a selection is handed it as its
+    # own selector operand (`command_line.OWN`, `command_errors.own_instance`, `job_finish.with_own_instance`); no
+    # leaf resolves it. Asked only when a leaf takes it, so a selector combination is still refused before any
+    # default (05O review R4) -- and read at most once (the value above when it was read).
+    handed = None if chosen is not None and not resolved else [lambda: resolved[0] if resolved else _own()]
     from baton_v12 import command_line
-    token = command_line.SELECTED.set(chosen)
+    token, owned = command_line.SELECTED.set(chosen), command_line.OWN.set(handed)
     try:
         return _selected_main(argv)
     finally:
+        command_line.OWN.reset(owned)
         command_line.SELECTED.reset(token)
 
 
 # 05O: the Authority named by its store and UUID instead of --instance.
 AUTHORITY_PAIR = ("--authority-store", "--authority-uuid")
+
+
+def _own():
+    """This command's own instance (`instance.own_selector`), or None: a release's or a source run's command."""
+    from tools import instance
+    try:
+        return instance.own_selector()
+    except (instance.InstanceRefusal, OSError, ValueError):
+        return None
 
 
 def _selected_main(argv):

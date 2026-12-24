@@ -1134,6 +1134,7 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
     # 05U: accounts paused for this instance, and the workers each pause holds.
     from . import account_pause
     pauses = account_pause.report(store, selector)
+    logins = account_pause.login_report(store)  # owner ruling 2026-12-24: the workers that share one broker login
     return dict(locks=dict(workers=locks["workers"], accounts=shown), paused_accounts=pauses["accounts"], instance_id=instance_id, observed_at=store._now(), drain=drain,
                 stop=execution_state(store), pending_stops=pending_stops(store), safety=safety(store, control),
                 lossless_stop_history=_records(store._connection, LOSSLESS_KIND),
@@ -1145,7 +1146,8 @@ def report(store, control, authority, instance_id, *, target=None, authority_sto
                 permits=permits,
                 **({} if jobs is not None else {"jobs": result["jobs"]}),
                 workers=[dict(worker_safety(store, control, worker_id, entries=entries, locks=locks,
-                                            selector=selector), paused=pauses["workers"].get(worker_id, []))
+                                            selector=selector), paused=pauses["workers"].get(worker_id, []),
+                                 shared_login=logins.get(worker_id, []))
                          for worker_id in workers])
 
 

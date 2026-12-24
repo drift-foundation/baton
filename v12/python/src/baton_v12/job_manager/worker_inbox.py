@@ -19,6 +19,9 @@ DELIVERY = "worker-inbox.delivery"
 FETCHED = "worker-inbox.fetched"
 REFUSED = "worker-inbox.refused"
 MAX_REASON = 512
+# 092 M3: a classified mail post (`mail.post_record`) reaches a worker as another team's message, never as owner
+# guidance: this kind, with origin {kind: mail, work_id, thread, team, message_id}.
+MAIL = "mail.message"
 
 
 def sequence(value):
@@ -55,14 +58,34 @@ def _work_posts(store, authority, job_id):
     # work_discussion is owner-authenticated at write time. Do not use
     # work_messages here: those are worker-authored requests and replies,
     # and must never be promoted to standing owner guidance.
+    from .. import mail
     works = dict.fromkeys(row["work_id"] for row in main_thread._job(store, job_id))
     for work_id in works:
         for post in authority.work_discussion(work_id)["posts"]:
-            entry = dict(message_id="work.post:" + digest({"work_id": work_id, "operation_id": post["operation_id"]})[7:],
-                         author=post["author"], kind=main_thread.RULING, body=post["body"], supersedes=[],
-                         origin={"kind": "work-thread", "work_id": work_id, "thread": post["thread"]})
+            identity = "work.post:" + digest({"work_id": work_id, "operation_id": post["operation_id"]})[7:]
+            record = mail.post_record(post["thread"], post["body"])
+            if record is not None:
+                # 092 M3 (plan 3.2): only a post that is mail by the one classification -- a `mail-*` thread AND a
+                # valid record line -- is another team's message; every other post stays owner guidance.
+                # 09T: `position` is the post's Authority position (host side only: `_entry` never passes it on),
+                # which the Run's mail cutoff is compared with (`mail_delivery.unhandled`).
+                entry = dict(message_id=identity, author=post["author"], kind=MAIL, body=post["body"],
+                             origin={"kind": "mail", "work_id": work_id, "thread": post["thread"],
+                                     "team": record["team"], "message_id": record["message_id"]},
+                             position=post["seq"])
+            else:
+                entry = dict(message_id=identity, author=post["author"], kind=main_thread.RULING, body=post["body"],
+                             supersedes=[], origin={"kind": "work-thread", "work_id": work_id, "thread": post["thread"]})
             check_ruling_size(entry)
             yield entry
+
+
+def inherited(store, authority, job_id):
+    """The main-thread entries of the Run's bound predecessors (`run_lineage_in`), oldest Run first: guidance a
+    replacement Run inherits. Read only."""
+    from .job_control import run_lineage_in
+    return [entry for prior in reversed(run_lineage_in(store._connection, job_id)[1:])
+            for entry in main_thread.read(store, authority, prior)["entries"]]
 
 
 def check_ruling_size(record):
@@ -85,16 +108,15 @@ def read(store, authority, job_id, *, after=0, limit=MAX_ENTRIES):
     sequence(after)
     if type(limit) is not int or not 1 <= limit <= MAX_ENTRIES:
         _refuse("an inbox page holds between 1 and 128 entries")
-    from .job_control import run_lineage_in
-    inherited = [entry for prior in reversed(run_lineage_in(store._connection, job_id)[1:])
-                 for entry in main_thread.read(store, authority, prior)["entries"]]
     main = main_thread.read(store, authority, job_id)
     # Main retains its display order and identity. Newly observed Work posts
     # follow it; later reads cannot insert either source below a seen cursor.
     # Work posts have their own namespace, shared across attempts and Jobs of
     # the Work, while the publication identity and sequence remain Job-local.
-    for entry in [*inherited, *main["entries"], *_work_posts(store, authority, job_id)]:
+    for entry in [*inherited(store, authority, job_id), *main["entries"], *_work_posts(store, authority, job_id)]:
         operands = {"job_id": job_id, "entry": _entry(entry)}
+        if "position" in entry:
+            operands["position"] = entry["position"]
         operation = PUBLICATION + ":" + digest({"job_id": job_id, "message_id": entry["message_id"]})[7:]
 
         def publish(connection, operands=operands):

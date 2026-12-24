@@ -2518,7 +2518,10 @@ class ManagedPreparation:
             if preparation["state"] in LIVE_MEMBER_STATES:
                 end_integration_execution(self._jobs, self._control, execution_attempt_id=preparation["execution_attempt_id"],
                                           outcome="failed", exclusion=exclusion, port=self._port)
-        own = operations.clean_up_cancelled(stage, job, reason=reason)
+        # Its runtime-quiescence gate stays for the integration's own recovery when the target carries the publication
+        # (asked once the runtime is gone); an apply that never published is settled here, its gate with it.
+        own = operations.clean_up_cancelled(stage, job, reason=reason,
+                                            keep_gate=lambda: self._runtime.published_apply(orchestration))
         if own is not None and own["state"] != "released":
             raise ContractRefusal("refused", "precondition",
                                   f"cancelled managed apply {stage['attempt_id']}: {own.get('why')}; its capacity stays "

@@ -7,8 +7,14 @@ SELECTED = dict(provider="claude", requested_model="fixture-selector", reported_
                 reasoning_level="medium")  # 06D: every composed worker names its level
 
 
-def identities(**changes):
-    selected = dict(SELECTED, **changes)
+# 09Y: the members a worker composed under the tier map names none of (the tier map names each assignment's).
+MODEL_MEMBERS = ("requested_model", "reported_identity", "reasoning_level")
+
+
+def identities(*, without=(), **changes):
+    """A composed worker's selection and identities; WITHOUT names selection members it omits (`MODEL_MEMBERS`: a
+    model-free worker)."""
+    selected = {key: value for key, value in dict(SELECTED, **changes).items() if key not in without}
     value = next_run_bindings.deployment_identities(image_reference="fixture/image:simulated",
         image_digest="sha256:" + "a" * 64, cli_build=selected["cli_build"], provider_network="bridge",
         runtime_uid=None, turn_seconds=30, verification_seconds=30, implementer_invocations=1,

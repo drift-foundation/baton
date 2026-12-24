@@ -24,7 +24,9 @@ CONTEXT_LABEL = "context-label-invalid"
 CONTEXT_RECEIPT = "context-receipt-invalid"
 ATTRIBUTION = "provider-attribution-invalid"
 TEMP_SPACE = "temp-space"
-REASONS = frozenset((ENTRY_NOT_ANCESTOR, LINE_HEAD_MOVED, INVALID_RESPONSE, CONTEXT_LABEL, CONTEXT_RECEIPT, ATTRIBUTION, TEMP_SPACE))
+# 09S: a launch carrying mail whose complete prompt is over its bound (`provider_policy.conversation.too_long`).
+MAIL_PROMPT = "mail-prompt-too-long"
+REASONS = frozenset((ENTRY_NOT_ANCESTOR, LINE_HEAD_MOVED, INVALID_RESPONSE, CONTEXT_LABEL, CONTEXT_RECEIPT, ATTRIBUTION, TEMP_SPACE, MAIL_PROMPT))
 # The refusal classes allowed to carry a reason code, and the one code a
 # temp-space refusal carries.
 REASONED = ("TaskRefusal", "TempSpaceRefusal")

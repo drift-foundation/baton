@@ -184,9 +184,11 @@ class OfflineJobStatus(test_connected_creation.ConnectedCreationCase,
             until('CLOSED')
             until('QUEUED')
             # 094: the retained findings locator and the phase's lifecycle are diagnostics: `d` shows them as before.
-            os.write(master, b'G\nd')
-            until('Retained findings: ' + locator)
+            # 09R: in the selected phase's pane, below the Phases list; `/` finds the locator there.
+            os.write(master, b'G\nd/Phase COMPLETED\n')
             until('Phase COMPLETED')
+            os.write(master, b'/Retained findings\n')
+            until('Retained findings: ' + locator)
             os.write(master, b'q')
             deadline = time.monotonic() + 10
             while child.poll() is None and time.monotonic() < deadline:
@@ -1004,8 +1006,13 @@ class DecisionCommandAdmission(unittest.TestCase):
             observation_state='available', review_uncertainty=items))
         actions = [one for one in row['next_actions'] if 'review-uncertainty-items' in one['command']]
         self.assertEqual(len(actions), 1)
-        self.operands = {'<job-store>': self.case.job_path, '<authority-uuid>': self.case.config['authority_uuid']}
-        self.assertEqual(self.command(actions[0]['command'])['items'], items)
+        # 09V: the read-only exit is the item's own structured exit, the installed command as printed (its store and
+        # Authority named), one of the DECISION's exits.
+        from baton_v12 import command_line
+        import shlex
+        printed = shlex.split(actions[0]['command'])
+        self.assertEqual(printed[0], command_line.executable())
+        self.assertEqual(self.command(shlex.join(printed[1:]))['items'], items)
         self.assertIsNone(items[0]['verdict'])
         self.assertIsNone(items[0]['automatic_retry'])
 

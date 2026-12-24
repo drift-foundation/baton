@@ -160,6 +160,8 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     "tests.tools.test_job_capture_command",
     # 06C: job export / job load between two installed instances; the same fixture shape.
     "tests.tools.test_job_export",
+    # 09K: the installed default instance and parked status rows; test_job_export's installed fixture shape.
+    "tests.tools.test_own_instance",
     "tests.tools.test_parked_work_nomination",
     "tests.tools.test_parked_work_dependencies",
     "tests.tools.test_stable_work_id",
@@ -391,6 +393,10 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     "tests.tools.test_nine_worker",
                     "tests.tools.test_worker_inbox",
                     "tests.tools.test_work_thread_delivery",
+                    # 092 M3: cross-team mail delivered to a Job's workers, over the same composed fixtures (real
+                    # stores, exchange and workload; scripted provider, recording engine). PARALLEL for
+                    # `test_native_handoffs`' reason: one temporary root per case, no daemon or shared name.
+                    "tests.tools.test_mail_running_job",
     # W110935: the integration worker's additive provider wrapper. PARALLEL:
     # every case owns one temporary root, the process seam is a recording
     # callable and no provider, credential, engine or network is reached.
@@ -707,6 +713,14 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
     # disk-backed root; no store, service, engine or provider.
     "tests.job_manager.test_template_files",
     "tests.tools.test_template_command",
+    # 092 M1: the mail format, post record and mailbox acts (pure, or files under the case's own temporary root), and
+    # `mail setup|send|list|show` over one really installed fixture instance with its real Authority and a receiving
+    # team that is a registry entry and a mailbox under the case's root. PARALLEL: no engine, provider or shared name.
+    "tests.tools.test_mail_envelope",
+    "tests.tools.test_mail_send",
+    # 092 M2: intake and routing (`mail receive`, the manager's hook) over the same installed fixture instance; a move
+    # is `job export` and `job load` into a second fixture instance under the case's root. PARALLEL as above.
+    "tests.tools.test_mail_intake",
     # 084B1a (SCH-1c tier map): `pool set-tier` over a minimal instance selector. PARALLEL: files under the case's
     # own disk-backed root; no store, service, engine or provider.
     "tests.tools.test_tier_map",

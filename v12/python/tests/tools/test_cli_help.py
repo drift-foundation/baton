@@ -1549,6 +1549,10 @@ class LivingDocsStateNoReleaseVersion(unittest.TestCase):
         releasing = (V12 / "docs" / "RELEASING.md").read_text()
         self.assertEqual((releasing.count(self.BEGIN), releasing.count(self.END)), (1, 1))
         self.assertIn(self.BEGIN + "\n## Release history\n", releasing)
+        # INSTALL's move note tells the open-after-integration case by its behaviour, so INSTALL keeps no history.
+        install = (V12 / "INSTALL.md").read_text()
+        self.assertNotIn(self.BEGIN, install)
+        self.assertIn("still\nshows a Job open after `job record-integration` recorded its commit", install)
 
     def test_the_scan_flags_concrete_versions_and_spares_placeholders(self):
         for text in ("baton 12.0.0 (3c0dd082)", "VERSION=" + release_fixture.EXAMPLES[0], "the rc.13 batch", "12.0.0-rc.11", "v12.3.1.",

@@ -185,6 +185,16 @@ reference inputs in `tests/fixtures/` and generate disposable setup data inside
 the test workspace. A test of dossier behavior may create a synthetic
 `work/records/` tree there. Historical paths may appear in citations.
 
+A proof that reads PROVIDER OUTPUT (a transcript, a rollout, a CLI's event
+stream) is tested against CAPTURED REAL output, not only hand-made records
+(owner ruling 2026-12-24: a validator built from hand-made fixtures
+refused every real transcript). The captured files live in `tests/fixtures/`,
+sanitized by a maintained tool beside them that keeps types, member names,
+structure and session links and replaces every other value
+(`tests/fixtures/transcripts/sanitize.py` for the resume transcripts). Refresh
+them whenever a release's worker CLI build changes; a refusal after a refresh
+is a provider format change to review, not a fixture to hand-edit.
+
 Declare any maintained input consumed from outside `v12/` in `CONSUMED_INPUTS`
 in `tools/parallel_test.py`, with its consumers (section 9). A declaration
 cannot turn a semi-transient file into a supported dependency.
@@ -1626,6 +1636,32 @@ Changed expectations:
 - `test_sticky_worker_assignment` and `test_wait_states`: required-diversity causes name the vendor, and the add-worker fix names `--model`.
 - `test_release_onboarding`: its add-worker calls name `--model`/`--reported-identity`.
 
+09Y (owner ruling 2026-12-24, option B; DESIGN SCH-3c, Job 084 item 1) supersedes the three lines above: a worker
+names no model, level or reported identity, and `pool add-worker`/`pool compose-worker` refuse those flags with one
+structured refusal (the same command without them, `pool models`, the `pool set-tier` template). Changed
+expectations:
+- `test_pool`, `test_pool_apply`, `test_codex_selection`: the refusal and its exits; a composed selection names only
+  provider and CLI build; the one recompose template names no model or level; `pool check` prints each worker's
+  provider and account, then the tier map (no new readiness rule: a pool without a map still reads a worker's
+  recorded model, as before); a worker's recorded model from an earlier build stays readable (`older_workers`,
+  simulated); a bare removed flag (`--model` with no value, also before the worker id) and a dash-led value (`--model -1`) get the same refusal, and its printed retry is a command the parser takes. `InstalledPoolCase` maps tier 1 for claude and codex in
+  `setUp` (`TIER_MAPPED`); the reasoning-level spelling rule is the tier-map entry's (`choice_problem`).
+- `test_connected_creation`: its compose-worker fixture names no model and writes a claude tier-1 map entry;
+  the infeasibility case removes it first.
+- `test_release_onboarding`: its add-worker calls name no model flags.
+- `test_cost_tier.TheJobTier` (owner ruling 2026-12-24): a MANUAL research reservation journals the tier map's
+  entry for its worker's provider at the Job's tier (start tier, then the owner's), the published context carries it
+  as the `operation` member, other operations journal none, and a missing entry is refused naming `pool set-tier`.
+- `test_claude_agent.AResearchOperationRunsTheTierMapsModel`: the report's provider argv names the delivered
+  `operation` model; no context runs the worker's own; a malformed or other-provider member is refused.
+- `test_stage_execution.OwnerPacedResearchTurns`: a research phase on a new model-free worker under a tier map
+  launches the real adapter with the map's model, journals its delivery, settles completed and its attribution
+  matches (deterministic provider; the instance's map simulated at `stage_execution._tier_map`).
+  `provider_fixtures.identities(without=MODEL_MEMBERS)` composes that model-free worker.
+- `test_pool_apply`: the removed-flag retry never drops one of the verb's own options (`--memory=16G`, `--cpus 2`).
+- `test_cli_help.LivingDocsStateNoReleaseVersion`: `INSTALL.md` is MARKED; its move note keeps the explicit
+  12.<release>.<patch> cut-off in one marked history section.
+
 Review round 1 additions:
 - `test_pool_apply.ANewRuntimeOrCatalogReMintsThePoolGeneration`: a generation activated without identity is re-derived by `pool refresh` (and `pool check` names it), then activated; a catalog overlay edit is picked up the same way.
 - `test_pool_apply`: the unknown-model refusal names the instance overlay `<instance>/config/model-catalog.json`, and writing it admits the model.
@@ -1717,6 +1753,54 @@ Changed expectations: `CommandMode`'s unknown-command answer is now
 `unknown command :x — :help lists every command` (the one-line `:help` answer
 is replaced by the page), and the 058 key-bar check also holds `HELP_KEYS`.
 Deterministic snapshots only; no engine, provider or live instance.
+
+## Cross-team mail: format and sending (Job 092 slice M1)
+
+Two new modules, both in `tools-pure` and both registered PARALLEL in `tools/parallel_test.py`.
+
+**`tests.tools.test_mail_envelope`** is pure, or uses files under the case's own temporary directory. It covers:
+- the `baton.mail/1` member rules: a 16-id `in_reply_to` is accepted and a 17-id one refused; the byte cap and its
+  split advice; the closed member set and duplicate members;
+- that the largest message fits one discussion post;
+- the post record and its classification;
+- the private-mailbox check;
+- publication: once, never replacing an existing name, then the move to `sent/`.
+
+**`tests.tools.test_mail_send`** drives `mail setup|send|list|show` over one really installed fixture instance
+(`test_connected_creation`), with its real Authority and owner authentication. HOME and XDG_CONFIG_HOME are the
+case's own temporary directories. The receiving team is a registry entry and a mailbox under the case's root:
+there is no second instance and no live mail. It covers:
+- a send that captures a parked `mail`/`later` Job, and a `--job` send that continues its thread;
+- an interrupted send, before and after recording, republishes identical bytes;
+- an already published message only moves to `sent/`;
+- the "publication not confirmed" wording;
+- an idle team is registered at serve start, and `_serve` registers before it serves.
+
+No engine, provider or Docker.
+
+Changed registries: `tests/tools/test_command_refusals.py` `MODULES` and `tests/fixtures/command-entry-points.json`
+gain the four `mail` leaves. `tests.authority.test_identity` pins `derived`, which moved from `job_load` to
+`authority/identity.py`, to the former load rule.
+
+## Cross-team mail: receiving (Job 092 slice M2)
+
+**`tests.tools.test_mail_intake`** is in `tools-pure`, registered PARALLEL in `tools/parallel_test.py`. It uses the
+fixture of `test_mail_send` (one really installed instance, its real Authority, HOME and XDG_CONFIG_HOME under the
+case's root). Another team's messages are envelopes composed by `mail.envelope` and published into this team's
+`new/` as its send would. A move is the real `job export` and `job load` into a second fixture instance under the
+case's root. It covers:
+- routing: a first message captures a parked `mail`/`later` Job titled with the subject; a later message and the
+  reply to our own send go to the Job holding the thread; `regarding` attaches to the one open local Job; a closed
+  holder continues on a new Job with the history copied; a `closes` message, then a later one, reopens the thread;
+  five questions and one reply covering four leave one "for us";
+- recording: an injected fault at every step (inside and after the transaction) gives one Job and one post; an
+  interruption before and after the transaction, across export and load, gives one Job and one post, and the
+  interrupted send's rerun there publishes its kept bytes; bad messages go to `bad/` with their reason;
+- the manager: its intake and outgoing settlement, the hourly registry refresh, the mailbox lock against
+  `mail receive`, a retired instance that never scans, the loop's hook;
+- the reserved `mail-` and `mailr-` thread names in `job thread open|post`.
+
+No engine, provider or Docker. Changed registry: `tests/fixtures/command-entry-points.json` (`mail receive`).
 
 ## Templates are files (Job 084A1)
 

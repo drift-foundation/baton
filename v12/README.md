@@ -43,12 +43,12 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    [INSTALL.md](INSTALL.md#provider-accounts-and-the-broker) and
    [Broker accounts](docs/BROKER-ACCOUNTS.md).
 5. **Workers.** With the instance stopped,
-   `baton-v12-stack pool add-worker claude-acme-impl --instance I --request-id <new-uuid> --role implementation --account claude-acme --model claude-opus-5-5 --reasoning-level medium --reported-identity claude-opus-5-5 --template implementation-review/4 --images /abs/image-state --network <worker network> --workspace-group <group> --verification 'sh tests/verify.sh'`,
+   `baton-v12-stack pool add-worker claude-acme-impl --instance I --request-id <new-uuid> --role implementation --account claude-acme --template implementation-review/4 --images /abs/image-state --network <worker network> --workspace-group <group> --verification 'sh tests/verify.sh'`,
    then a second worker, best by another vendor (a worker's `--role` restricts nothing: any
    worker may implement or review, never its own work; add several workers per account so a
    Job rarely waits for the worker that holds its context), with
-   `baton-v12-stack pool add-worker codex-acme-review --instance I --request-id <new-uuid> --role review --account codex-acme --model gpt-6.3-astra --reasoning-level medium --reported-identity gpt-6.3-astra --template implementation-review/4`
-   (every worker names its `--reasoning-level`; there is no default);
+   `baton-v12-stack pool add-worker codex-acme-review --instance I --request-id <new-uuid> --role review --account codex-acme --template implementation-review/4`
+   (a worker names no model: the tier map, `pool set-tier`, names the `model@level` each assignment runs);
    a model the release's model catalog does not know goes in the instance's own overlay
    `<instance>/config/model-catalog.json` (see [INSTALL.md](INSTALL.md#add-workers); apply it to configured
    workers with `baton-v12-stack pool refresh --instance I`);

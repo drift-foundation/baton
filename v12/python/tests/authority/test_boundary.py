@@ -310,6 +310,9 @@ class ExportedSurface(unittest.TestCase):
                     "resolve_work", "work_display_id",
                     "open_work_thread", "post_work_discussion",
                     "work_discussion", "tag_work", "untag_work", "work_tags",
+                    # 092 M2: the Works holding one thread name, a READ asked
+                    # by the owner's mail intake, which holds no claim.
+                    "work_of_thread",
                     # 05N: a Job's progress status, the same kind of owner
                     # annotation (no scheduling effect), and its history read.
                     "set_work_progress", "work_progress",

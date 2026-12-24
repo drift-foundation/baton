@@ -1189,6 +1189,19 @@ def context_prompt(task, feedback=None):
             f"THE REVIEW'S FINDINGS:\n{feedback}\n")
 
 
+def _placed_prompt(control, attempt_id, task, feedback, attachments):
+    """THE PROMPT A CONTEXT-SERVED TURN IS BOUND TO: `context_prompt`, then (Job 05H) a correction's attachment
+    listing, with (092 M3) the Job's mail conversation this attempt was delivered in its journalled assignment context
+    (`native_handoffs.delivered_of`) placed by the one shared function the worker places it with
+    (`provider_policy.conversation.placed`). The worker composes the same bytes, so the bound digests hold."""
+    from ..job_manager.native_handoffs import delivered_of
+    from ..provider_policy import conversation
+    delivered = delivered_of(control, attempt_id)
+    return conversation.placed(
+        context_prompt(task, feedback) + ("" if attachments is None else _correction_sections(attachments)),
+        None if delivered is None else delivered.get("conversation"))
+
+
 def correction_feedback_of(control, jobs, attempt_id):
     """The findings text of the verdict that OPENED this correction attempt.
 
@@ -1626,6 +1639,7 @@ def serving_argv(profile, facts, prompt):
     return ["claude", *ARGV_POLICY["arguments"], "--model", profile["model"], ARGV_POLICY[facts["mode"]], facts["conversation_id"], prompt]
 
 
+
 def _invocation_base(control, admitted):
     facts = admitted["payload"]
     profile = context_profile_of(control, facts["profile_digest"])
@@ -1715,9 +1729,12 @@ def bind_context_invocation(control, jobs, authority, *, attempt_id, writer_id, 
             attachments = _unjournalled_restore(control, attempt_id)
     # Job 05H: a correction's prompt ends with the attachment listing and the
     # answer instruction (the worker's `_prompt` composes the same bytes).
-    prompt = context_prompt(task, feedback) + (
-        "" if attachments is None else _correction_sections(attachments))
-    value = dict(_invocation_base(control, admitted), task_digest=digest_of_bytes(task_bytes), prompt_digest=digest_of_bytes(prompt.encode()), argv_digest=digest(serving_argv(profile, facts, prompt)))
+    prompt = _placed_prompt(control, attempt_id, task, feedback, attachments)
+    # 09S: THE ARGV DIGEST NAMES THE VECTOR THE PROCESS ACTUALLY RUNS -- under the shared prompt transport
+    # (`conversation.carried`) a prompt one argument cannot carry travels on stdin with no prompt operand -- and the
+    # worker validates and reports this same vector.
+    from ..provider_policy import conversation
+    value = dict(_invocation_base(control, admitted), task_digest=digest_of_bytes(task_bytes), prompt_digest=digest_of_bytes(prompt.encode()), argv_digest=digest(conversation.carried(serving_argv(profile, facts, prompt))[0]))
     # W236087, DESIGN DB-1/2/4: THE OWNER READING HAPPENS HERE, not in `commit`.
     # `commit` called `_facts` -- other stores, the Authority and two filesystem
     # walks -- from inside `BEGIN IMMEDIATE`. It is read before the transaction
@@ -1754,10 +1771,7 @@ def bind_context_invocation(control, jobs, authority, *, attempt_id, writer_id, 
         # or crash recovery re-proves that what stands (or what it rewrites)
         # composes to the COMMITTED prompt digest, and refuses anything
         # else rather than repairing it.
-        if bound["prompt_digest"] != digest_of_bytes(
-                (context_prompt(task, feedback) + (
-                    "" if attachments is None
-                    else _correction_sections(attachments))).encode()):
+        if bound["prompt_digest"] != digest_of_bytes(_placed_prompt(control, attempt_id, task, feedback, attachments).encode()):
             _refuse("serving feedback disagrees with the committed binding")
         from .context_delivery import configured_context_storage, deliver_feedback
         deliver_feedback(control, configured_context_storage(control),

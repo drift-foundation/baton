@@ -20,6 +20,8 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -50,6 +52,10 @@ from tests.tools import test_design_approval as design
 
 SESSION = "11111111-2222-4333-8444-555555555555"
 OTHER = "99999999-2222-4333-8444-555555555555"
+# Owner ruling 2026-12-24: captured real transcripts, sanitized (`sanitize.py` beside them).
+TRANSCRIPTS = Path(__file__).resolve().parents[1] / "fixtures" / "transcripts"
+CLAUDE_REAL = "11111111-2222-4333-8444-555555555555"
+CODEX_REAL = "66666666-7777-4888-8999-aaaaaaaaaaaa"
 ATTACHED = composed.TheComposedJobTraversesReviewAndAcceptance.ATTACHED
 CITING = composed.TheComposedJobTraversesReviewAndAcceptance.CITING
 FINDINGS = "THE REVIEW'S FINDINGS:\n"
@@ -147,7 +153,11 @@ class ClaudeScript(ResumeScript):
             self.turn_log.append((resumed, argv[-1]))
             self.bounds.append((resumed, options.get("timeout")))
             if resumed is not None:
-                self.probe_sees.append(dict(self.line_now(), cwd=options["cwd"]))
+                # `candidate`: a review prompt's candidate tree's harness.py, as the resumed turn saw it.
+                named = re.search(r"Assess whether the change at (\S+) meets them", argv[-1])
+                held = Path(named.group(1), "harness.py") if named else None
+                self.probe_sees.append(dict(self.line_now(), cwd=options["cwd"],
+                                            candidate=held.read_text() if held and held.is_file() else None))
             if resumed is not None and self.behaviour != "accept":
                 self.invocations.append(list(argv))
                 self.junk(options["cwd"])
@@ -348,9 +358,9 @@ class ClaudeCorrectionResumes(ClaudeResumeCase):
         # Attribution binds the resume to the manager's decision and matches.
         assessed = model_attribution.assessment_of(held.control, second)
         self.assertEqual((assessed["outcome"], assessed["attribution"]["resume"]), ("matched", {"outcome": "resumed"}))
-        # The review is fresh, and labelled so.
+        # Owner ruling 2026-12-24: the review resumes like any stage; its first round has nothing to resume.
         review = session_continuity.label_of(held.control, held.review)
-        self.assertEqual((review["outcome"], review["reason"]), ("fresh", "a review is always fresh"))
+        self.assertEqual((review["outcome"], review["reason"]), ("fresh", "first attempt"))
         # One attempt per round, nothing replaced.
         self.assertEqual(self.endings(held), [(held.attempt_id, "superseded-by-correction"), (second, None)])
         # F1: the reservation made before the resume is released by its
@@ -379,6 +389,91 @@ class ClaudeCorrectionResumes(ClaudeResumeCase):
         self.assertEqual(self.line_row(held)["line_path"], self.line)
         self.assertEqual(self.tree(self.line).get("harness.py"), "print('round three')\n")
         self.assertEqual(session_continuity.settled_of(held.control, third)["outcome"], "resumed")
+
+
+class ClaudeReviewResumes(ClaudeResumeCase):
+    """Owner ruling 2026-12-24: EVERY stage is sticky, a review exactly like a
+    coder. The review's next round, on the same worker, resumes the review's
+    OWN session -- never the implementation's -- and its prompt carries the
+    new candidate as the next message of that conversation. A review writes
+    no line, so its failed resume is abandoned with nothing to restore and one
+    fresh successor reviews the same checkpoint."""
+
+    def reviews(self, held):
+        return list(self.worker_of(held.composed, "review").stage._prepared)
+
+    def next_review(self, held, known, ticks=16):
+        for _ in range(ticks):
+            self.tick(held)
+            fresh = [one for one in self.reviews(held) if one not in known]
+            if fresh and self.states(held.job, held.composed).get("review") == "waiting":
+                self.assertEqual(len(fresh), 1, fresh)
+                return fresh[0]
+        self.fail(f"no new review attempt was prepared: {self.states(held.job, held.composed)}")
+
+    def review_endings(self, held):
+        from baton_v12.job_manager import episodes
+        return [(one["attempt_id"], one["ended_state"]) for one in episodes.episodes_of(held.job, "job-a/review")]
+
+    def test_a_reviews_second_round_resumes_its_own_session_on_the_same_worker(self):
+        held, second, roots = self.corrected()
+        first_review = held.review
+        reviewed = session_continuity.settled_of(held.control, first_review)
+        coded = session_continuity.settled_of(held.control, second)
+        self.assertNotEqual(reviewed["session_id"], coded["session_id"])
+        later = self.reject(held, known=[first_review])
+        for _ in range(8):
+            if session_continuity.settled_of(held.control, later) is not None:
+                break
+            self.tick(held)
+        decision = session_continuity.decision_of(held.control, later)
+        self.assertEqual((decision["mode"], decision["session_id"], decision["from_attempt"], decision["carry"]),
+                         ("resume", reviewed["session_id"], first_review, False))
+        # The resumed review turn is the review's own conversation, given the round-2 prompt over the NEW
+        # candidate: it names this round's mounted tree, which holds the correction when the turn runs.
+        resumed = [(session, prompt) for session, prompt in self.turn_log if session == reviewed["session_id"]]
+        self.assertEqual(len(resumed), 1, self.turn_log)
+        # The implementation's correction resumed first; the review's turn is the last resumed one.
+        self.assertEqual(len(self.probe_sees), 2, self.probe_sees)
+        self.assertEqual(self.probe_sees[-1]["candidate"], "print('round two')\n", self.probe_sees)
+        settled = session_continuity.settled_of(held.control, later)
+        self.assertEqual((settled["outcome"], settled["session_id"], settled["phase"]), ("resumed", reviewed["session_id"], "review"))
+        # The implementation's session is resumed only by the implementation.
+        self.assertEqual(session_continuity.decision_of(held.control, second)["session_id"],
+                         session_continuity.settled_of(held.control, held.attempt_id)["session_id"])
+
+    def test_a_failed_review_resume_is_abandoned_and_one_fresh_review_follows(self):
+        held, second, roots = self.corrected()
+        first_review = held.review
+        self.drive(held.job, held.composed, "review", "waiting")
+        [later] = [one for one in self.reviews(held) if one != first_review]
+        self.assertEqual(session_continuity.decision_of(held.control, later)["mode"], "resume")
+        self.behaviour = "refuse"
+        report = {"schema": "baton.review-report/1", "verdict": "accepted", "findings": "never published"}
+        self.assertEqual(self.turn(held.control, "review", later, self.mounted(held.composed, "review", later),
+                                   edits={"review-report.json": json.dumps(report)}), 0)
+        self.behaviour = "accept"
+        successor = self.next_review(held, [first_review, later])
+        record = session_continuity.abandoned_of(held.control, later)
+        self.assertEqual(record["declaration"], "resume discarded: " + record["reason"])
+        self.assertIsNotNone(intake.abandoned_gate_discharge_of(held.control, later))
+        endings = self.review_endings(held)
+        self.assertEqual(endings[-2:], [(later, "resume-discarded"), (successor, None)])
+        # Nothing of the discarded turn was recorded as a verdict.
+        self.assertEqual(review_cycles.verdicts_for_attempt(held.control, later), [])
+        decision = session_continuity.decision_of(held.control, successor)
+        self.assertEqual((decision["mode"], decision["from_attempt"], decision["reason"]),
+                         ("fresh", later, record["declaration"]))
+        self.assertEqual(session_continuity.settled_of(held.control, later)["outcome"], "discarded")
+        from baton_v12.job_manager import job_control
+        reserved = job_control.resume_reservation_in(held.job._connection, later)
+        self.assertIn(None if reserved is None else reserved["outcome"], (None, "consumed"))
+        # The fresh successor reviews the same checkpoint and its verdict is the review's.
+        accepted = {"schema": "baton.review-report/1", "verdict": "accepted", "findings": "fine"}
+        self.assertEqual(self.turn(held.control, "review", successor, self.mounted(held.composed, "review", successor),
+                                   edits={"review-report.json": json.dumps(accepted)}), 0)
+        self.drive(held.job, held.composed, "review", "completed")
+        self.assertEqual([one["disposition"] for one in review_cycles.verdicts_for_attempt(held.control, successor)], ["accepted"])
 
 
 class ClaudeRefusedResumeIsDiscarded(ClaudeResumeCase):
@@ -2594,6 +2689,9 @@ class ResumeEvidence(TestCase):
         self.assertEqual(checked(good(SESSION), {"outcome": "resumed"}, SESSION, self.RESUMED), "matched")
         self.assertEqual(checked(good(OTHER), {"outcome": "not-attempted"}, SESSION, self.NOT_ATTEMPTED), "matched")
         self.assertEqual(checked(good(OTHER), None, None, None), "matched")
+        # Owner ruling 2026-12-24: a review resumes like any stage, bound the same way.
+        self.assertEqual(checked(good(SESSION), {"outcome": "resumed"}, SESSION, self.RESUMED, "review"), "matched")
+        self.assertEqual(checked(good(OTHER), {"outcome": "not-attempted"}, SESSION, self.NOT_ATTEMPTED, "review"), "matched")
         for raw, resume, requested, ledger, phase in (
                 (good(OTHER), {"outcome": "resumed"}, SESSION, self.RESUMED, "implementation"),      # not the requested session
                 (good(SESSION), {"outcome": "resumed"}, OTHER, self.RESUMED, "implementation"),      # another decision
@@ -2606,7 +2704,7 @@ class ResumeEvidence(TestCase):
                 (good(SESSION), {"outcome": "not-attempted"}, SESSION, self.NOT_ATTEMPTED, "implementation"),  # "fresh" in the old session
                 (good(OTHER), None, SESSION, self.NOT_ATTEMPTED, "implementation"),                  # decided but unclaimed
                 (good(SESSION), {"outcome": "resumed"}, None, None, "implementation"),               # never decided
-                (good(SESSION), {"outcome": "resumed"}, SESSION, self.RESUMED, "review"),            # a review never resumes
+                (good(OTHER), {"outcome": "resumed"}, SESSION, self.RESUMED, "review"),              # a review, not the requested session
                 # The retired in-container fallback is no longer a claim at all.
                 (good(OTHER), {"outcome": "fallback", "probe_bytes": 0}, SESSION, self.NOT_ATTEMPTED, "implementation"),
                 (good(OTHER), {"outcome": "resumed", "probe_bytes": 0}, SESSION, self.RESUMED, "implementation")):
@@ -2631,9 +2729,12 @@ class ResumeEvidence(TestCase):
             self.assertEqual(outcome(fresh, None, None), "configured-model-accepted")
             self.assertEqual(outcome(fresh, SESSION, self.NOT_ATTEMPTED), "configured-model-accepted")
             self.assertEqual(outcome(resumed, SESSION, self.RESUMED), "configured-model-accepted")
+            # Owner ruling 2026-12-24: a review resumes like any stage.
+            reviewing = dict(resumed, context_label=policy.context_record(delivery["contract"]["adapter"], "review"))
+            self.assertEqual(outcome(reviewing, SESSION, self.RESUMED, "review"), "configured-model-accepted")
             for receipt, requested, ledger, phase in (
                     (resumed, OTHER, self.RESUMED, "implementation"), (resumed, None, None, "implementation"),
-                    (resumed, SESSION, self.RESUMED, "review"),
+                    (resumed, OTHER, self.RESUMED, "review"),
                     (resumed, SESSION, self.DISCARDED, "implementation"),              # the ledger discarded it
                     (resumed, SESSION, None, "implementation"),
                     (fresh, SESSION, self.RESUMED, "implementation"),                  # a resume the receipt hides
@@ -2679,6 +2780,9 @@ class ManagerRecords(TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
+    def decide(self, control, **given):
+        return session_continuity.decide(control, **given)
+
     def attempt(self, attempt, *, worker="worker-a", provider="claude", phase="implementation", events=(),
                 transcript=None, ended=True):
         extra = {} if provider == "claude" else dict(provider="codex", cli_build="0.169.0")
@@ -2692,7 +2796,7 @@ class ManagerRecords(TestCase):
         if transcript is not None:
             home = provider_home.location(self.homes, delivery["home_identity"]) / "home"
             place = home / (".claude/projects/-output" if provider == "claude" else "codex/sessions/2026/12/16")
-            place.mkdir(parents=True, mode=0o700)
+            place.mkdir(parents=True, mode=0o700, exist_ok=True)
             name = transcript[0] + ".jsonl" if provider == "claude" else "rollout-x-" + transcript[0] + ".jsonl"
             (place / name).write_bytes(transcript[1])
         if ended:
@@ -2716,7 +2820,7 @@ class ManagerRecords(TestCase):
         worker = worker or "worker-" + name
         self.attempt(name + "1", worker=worker, events=[self.turn(SESSION)], transcript=(SESSION, LINE))
         target = self.attempt(name + "2", worker=worker, ended=False)
-        decided = session_continuity.decide(self.control, delivery=target, phase="implementation",
+        decided = self.decide(self.control, delivery=target, phase="implementation",
                                             names=[name + "1"], home_root=self.homes)
         self.assertEqual(decided["mode"], "resume", decided)
         self.ledger(name + "2", events)
@@ -2752,29 +2856,38 @@ class ManagerRecords(TestCase):
         claude = (SESSION, LINE)
         with self.captured():
             self.attempt("a1", events=[self.outcome("fresh", reason="first attempt"), self.turn(SESSION)], transcript=claude)
-            same = session_continuity.decide(self.control, delivery=self.attempt("a2", ended=False), phase="implementation",
+            same = self.decide(self.control, delivery=self.attempt("a2", ended=False), phase="implementation",
                                              names=["a1"], home_root=self.homes)
             self.assertEqual((same["mode"], same["session_id"], same["carry"], same["transcript_digest"]),
                              ("resume", SESSION, False, _digest(claude[1])))
             # An intervening Codex attempt: the older Claude session is never reached for.
             self.attempt("b1", worker="worker-b", events=[self.turn(SESSION)], transcript=claude)
-            self.attempt("b2", provider="codex", worker="worker-bx", events=[self.turn(OTHER)])
-            vendor = session_continuity.decide(self.control, delivery=self.attempt("b3", worker="worker-b", ended=False),
+            self.attempt("b2", provider="codex", worker="worker-b", events=[self.turn(OTHER)])
+            vendor = self.decide(self.control, delivery=self.attempt("b3", worker="worker-b", ended=False),
                                                phase="implementation", names=["b1", "b2"], home_root=self.homes)
             self.assertEqual((vendor["mode"], vendor["reason"]), ("fresh", "different vendor (codex to claude)"))
             # An intervening attempt with no settled session is fresh too.
             self.attempt("c1", worker="worker-c", events=[self.turn(SESSION)], transcript=claude)
-            self.attempt("c2", worker="worker-cx", events=[self.outcome("fresh"), self.turn(None, ok=False)])
-            gap = session_continuity.decide(self.control, delivery=self.attempt("c3", worker="worker-c", ended=False),
+            self.attempt("c2", worker="worker-c", events=[self.outcome("fresh"), self.turn(None, ok=False)])
+            gap = self.decide(self.control, delivery=self.attempt("c3", worker="worker-c", ended=False),
                                             phase="implementation", names=["c1", "c2"], home_root=self.homes)
             self.assertEqual((gap["mode"], gap["reason"]), ("fresh", "previous attempt settled no provider session"))
             # A source still running has not settled.
             self.attempt("d1", worker="worker-d", events=[self.turn(SESSION)], transcript=claude, ended=False)
-            running = session_continuity.decide(self.control, delivery=self.attempt("d2", worker="worker-d", ended=False),
+            running = self.decide(self.control, delivery=self.attempt("d2", worker="worker-d", ended=False),
                                                 phase="implementation", names=["d1"], home_root=self.homes)
             self.assertEqual((running["mode"], running["reason"]), ("fresh", "previous attempt has not settled"))
-            with self.assertRaises(ContractRefusal):
-                session_continuity.decide(self.control, delivery=self.attempt("r1"), phase="review", names=["a1"])
+            # Owner ruling 2026-12-24: a review decides exactly like any stage -- no lane is special.
+            self.attempt("r1", worker="worker-r", phase="review", events=[self.turn(SESSION)], transcript=claude)
+            review = self.decide(self.control, delivery=self.attempt("r2", worker="worker-r", phase="review", ended=False),
+                                 phase="review", names=["r1"], home_root=self.homes)
+            self.assertEqual((review["mode"], review["session_id"]), ("resume", SESSION))
+            # An intervening attempt on ANOTHER worker: a session is never copied, so the next one is fresh.
+            self.attempt("g1", worker="worker-g", events=[self.turn(SESSION)], transcript=claude)
+            self.attempt("g2", worker="worker-gx", events=[self.turn(OTHER)], transcript=(OTHER, claude_record(OTHER)))
+            moved = self.decide(self.control, delivery=self.attempt("g3", worker="worker-g", ended=False),
+                                phase="implementation", names=["g1", "g2"], home_root=self.homes)
+            self.assertEqual((moved["mode"], moved["reason"]), ("fresh", "worker changed (worker-gx to worker-g)"))
 
     def test_the_successor_of_a_discarded_resume_is_fresh(self):
         """Never a second try, and never a conversation whose work was reset
@@ -2785,14 +2898,14 @@ class ManagerRecords(TestCase):
         with self.captured():
             self.resuming("e", [self.start("probe"), self.turn(SESSION, kind="probe", ok=False),
                                 self.outcome("discarded", SESSION, refused)])
-            after = session_continuity.decide(self.control, delivery=self.attempt("e3", worker="worker-e", ended=False),
+            after = self.decide(self.control, delivery=self.attempt("e3", worker="worker-e", ended=False),
                                               phase="implementation", names=["e1", "e2"], home_root=self.homes)
             self.assertEqual((after["mode"], after["from_attempt"], after["reason"]),
                              ("fresh", "e2", "resume discarded: " + refused))
             self.resuming("f", [self.start("probe"), self.turn(SESSION, kind="probe", ok=False),
                                 self.outcome("discarded", SESSION, refused)])
             record = session_continuity.abandon(self.control, "f2")
-            after = session_continuity.decide(self.control, delivery=self.attempt("f3", worker="worker-f", ended=False),
+            after = self.decide(self.control, delivery=self.attempt("f3", worker="worker-f", ended=False),
                                               phase="implementation", names=["f1", "f2"], home_root=self.homes)
             self.assertEqual((after["mode"], after["reason"]), ("fresh", record["declaration"]))
 
@@ -2808,7 +2921,7 @@ class ManagerRecords(TestCase):
                      "no reviewed checkpoint to restore the line to"),
                     ("fb", dict(reserve=lambda: False), "allowance frozen before 05K")):
                 self.attempt(name + "1", worker="worker-" + name, events=[self.turn(SESSION)], transcript=(SESSION, LINE))
-                decided = session_continuity.decide(
+                decided = self.decide(
                     self.control, delivery=self.attempt(name + "2", worker="worker-" + name, ended=False),
                     phase="implementation", names=[name + "1"], home_root=self.homes, **operands)
                 self.assertEqual((decided["mode"], decided["session_id"], decided["reason"]), ("fresh", None, reason))
@@ -2817,21 +2930,21 @@ class ManagerRecords(TestCase):
             reserve = lambda: (asked.append(True), True)[1]
             self.attempt("fc1", worker="worker-fc", events=[self.turn(SESSION)], transcript=(SESSION, LINE))
             target = self.attempt("fc2", worker="worker-fc", ended=False)
-            decided = session_continuity.decide(self.control, delivery=target, phase="implementation", names=["fc1"],
+            decided = self.decide(self.control, delivery=target, phase="implementation", names=["fc1"],
                                                 home_root=self.homes, reserve=reserve)
             self.assertEqual((decided["mode"], asked), ("resume", [True]))
-            self.assertEqual(session_continuity.decide(self.control, delivery=target, phase="implementation",
+            self.assertEqual(self.decide(self.control, delivery=target, phase="implementation",
                                                        names=["fc1"], home_root=self.homes, reserve=reserve), decided)
             self.assertEqual(asked, [True], "a replay reserves nothing again")
             # Fresh for its own reason: nothing is reserved.
             self.attempt("fd1", worker="worker-fd", events=[self.turn(SESSION)])
-            decided = session_continuity.decide(
+            decided = self.decide(
                 self.control, delivery=self.attempt("fd2", worker="worker-fd", ended=False), phase="implementation",
                 names=["fd1"], home_root=self.homes, reserve=reserve)
             self.assertTrue(decided["reason"].startswith("transcript unproved"), decided)
             self.attempt("fe1", worker="worker-fe", provider="codex", events=[self.turn(OTHER)])
-            decided = session_continuity.decide(
-                self.control, delivery=self.attempt("fe2", worker="worker-fe2", ended=False), phase="implementation",
+            decided = self.decide(
+                self.control, delivery=self.attempt("fe2", worker="worker-fe", ended=False), phase="implementation",
                 names=["fe1"], home_root=self.homes, reserve=reserve)
             self.assertEqual(decided["reason"], "different vendor (codex to claude)")
             self.assertEqual(asked, [True])
@@ -2844,69 +2957,94 @@ class ManagerRecords(TestCase):
                     ("e", "claude", None),                                                       # no transcript
                     ("f", "claude", LINE + claude_record(OTHER)),                                # another session's record
                     ("g", "claude", b"not json\n"),                                              # not a transcript
-                    # Reviews r2 F5, r3 F5: provider-specific record shapes.
-                    ("i", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u",
-                                                 message={"role": "user", "content": "x", "apiKey": "sk-not-real"})),
-                    ("j", "claude", LINE + typed(type="assistant", uuid="u", message={"role": "assistant", "content": []})),  # unnamed
-                    ("k", "claude", LINE + typed(type="user", sessionId=SESSION, session_id=OTHER, uuid="u",
+                    ("k", "claude", LINE + typed(type="user", sessionId=OTHER, uuid="u",
                                                  message={"role": "user", "content": "x"})),      # conflicting identities
-                    ("l", "claude", LINE + typed(sessionId=SESSION)),                             # no record type
-                    ("m", "claude", LINE + typed(type="summary", accessToken="not-real")),        # credential record
-                    ("q", "claude", LINE + typed(type="made-up-record", sessionId=SESSION)),      # an arbitrary typed record
-                    ("r", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u", message={"role": "assistant",
-                                                                                                    "content": "x"})),  # wrong shape
-                    ("s", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u")),      # no message
-                    # A credential, or another session, at ANY depth.
-                    ("t", "claude", LINE + typed(type="assistant", sessionId=SESSION, uuid="u", message={
-                        "role": "assistant", "content": [{"type": "tool_use", "input": {"env": {"Authorization": "x"}}}]})),
-                    ("u", "claude", LINE + typed(type="progress", sessionId=SESSION,
-                                                 data={"items": [{"deep": {"sessionId": OTHER}}]})),
-                    ("v", "claude", LINE + typed(type="summary", summary={"nested": [[{"refresh" + "_token": "x"}]]})),
                     # A repeated member name, at the top and nested: the last
                     # value would otherwise hide the first.
                     ("w", "claude", LINE + b'{"type":"user","sessionId":"' + OTHER.encode() + b'","sessionId":"'
                      + SESSION.encode() + b'","uuid":"u","message":{"role":"user","content":"x"}}\n'),
                     ("x", "claude", LINE + b'{"type":"summary","summary":{"a":1,"a":2}}\n'),
+                    # A string foreign id AT a current-conversation position (provider_home.IDENTITY_POSITIONS).
                     ("n", "codex", meta + typed(type="session_meta", payload={"id": OTHER})),     # a second identity
-                    ("o", "codex", meta + typed(type="event_msg", payload={"session_id": OTHER})),  # another session inside
-                    ("y", "codex", typed(type="response_item", payload={}) + meta),               # not opened by its identity
-                    ("z", "codex", meta + typed(type="response_item", payload={}, extra=1)),      # a member no rollout has
-                    ("za", "codex", meta + typed(type="response_item")),                          # no payload
-                    ("zb", "codex", meta + typed(type="made_up", payload={})),                    # an arbitrary typed record
+                    ("o", "codex", typed(type="session_meta", payload={"id": OTHER}) + meta)):    # another first
+
+                self.attempt(name + "1", worker="worker-" + name, provider=provider, events=[self.turn(SESSION)],
+                             transcript=None if transcript is None else (SESSION, transcript))
+                decided = self.decide(
+                    self.control, delivery=self.attempt(name + "2", worker="worker-" + name, provider=provider, ended=False),
+                    phase="implementation", names=[name + "1"], home_root=self.homes)
+                self.assertEqual(decided["mode"], "fresh", name)
+                # Owner ruling 2026-12-24: the reason names the one check that failed.
+                self.assertTrue(decided["reason"].startswith("transcript unproved: transcript location (" if name == "e"
+                                                             else "transcript unproved: transcript ("), decided)
+            # Owner ruling 2026-12-24: these were refused until the record-type
+            # and member-name allowlists were dropped. An unknown record type,
+            # an unknown member, a record with no payload, an item kind that is
+            # not a word, this session's own id on any record and a rollout
+            # whose session_meta is not first name no other session and hold
+            # no credential: they are resumed.
+            for name, provider, transcript in (
+                    # Owner ruling 2026-12-24: no content scanning and no
+                    # record-shape checks -- a credential-named member, a turn of no
+                    # session, a typeless record and a turn in the other role were
+                    # refused until then; they name no other session and are resumed.
+                    ("i", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u",
+                                                 message={"role": "user", "content": "x", "apiKey": "sk-not-real"})),
+                    ("j", "claude", LINE + typed(type="assistant", uuid="u", message={"role": "assistant", "content": []})),
+                    ("l", "claude", LINE + typed(sessionId=SESSION)),
+                    ("m", "claude", LINE + typed(type="summary", accessToken="not-real")),
+                    ("r", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u", message={"role": "assistant",
+                                                                                                    "content": "x"})),
+                    ("s", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u")),
+                    ("t", "claude", LINE + typed(type="assistant", sessionId=SESSION, uuid="u", message={
+                        "role": "assistant", "content": [{"type": "tool_use", "input": {"env": {"Authorization": "x"}}}]})),
+                    ("v", "claude", LINE + typed(type="summary", summary={"nested": [[{"refresh" + "_token": "x"}]]})),
                     ("zc", "codex", meta + typed(type="response_item", payload={"a": [{"b": {"api_key": "x"}}]})),
-                    # Review r4 F5: the provider-specific payload, at any depth.
-                    # Another thread under each spelling Codex gives one ...
-                    ("zd", "codex", meta + typed(type="event_msg", payload={"type": "task_started", "thread_id": OTHER})),
-                    ("ze", "codex", meta + typed(type="response_item", payload={"type": "message", "content": [
-                        {"meta": {"threadId": OTHER}}]})),
-                    ("zf", "codex", meta + typed(type="event_msg", payload={"info": {"conversation_id": OTHER}})),
-                    ("zg", "codex", meta + typed(type="turn_context", payload={"forked_from_id": OTHER})),
-                    ("zh", "codex", meta + typed(type="event_msg", payload={"thread_id": None})),           # ambiguous
-                    # ... a credential-bearing token member, however it is named ...
                     ("zi", "codex", meta + typed(type="event_msg", payload={"type": "token_count", "token": "sk-live"})),
                     ("zj", "codex", meta + typed(type="response_item", payload={"output": {"auth": {"id_token": "e30.e30.x"}}})),
                     ("zk", "codex", meta + typed(type="event_msg", payload={"a": [[{"chatgpt_access_token": "x"}]]})),
                     ("zl", "codex", meta + typed(type="turn_context", payload={"env": {"OPENAI_API_KEY": ["x"]}})),
                     ("zm", "codex", meta + typed(type="event_msg", payload={"token": {"value": "x"}})),
-                    # ... a second identity on a record that carries none, or an
-                    # item whose kind is not a word.
+                    ("q", "claude", LINE + typed(type="made-up-record", sessionId=SESSION)),
+                    ("y", "codex", typed(type="response_item", payload={}) + meta),
+                    ("z", "codex", meta + typed(type="response_item", payload={}, extra=1)),
+                    ("za", "codex", meta + typed(type="response_item")),
+                    ("zb", "codex", meta + typed(type="made_up", payload={})),
                     ("zn", "codex", meta + typed(type="turn_context", payload={"id": SESSION})),
                     ("zo", "codex", meta + typed(type="response_item", payload={"type": {"nested": "message"}})),
-                    ("zp", "codex", typed(type="session_meta", payload={"id": SESSION, "thread_id": OTHER}))):
+                    # Owner ruling 2026-12-24: a member named like a session id below the conversation-identity
+                    # positions is the conversation's CONTENT, never its identity, and a non-string one names none.
+                    ("u", "claude", LINE + typed(type="progress", sessionId=SESSION,
+                                                 data={"items": [{"deep": {"sessionId": OTHER}}]})),
+                    ("ze", "codex", meta + typed(type="response_item", payload={"type": "message", "content": [
+                        {"meta": {"threadId": OTHER}}]})),
+                    ("zq", "codex", meta + typed(type="event_msg", payload={"info": {"conversation_id": OTHER}})),
+                    ("zh", "codex", meta + typed(type="event_msg", payload={"thread_id": None})),
+                    ("zr", "claude", LINE + typed(type="user", sessionId=SESSION, session_id=7, uuid="u")),
+                    # Claude names its conversation only by the record-level `sessionId`.
+                    ("zs", "claude", LINE + typed(type="user", sessionId=SESSION, session_id=OTHER, uuid="u")),
+                    # Owner ruling 2026-12-24 (refused until then): identity is matched by POSITION, never by
+                    # member name. Another session, thread or conversation id anywhere but session_meta's
+                    # payload.id is content: a fork naming its PARENT, an event's thread, a record-level id.
+                    ("zt", "codex", meta + typed(type="event_msg", payload={"session_id": OTHER})),
+                    ("zd", "codex", meta + typed(type="event_msg", payload={"type": "task_started", "thread_id": OTHER})),
+                    ("zf", "codex", meta + typed(type="event_msg", conversation_id=OTHER, payload={})),
+                    ("zg", "codex", meta + typed(type="turn_context", payload={"forked_from_id": OTHER})),
+                    ("zu", "codex", typed(type="session_meta", payload={"id": SESSION, "forked_from_id": OTHER,
+                                                                         "thread_id": OTHER}))):
                 self.attempt(name + "1", worker="worker-" + name, provider=provider, events=[self.turn(SESSION)],
-                             transcript=None if transcript is None else (SESSION, transcript))
-                decided = session_continuity.decide(
+                             transcript=(SESSION, transcript))
+                decided = self.decide(
                     self.control, delivery=self.attempt(name + "2", worker="worker-" + name, provider=provider, ended=False),
                     phase="implementation", names=[name + "1"], home_root=self.homes)
-                self.assertEqual(decided["mode"], "fresh", name)
-                self.assertTrue(decided["reason"].startswith("transcript unproved"), decided)
+                self.assertEqual((decided["mode"], decided["transcript_digest"]), ("resume", _digest(transcript)), name)
             # The known records without a session (a summary, a file snapshot)
             # beside the session's own are a valid transcript, and so is a
             # Codex rollout of known items.
             self.attempt("p1", worker="worker-p", events=[self.turn(SESSION)], transcript=(SESSION, LINE + typed(
                 type="summary", summary="earlier work") + typed(type="file-history-snapshot", messageId="m-1")
                 + claude_record(SESSION, [{"type": "text", "text": "done"}], kind="assistant")))
-            decided = session_continuity.decide(self.control, delivery=self.attempt("p2", worker="worker-p", ended=False),
+            decided = self.decide(self.control, delivery=self.attempt("p2", worker="worker-p", ended=False),
                                                 phase="implementation", names=["p1"], home_root=self.homes)
             self.assertEqual(decided["mode"], "resume")
             self.attempt("pc1", worker="worker-pc", provider="codex", events=[self.turn(SESSION)], transcript=(
@@ -2916,7 +3054,7 @@ class ManagerRecords(TestCase):
                 + typed(type="event_msg", payload={"type": "token_count", "info": {
                     "total_token_usage": {"input_tokens": 1, "output_tokens": 2}, "conversation_id": SESSION}})
                 + typed(type="turn_context", payload={"cwd": "/output", "model": "gpt-5.3-codex"})))
-            decided = session_continuity.decide(
+            decided = self.decide(
                 self.control, delivery=self.attempt("pc2", worker="worker-pc", provider="codex", ended=False),
                 phase="implementation", names=["pc1"], home_root=self.homes)
             self.assertEqual(decided["mode"], "resume")
@@ -2924,25 +3062,10 @@ class ManagerRecords(TestCase):
             self.attempt("h1", worker="worker-h", events=[self.turn(SESSION)],
                          transcript=(SESSION, LINE))
             with mock.patch("baton_v12.worker_manager.attempts.provider_home_cessation_of", return_value=None):
-                decided = session_continuity.decide(self.control, delivery=self.attempt("h2", worker="worker-h", ended=False),
+                decided = self.decide(self.control, delivery=self.attempt("h2", worker="worker-h", ended=False),
                                                     phase="implementation", names=["h1"], home_root=self.homes)
             self.assertEqual(decided["mode"], "fresh")
-
-    def carrying(self, name, made=True, workers=("worker-a", "worker-b")):
-        """`<name>1` settled a session on one worker; `<name>2` on another is
-        decided to resume it with a carry, its HOME held (and, with `made`,
-        already holding the transcript's directory)."""
-        self.attempt(name + "1", worker=workers[0], events=[self.turn(SESSION)], transcript=(SESSION, LINE))
-        target = self.attempt(name + "2", worker=workers[1], ended=False)
-        decided = session_continuity.decide(self.control, delivery=target, phase="implementation", names=[name + "1"],
-                                            home_root=self.homes)
-        self.assertEqual((decided["mode"], decided["carry"], decided["transcript_digest"]), ("resume", True, _digest(LINE)))
-        self.hold(target)
-        place = provider_home.location(self.homes, target["home_identity"])
-        destination = place / "home/.claude/projects/-output"
-        if made:
-            destination.mkdir(parents=True, mode=0o700)
-        return target, place, destination
+            self.assertEqual(decided["reason"], "transcript unproved: holder cessation (provider home holder's runtime cessation is unproved)")
 
     @staticmethod
     def seen_under(place):
@@ -2954,89 +3077,6 @@ class ManagerRecords(TestCase):
                 info = os.lstat(entry)
                 found[os.path.relpath(entry, place)] = (info.st_mode, info.st_size, info.st_ino, info.st_mtime_ns)
         return found
-
-    def test_carry_places_exactly_the_decided_bytes_under_the_launch_lock(self):
-        raw = LINE
-        with self.captured():
-            target, place, destination = self.carrying("k")
-            stale = claude_record("stale")
-            (destination / (SESSION + ".jsonl")).write_bytes(stale)
-            # A credential beside the transcript is never carried.
-            source = provider_home.location(self.homes, model_attribution.selection_of(
-                self.control, "k1")["delivery"]["home_identity"]) / "home"
-            (source / ".claude/.credentials.json").write_bytes(b"secret")
-            honest, locked = provider_home._carry_transcript, []
-
-            def carrying(*args, **kwargs):
-                probe = os.open(place, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked.append(False)
-                except BlockingIOError:
-                    locked.append(True)
-                finally:
-                    os.close(probe)
-                return honest(*args, **kwargs)
-            with mock.patch.object(provider_home, "_carry_transcript", side_effect=carrying):
-                session_continuity.acquire_home(self.control, target, home_root=self.homes, previous_runtime=self.ceased)
-            self.assertEqual(locked, [True])
-            self.assertEqual((destination / (SESSION + ".jsonl")).read_bytes(), raw)
-            self.assertFalse((destination.parents[1] / ".credentials.json").exists())
-            # ONE file was carried and nothing else stands anywhere in the place.
-            self.assertEqual(sorted(name for name in self.seen_under(place) if not name.startswith("home" + os.sep)
-                                    and name != "home" and name.startswith(provider_home.CARRY_STAGING)), [])
-            self.assertEqual(sorted(name for name in self.seen_under(place / "home")),
-                             [".claude", ".claude/projects", ".claude/projects/-output",
-                              ".claude/projects/-output/" + SESSION + ".jsonl"])
-            # Started destination, or a source no longer proved ceased: no carry.
-            for patched, value in (("attempt_runtime_of", {"execution_runtime": "running"}),
-                                   ("provider_home_cessation_of", None)):
-                with self.subTest(patched=patched):
-                    (destination / (SESSION + ".jsonl")).write_bytes(stale)
-                    with mock.patch("baton_v12.worker_manager.attempts." + patched, return_value=value):
-                        session_continuity.acquire_home(self.control, target, home_root=self.homes,
-                                                        previous_runtime=self.ceased)
-                    self.assertEqual((destination / (SESSION + ".jsonl")).read_bytes(), stale)
-
-    def test_a_carry_and_the_start_transition_never_interleave(self):
-        """Review r3 F4, concurrent re-entry. One manager re-enters the HOME
-        acquisition (and its carry) while another commits the attempt's
-        `start-requested` transition. The transition waits for a carry in
-        flight; a carry that begins after it places nothing."""
-        with self.captured():
-            target, place, destination = self.carrying("m")
-            honest, order, waited = provider_home._carry_transcript, [], []
-
-            def start():
-                with provider_home.start_guard(self.homes, **target["home_identity"]) as held:
-                    # What `request_runtime_start` commits inside this lock.
-                    self.started.add("m2")
-                    order.append("start-requested" if held else "unguarded")
-            starting = threading.Thread(target=start)
-
-            def slow(*args, **kwargs):
-                # Inside the carry, under the HOME's lock: the other manager
-                # now asks to start the attempt, and has to wait.
-                order.append("carry begins")
-                starting.start()
-                starting.join(0.5)
-                waited.append(starting.is_alive())
-                placed = honest(*args, **kwargs)
-                order.append("carry ends")
-                return placed
-            with mock.patch.object(provider_home, "_carry_transcript", side_effect=slow):
-                session_continuity.acquire_home(self.control, target, home_root=self.homes, previous_runtime=self.ceased)
-            starting.join(10)
-            self.assertEqual(waited, [True], "the transition waits for the carry in flight")
-            self.assertEqual(order, ["carry begins", "carry ends", "start-requested"])
-            self.assertEqual((destination / (SESSION + ".jsonl")).read_bytes(), LINE)
-            # A re-entry AFTER the transition places nothing.
-            stale = claude_record("stale")
-            (destination / (SESSION + ".jsonl")).write_bytes(stale)
-            with mock.patch.object(provider_home, "_carry_transcript", side_effect=honest) as carried:
-                session_continuity.acquire_home(self.control, target, home_root=self.homes, previous_runtime=self.ceased)
-            carried.assert_not_called()
-            self.assertEqual((destination / (SESSION + ".jsonl")).read_bytes(), stale)
 
     def test_every_attempt_has_one_full_bound_and_no_more(self):
         """Option C: a resumed attempt dispatches one turn with the full
@@ -3053,7 +3093,7 @@ class ManagerRecords(TestCase):
             self.attempt("y1", events=[self.turn(SESSION)], transcript=(SESSION, LINE))
             for attempt, names in (("y2", ["y1"]), ("z2", [])):
                 target = self.attempt(attempt, ended=False)
-                session_continuity.decide(self.control, delivery=target, phase="implementation", names=names,
+                self.decide(self.control, delivery=target, phase="implementation", names=names,
                                           home_root=self.homes)
         stage = lambda attempt: {"job_id": "job-one", "attempt_id": attempt}
         context = lambda attempt: {"job_id": "job-one", "attempt_id": attempt, "execution_limits": limits}
@@ -3061,7 +3101,7 @@ class ManagerRecords(TestCase):
         self.assertEqual(select(self.control, stage("y2"), context("y2")), one)
         self.assertEqual(select(self.control, stage("z2"), context("z2")), one)
 
-    def test_a_linked_or_aliased_transcript_is_never_carried(self):
+    def test_a_linked_or_aliased_transcript_is_never_resumed(self):
         raw = LINE
         for alias in ("symlink", "hardlink"):
             with self.subTest(alias=alias), self.captured():
@@ -3072,8 +3112,8 @@ class ManagerRecords(TestCase):
                 outside.write_bytes(raw)
                 (place / (SESSION + ".jsonl")).unlink()
                 (os.symlink if alias == "symlink" else os.link)(outside, place / (SESSION + ".jsonl"))
-                decided = session_continuity.decide(
-                    self.control, delivery=self.attempt("l2-" + alias, worker="wt-" + alias, ended=False),
+                decided = self.decide(
+                    self.control, delivery=self.attempt("l2-" + alias, worker="ws-" + alias, ended=False),
                     phase="implementation", names=["l1-" + alias], home_root=self.homes)
                 self.assertEqual(decided["mode"], "fresh")
 
@@ -3122,17 +3162,16 @@ class ManagerRecords(TestCase):
                 ("number-line", LINE + b"1\n"),
                 ("null-line", LINE + b"null\n"))
 
-    def test_strict_parsing_is_what_both_the_digest_and_the_transfer_read_through(self):
-        """`_validated_transcript` is the one reader of both: the digest a
-        decision admits (`_transcript_digest`) and the bytes a carry places
-        (`_carry_transcript`). It answers None for every malformed
-        transcript and the digest for the well-formed control."""
+    def test_strict_parsing_is_what_the_digest_reads_through(self):
+        """`_transcript_verdict` is the one reader of the digest a decision
+        admits (`_transcript_digest`). It answers no digest for every
+        malformed transcript and the digest for the well-formed control."""
         def answered(raw):
             place = Path(self.temp.name, "probe.jsonl")
             place.write_bytes(raw)
             reader = os.open(place, os.O_RDONLY)
             try:
-                return provider_home._validated_transcript(reader, "claude", SESSION)
+                return provider_home._transcript_verdict(reader, "claude", SESSION)[0]
             finally:
                 os.close(reader)
         for number, deep in self.CONTROLS:
@@ -3157,138 +3196,30 @@ class ManagerRecords(TestCase):
         self.assertEqual(provider_home._record_of(b'{"n":-1.5E+3,"m":[true,false,null]}'), {"n": -1500.0, "m": [True, False, None]})
 
     def test_a_malformed_transcript_present_before_the_decision_is_refused_and_the_attempt_runs_fresh(self):
-        """Round 9 (review r8 item 3). The malformed bytes are in the source
-        HOME BEFORE the decision is made: the decision is fresh, carries no
-        digest, and neither HOME is touched -- nothing is read into, staged
-        beside or placed in the next worker's HOME, and the source keeps its
-        bytes. On the same worker and across a carry."""
+        """Round 9 (review r8 item 3). The malformed bytes are in the HOME
+        BEFORE the decision is made: the decision is fresh, carries no
+        digest, and the HOME keeps its bytes untouched."""
         with self.captured():
             control = self.numbered(b"1.5e3")
             self.attempt("ok1", worker="wa-ok", events=[self.turn(SESSION)], transcript=(SESSION, control))
-            proved = session_continuity.decide(self.control, delivery=self.attempt("ok2", worker="wb-ok", ended=False),
+            proved = self.decide(self.control, delivery=self.attempt("ok2", worker="wa-ok", ended=False),
                                                phase="implementation", names=["ok1"], home_root=self.homes)
             self.assertEqual((proved["mode"], proved["transcript_digest"]), ("resume", _digest(control)))
             for index, (name, raw) in enumerate(self.malformed()):
-                for carry in (False, True):
-                    with self.subTest(name, carry=carry):
-                        tag = "m%d%s" % (index, "c" if carry else "s")
-                        workers = ("wa-" + tag, "wb-" + tag if carry else "wa-" + tag)
-                        source = self.attempt(tag + "1", worker=workers[0], events=[self.turn(SESSION)], transcript=(SESSION, raw))
-                        held = provider_home.location(self.homes, source["home_identity"])
-                        before = self.seen_under(held)
-                        target = self.attempt(tag + "2", worker=workers[1], ended=False)
-                        decided = session_continuity.decide(self.control, delivery=target, phase="implementation",
-                                                            names=[tag + "1"], home_root=self.homes)
-                        self.assertEqual((decided["mode"], decided["session_id"], decided["transcript_digest"], decided["carry"], decided["reason"]),
-                                         ("fresh", None, None, False, "transcript unproved (source HOME, holder cessation or transcript)"))
-                        self.assertEqual(self.seen_under(held), before, "the source HOME was touched")
-                        honest, carried = provider_home._carry_transcript, []
-                        with mock.patch.object(provider_home, "_carry_transcript", side_effect=lambda *a, **k: carried.append(honest(*a, **k))):
-                            session_continuity.acquire_home(self.control, target, home_root=self.homes, previous_runtime=self.ceased)
-                        self.assertEqual(carried, [], "a fresh decision carries nothing")
-                        place = provider_home.location(self.homes, target["home_identity"])
-                        if carry:
-                            self.assertEqual([one for one in self.seen_under(place) if one.startswith("home" + os.sep)], [])
-                            self.assertEqual([one for one in os.listdir(place) if one.startswith(provider_home.CARRY_STAGING)], [])
-                        [transcript] = list((held / "home").glob(".claude/projects/*/" + SESSION + ".jsonl"))
-                        self.assertEqual(transcript.read_bytes(), raw)
-
-    def test_a_transcript_that_is_not_the_decided_one_is_refused_without_touching_the_home(self):
-        """Design K, review r7 blocker 5. The single transcript is validated
-        whole, and compared with the decided digest, OUTSIDE the destination
-        HOME (in the manager's locked place directory beside it). An invalid,
-        foreign, credential-bearing, changed, oversized or linked transcript
-        is refused with the HOME never opened: no directory, no file, no
-        changed time, and no staging left behind."""
-        typed = lambda **value: json.dumps(value).encode() + b"\n"
-        outside = Path(self.temp.name, "outside-the-home")
-        outside.write_bytes(LINE)
-
-        def replaced(raw):
-            return lambda transcript: transcript.write_bytes(raw)
-
-        def linked(kind):
-            def link(transcript):
-                transcript.unlink()
-                (os.symlink if kind == "symlink" else os.link)(outside, transcript)
-            return link
-        cases = (("invalid", replaced(LINE + b"not json\n"), {}),
-                 ("foreign", replaced(claude_record(OTHER)), {}),
-                 ("other-session-record", replaced(LINE + claude_record(OTHER)), {}),
-                 ("credential", replaced(LINE + typed(type="user", sessionId=SESSION, uuid="u", message={
-                     "role": "user", "content": "x", "apiKey": "sk-not-real"})), {}),
-                 ("unlisted-member", replaced(LINE + typed(type="progress", sessionId=SESSION, data={"HMAC_KEY": 7})), {}),
-                 ("changed", replaced(LINE + claude_record(SESSION, "one more valid turn")), {}),
-                 ("oversized", lambda transcript: None, {"TRANSCRIPT_BYTES": len(LINE) - 1}),
-                 ("overlong-record", lambda transcript: None, {"TRANSCRIPT_LINE": len(LINE) - 1}),
-                 ("symlink", linked("symlink"), {}),
-                 ("hardlink", linked("hardlink"), {}))
-        # Round 9 (review r8 item 3): and every malformed byte sequence.
-        cases += tuple((name, replaced(raw), {}) for name, raw in self.malformed())
-        for index, (name, tamper, bounds) in enumerate(cases):
-            with self.subTest(name), self.captured():
-                tag = "n%d" % index
-                target, place, destination = self.carrying(tag, made=False, workers=("ws-" + tag, "wt-" + tag))
-                source = provider_home.location(self.homes, model_attribution.selection_of(
-                    self.control, tag + "1")["delivery"]["home_identity"]) / "home/.claude/projects/-output"
-                # AFTER the decision: what the carry finds is not what was decided.
-                tamper(source / (SESSION + ".jsonl"))
-                before = self.seen_under(place)
-                self.assertEqual([one for one in before if one.startswith("home" + os.sep)], [], "the HOME starts empty")
-                honest, answers = provider_home._carry_transcript, []
-
-                def carrying(*args, **kwargs):
-                    try:
-                        answers.append(honest(*args, **kwargs))
-                    except (provider_home.HomeRefusal, OSError) as refused:
-                        answers.append(refused)
-                        raise
-                    return answers[-1]
-                with ExitStack() as patched:
-                    for bound, value in bounds.items():
-                        patched.enter_context(mock.patch.object(provider_home, bound, value))
-                    patched.enter_context(mock.patch.object(provider_home, "_carry_transcript", side_effect=carrying))
-                    session_continuity.acquire_home(self.control, target, home_root=self.homes, previous_runtime=self.ceased)
-                # The carry was really tried, and refused.
-                [answer] = answers
-                self.assertIsNot(answer, True)
-                # Nothing of the HOME changed: the same entries, inodes and times.
-                after = self.seen_under(place)
-                of_home = lambda seen: {one: at for one, at in seen.items() if one == "home" or one.startswith("home" + os.sep)}
-                self.assertEqual(of_home(after), of_home(before))
-                self.assertEqual(set(after), set(before), "staging was left behind")
-                self.assertFalse(destination.exists())
-                self.assertEqual(outside.read_bytes(), LINE)
-
-    def test_staging_stands_outside_the_home_and_a_cut_carry_leaves_nothing_in_it(self):
-        """The bytes are staged in the place directory, beside `home` and
-        never inside it. Staging a dead manager left there is removed by the
-        next carry, which then places exactly the decided bytes, creating
-        the transcript's directories itself."""
-        with self.captured():
-            target, place, destination = self.carrying("st", made=False, workers=("ws-st", "wt-st"))
-            stale = place / (provider_home.CARRY_STAGING + "left-by-a-dead-manager")
-            stale.write_bytes(b"half a transcript")
-            honest, staged = provider_home._validated_transcript, []
-
-            def validating(reader, provider, session_id, sink=None):
-                found = honest(reader, provider, session_id, sink=sink)
-                sink.flush()
-                staged.append(sorted(self.seen_under(place)))
-                return found
-            with mock.patch.object(provider_home, "_validated_transcript", side_effect=validating):
-                session_continuity.acquire_home(self.control, target, home_root=self.homes, previous_runtime=self.ceased)
-            # While the bytes were being validated: one staging file beside
-            # an EMPTY home, the stale one already gone.
-            [listing] = staged
-            self.assertEqual([one for one in listing if one.startswith("home" + os.sep)], [])
-            self.assertEqual(len([one for one in listing if one.startswith(provider_home.CARRY_STAGING)]), 1)
-            self.assertNotIn(stale.name, listing)
-            self.assertEqual((destination / (SESSION + ".jsonl")).read_bytes(), LINE)
-            self.assertEqual([one for one in os.listdir(place) if one.startswith(provider_home.CARRY_STAGING)], [])
-            for folder in (destination, destination.parent, destination.parent.parent):
-                self.assertEqual(os.lstat(folder).st_mode & 0o777, 0o700, folder)
-            self.assertEqual(os.lstat(destination / (SESSION + ".jsonl")).st_mode & 0o777, 0o600)
+                with self.subTest(name):
+                    tag = "m%d" % index
+                    source = self.attempt(tag + "1", worker="wa-" + tag, events=[self.turn(SESSION)], transcript=(SESSION, raw))
+                    held = provider_home.location(self.homes, source["home_identity"])
+                    before = self.seen_under(held)
+                    target = self.attempt(tag + "2", worker="wa-" + tag, ended=False)
+                    decided = self.decide(self.control, delivery=target, phase="implementation",
+                                          names=[tag + "1"], home_root=self.homes)
+                    self.assertEqual((decided["mode"], decided["session_id"], decided["transcript_digest"], decided["carry"]),
+                                     ("fresh", None, None, False))
+                    self.assertTrue(decided["reason"].startswith("transcript unproved: transcript (line "), decided["reason"])
+                    self.assertEqual(self.seen_under(held), before, "the HOME was touched")
+                    [transcript] = list((held / "home").glob(".claude/projects/*/" + SESSION + ".jsonl"))
+                    self.assertEqual(transcript.read_bytes(), raw)
 
     def test_a_resume_interrupted_by_a_restart_is_labelled_and_its_successor_is_fresh(self):
         """The stopgap (owner ruling on review r4 findings 4 and 5; Job 05T
@@ -3300,7 +3231,7 @@ class ManagerRecords(TestCase):
             self.assertEqual(session_continuity.resume_verdict(self.control, "r2"), ("discard", "interrupted by restart"))
             self.assertEqual(session_continuity.label_of(self.control, "r2")["outcome"], "discarded")
             following = self.attempt("r3", worker="worker-r", ended=False)
-            decided = session_continuity.decide(self.control, delivery=following, phase="implementation",
+            decided = self.decide(self.control, delivery=following, phase="implementation",
                                                 names=["r1", "r2"], home_root=self.homes)
             self.assertEqual((decided["mode"], decided["reason"]), ("fresh", "resume discarded: interrupted by restart"))
             # A LIVE resume (its runtime not gone) owes nothing yet.
@@ -3311,123 +3242,263 @@ class ManagerRecords(TestCase):
             self.assertIsNone(session_continuity.abandon(self.control, "v2"))
             self.assertIsNone(session_continuity.abandoned_of(self.control, "v2"))
 
-    def test_credential_shaped_members_are_refused_at_any_depth_for_both_providers(self):
-        """Review r5 blocker 6 (rule G4). One recursive, provider-neutral
-        rule: a member named like a token, key, secret or password that holds
-        anything but a number -- `token` in a Claude record, a nested
-        `GITHUB_TOKEN` in either provider's -- or another thread's identity
-        under any spelling, makes the transcript unproved, and the attempt
-        falls back FRESH. Every value here is a fake."""
-        with self.captured():
-            typed = lambda **value: json.dumps(value).encode() + b"\n"
-            meta = typed(type="session_meta", payload={"id": SESSION})
-            said = lambda content, **more: typed(type="assistant", sessionId=SESSION, uuid="u",
-                                                 message={"role": "assistant", "content": content}, **more)
-            for name, provider, transcript in (
-                    ("ca", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u", token="not-real",
-                                                  message={"role": "user", "content": "x"})),
-                    ("cb", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u",
-                                                  message={"role": "user", "content": "x", "token": "not-real"})),
-                    ("cc", "claude", LINE + said([{"type": "tool_use", "input": {"env": {"GITHUB_TOKEN": "not-real"}}}])),
-                    ("cd", "claude", LINE + typed(type="summary", summary={"deep": [[{"token": {"value": "not-real"}}]]})),
-                    ("ce", "claude", LINE + said([], toolUseResult={"auth": "not-real"})),
-                    ("cf", "claude", LINE + typed(type="progress", sessionId=SESSION, data={"NPM_TOKEN": ["not-real"]})),
-                    ("cg", "claude", LINE + said([{"type": "tool_result", "content": {"aws_secret_access_key": "not-real"}}])),
-                    ("ch", "claude", LINE + said([], toolUseResult={"file": {"ssh-key": "not-real"}})),
-                    # Another conversation, under a spelling Claude itself never writes.
-                    ("ci", "claude", LINE + typed(type="attachment", sessionId=SESSION, attachment={"threadId": OTHER})),
-                    ("cj", "claude", LINE + typed(type="summary", summary={"conversation_id": OTHER})),
-                    ("xa", "codex", meta + typed(type="turn_context", payload={"env": {"GITHUB_TOKEN": "not-real"}})),
-                    ("xb", "codex", meta + typed(type="response_item", payload={"output": {"deep": [{"SLACK_BOT_TOKEN": "x"}]}})),
-                    ("xc", "codex", meta + typed(type="event_msg", payload={"ssh_key": "not-real"})),
-                    ("xd", "codex", meta + typed(type="event_msg", payload={"a": {"db.password": "not-real"}}))):
-                self.attempt(name + "1", worker="worker-" + name, provider=provider, events=[self.turn(SESSION)],
-                             transcript=(SESSION, transcript))
-                decided = session_continuity.decide(
-                    self.control, delivery=self.attempt(name + "2", worker="worker-" + name, provider=provider, ended=False),
-                    phase="implementation", names=[name + "1"], home_root=self.homes)
-                self.assertEqual((decided["mode"], decided["session_id"]), ("fresh", None), name)
-                self.assertTrue(decided["reason"].startswith("transcript unproved"), decided)
-                # THE FALLBACK: delivered fresh, nothing requested.
-                self.assertIsNone(session_continuity.requested_of(self.control, name + "2"), name)
-                self.assertIsNone(session_continuity.resume_verdict(self.control, name + "2"), name)
-            # Token COUNTS are numbers and stay, in a Claude record too. (Round
-            # 7: the LISTED counters only -- a bare `token` or `key` member, a
-            # number or null as it may be, is on no allowlist; see
-            # test_only_allowlisted_transcript_members_are_ever_resumed.)
-            self.attempt("ck1", worker="worker-ck", events=[self.turn(SESSION)], transcript=(SESSION, LINE + typed(
-                type="assistant", sessionId=SESSION, uuid="u", message={
-                    "role": "assistant", "content": [], "usage": {"input_tokens": 3, "output_tokens": 1,
-                                                                 "cache_read_input_tokens": 0}})
-                + typed(type="system", sessionId=SESSION, compactMetadata={"trigger": "auto", "preTokens": 1200})))
-            decided = session_continuity.decide(self.control, delivery=self.attempt("ck2", worker="worker-ck", ended=False),
-                                                phase="implementation", names=["ck1"], home_root=self.homes)
-            self.assertEqual(decided["mode"], "resume")
-
-    def test_only_allowlisted_transcript_members_are_ever_resumed(self):
-        """Review r6 blocker 6, tactic T1: AN ALLOWLIST. A member name that is
-        not on the provider's documented list is not judged by its looks: a
-        nested `AZURE_STORAGE_KEY`, an `HMAC_KEY`, and a perfectly innocent
-        name this build has never seen all make the transcript unvouched, for
-        BOTH providers, and the attempt runs FRESH with nothing
-        requested. Every value here is a fake."""
+    def test_baton_filters_no_secrets_and_holds_every_identity_to_this_session(self):
+        """Owner ruling 2026-12-24 (supersedes the earlier credential-name rule
+        and member allowlist): Baton does NOT scan a transcript for secrets -- a
+        filter any encoding or field name defeats is a false promise. A
+        transcript holds whatever the session saw and is resumed only in the
+        HOME of the worker and stage that made it
+        (test_a_session_is_never_copied_to_another_worker_or_stage).
+        Every member named like a token, key, secret or password, at any
+        depth, and every member name this build has never seen, is resumed;
+        another conversation at a current-conversation position (provider_home.IDENTITY_POSITIONS)
+        is still refused. Every value here is a fake."""
         typed = lambda **value: json.dumps(value).encode() + b"\n"
         meta = typed(type="session_meta", payload={"id": SESSION})
         said = lambda content, **more: typed(type="assistant", sessionId=SESSION, uuid="u",
                                              message={"role": "assistant", "content": content}, **more)
         with self.captured():
             for name, provider, transcript in (
-                    ("ta", "claude", LINE + said([{"type": "tool_use", "input": {"data": [{"AZURE_STORAGE_KEY": "not-real"}]}}])),
-                    ("tb", "claude", LINE + said([], toolUseResult={"file": {"HMAC_KEY": "not-real"}})),
-                    ("tc", "claude", LINE + typed(type="progress", sessionId=SESSION, data={"HMAC_KEY": 7})),
-                    ("td", "claude", LINE + said([{"type": "text", "text": "x", "futureMember": "harmless"}])),
-                    ("te", "claude", LINE + typed(type="system", sessionId=SESSION, compactMetadata={"key": None})),
-                    ("tf", "claude", LINE + typed(type="assistant", sessionId=SESSION, uuid="u", token=12,
-                                                  message={"role": "assistant", "content": []})),
-                    # A map keyed by data (file paths) holds objects, never a bare value.
-                    ("tg", "claude", LINE + typed(type="file-history-snapshot", messageId="m", snapshot={
-                        "trackedFileBackups": {"AZURE_STORAGE_KEY": "not-real"}})),
-                    ("th", "claude", LINE + typed(type="file-history-snapshot", messageId="m", snapshot={
-                        "trackedFileBackups": {"a.py": {"backupFileName": "b", "HMAC_KEY": "not-real"}}})),
-                    ("xa", "codex", meta + typed(type="response_item", payload={"output": {"content": [{"AZURE_STORAGE_KEY": "x"}]}})),
-                    ("xb", "codex", meta + typed(type="turn_context", payload={"sandbox_policy": {"HMAC_KEY": "not-real"}})),
-                    ("xc", "codex", meta + typed(type="event_msg", payload={"info": {"HMAC_KEY": 7}})),
-                    ("xd", "codex", meta + typed(type="event_msg", payload={"type": "token_count", "token": 12})),
-                    ("xe", "codex", meta + typed(type="event_msg", payload={"futureMember": "harmless"}))):
+                    ("ci", "claude", LINE + typed(type="attachment", sessionId=OTHER)),
+                    ("cj", "claude", LINE + typed(type="summary", sessionId=OTHER, conversation_id=SESSION)),
+                    ("xh", "codex", meta + typed(type="session_meta", payload={"id": OTHER}))):
                 self.attempt(name + "1", worker="worker-" + name, provider=provider, events=[self.turn(SESSION)],
                              transcript=(SESSION, transcript))
-                decided = session_continuity.decide(
+                decided = self.decide(
                     self.control, delivery=self.attempt(name + "2", worker="worker-" + name, provider=provider, ended=False),
                     phase="implementation", names=[name + "1"], home_root=self.homes)
                 self.assertEqual((decided["mode"], decided["session_id"]), ("fresh", None), name)
-                self.assertTrue(decided["reason"].startswith("transcript unproved"), decided)
+                self.assertTrue(decided["reason"].startswith("transcript unproved: transcript (a record names another session"), decided)
                 self.assertIsNone(session_continuity.requested_of(self.control, name + "2"), name)
-                self.assertIsNone(session_continuity.resume_verdict(self.control, name + "2"), name)
-            # The listed shape of the same records IS resumed: the list admits
-            # what the providers write, a file-path-keyed backup map included.
-            self.attempt("tk1", worker="worker-tk", events=[self.turn(SESSION)], transcript=(SESSION, LINE + typed(
-                type="file-history-snapshot", messageId="m", snapshot={"messageId": "m", "timestamp": "t", "trackedFileBackups": {
-                    "src/AZURE_STORAGE_KEY.py": {"backupFileName": "b@v1", "version": 1, "backupTime": "t"}}})
-                + said([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls", "description": "x"}}],
-                       toolUseResult={"stdout": "", "stderr": "", "interrupted": False, "isImage": False})))
-            decided = session_continuity.decide(self.control, delivery=self.attempt("tk2", worker="worker-tk", ended=False),
-                                                phase="implementation", names=["tk1"], home_root=self.homes)
-            self.assertEqual(decided["mode"], "resume")
-            self.attempt("xk1", worker="worker-xk", provider="codex", events=[self.turn(SESSION)], transcript=(
-                SESSION, meta + typed(timestamp="t", type="response_item", payload={
-                    "type": "function_call", "name": "shell", "arguments": "{}", "call_id": "c1"})
-                + typed(type="event_msg", payload={"type": "token_count", "info": {"total_token_usage": {
-                    "input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 2, "total_tokens": 3}}})))
-            decided = session_continuity.decide(
-                self.control, delivery=self.attempt("xk2", worker="worker-xk", provider="codex", ended=False),
-                phase="implementation", names=["xk1"], home_root=self.homes)
-            self.assertEqual(decided["mode"], "resume")
-        # The two lists never overlap: no listed name is credential-shaped.
-        for provider, names in provider_home.ALLOWED_MEMBERS.items():
-            self.assertEqual([name for name in sorted(names) if provider_home._credential_shaped(name, "x")], [], provider)
-            for name in ("AZURE_STORAGE_KEY", "HMAC_KEY", "env", "token", "key", "auth", "futureMember"):
-                self.assertNotIn(name, names, provider)
-        self.assertFalse(provider_home._record_safe({"type": "x"}, SESSION, "another-provider"))
+            # Each of these was refused by the credential rule or the allowlist
+            # the owner ruling of 2026-12-24.
+            for name, provider, transcript in (
+                    ("ca", "claude", LINE + typed(type="user", sessionId=SESSION, uuid="u", token="not-real",
+                                                  message={"role": "user", "content": "x"})),
+                    ("cc", "claude", LINE + said([{"type": "tool_use", "input": {"env": {"GITHUB_TOKEN": "not-real"}}}])),
+                    ("cd", "claude", LINE + typed(type="summary", summary={"deep": [[{"token": {"value": "not-real"}}]]})),
+                    ("ce", "claude", LINE + said([], toolUseResult={"auth": "not-real"})),
+                    ("cf", "claude", LINE + typed(type="progress", sessionId=SESSION, data={"NPM_TOKEN": ["not-real"]})),
+                    ("cg", "claude", LINE + said([{"type": "tool_result", "content": {"aws_secret_access_key": "not-real"}}])),
+                    ("ta", "claude", LINE + said([{"type": "tool_use", "input": {"data": [{"AZURE_STORAGE_KEY": "not-real"}]}}])),
+                    ("tg", "claude", LINE + typed(type="file-history-snapshot", messageId="m", snapshot={
+                        "trackedFileBackups": {"AZURE_STORAGE_KEY": "not-real"}})),
+                    ("ti", "claude", LINE + typed(type="api-request-route", provider="x", credential="sk-not-real", sessionId=SESSION)),
+                    ("td", "claude", LINE + said([{"type": "text", "text": "x", "futureMember": "harmless"}])),
+                    ("xa", "codex", meta + typed(type="turn_context", payload={"env": {"GITHUB_TOKEN": "not-real"}})),
+                    ("xc", "codex", meta + typed(type="event_msg", payload={"ssh_key": "not-real"})),
+                    ("xd", "codex", meta + typed(type="event_msg", payload={"a": {"db.password": "not-real"}})),
+                    ("xf", "codex", meta + typed(type="response_item", payload={"tools": [{"parameters": {"properties": {
+                        "max_tokens": "not-real"}}}]})),
+                    ("xe", "codex", meta + typed(type="event_msg", payload={"futureMember": "harmless"})),
+                    # Owner ruling 2026-12-24 (refused until then): a member named like a conversation id BELOW the
+                    # conversation-identity positions -- an attachment's, a summary's, a tool schema's property.
+                    ("ck", "claude", LINE + typed(type="attachment", sessionId=SESSION, attachment={"threadId": OTHER})),
+                    ("cl", "claude", LINE + typed(type="summary", summary={"conversation_id": OTHER})),
+                    ("xi", "codex", meta + typed(type="response_item", payload={"tools": [{"parameters": {"properties": {
+                        "thread_id": {}}}}]})),
+                    # Claude's one conversation-identity position is the record-level `sessionId`: another member
+                    # named like a conversation id beside it is content.
+                    ("cm", "claude", LINE + typed(type="attachment", sessionId=SESSION, threadId=OTHER)),
+                    ("cn", "claude", LINE + typed(type="summary", conversation_id=OTHER)),
+                    # Only a STRING id names a conversation: a non-string session_meta id refuses nothing.
+                    ("xj", "codex", meta + typed(type="session_meta", payload={"id": 7}))):
+                self.attempt(name + "1", worker="worker-" + name, provider=provider, events=[self.turn(SESSION)],
+                             transcript=(SESSION, transcript))
+                decided = self.decide(
+                    self.control, delivery=self.attempt(name + "2", worker="worker-" + name, provider=provider, ended=False),
+                    phase="implementation", names=[name + "1"], home_root=self.homes)
+                self.assertEqual((decided["mode"], decided["transcript_digest"]), ("resume", _digest(transcript)), name)
+        self.assertEqual(provider_home._record_refusal({"type": "x"}, "another-provider", SESSION), "a transcript of an unknown provider")
+
+    def test_the_member_and_nesting_bounds_are_exact(self):
+        """Owner ruling 2026-12-24: TRANSCRIPT_MEMBERS counts every
+        object member and every array item of a record exactly once --
+        containers are not members. A record of exactly the bound is valid
+        and one more member is not, however the members are arranged; the
+        nesting bound likewise."""
+        bound, refuse = provider_home.TRANSCRIPT_MEMBERS, provider_home._record_refusal
+        over = "a record holds more members than the bounds"
+        for width in (bound, bound + 1):
+            # `type` and `m` are two members; the rest are m's.
+            for shaped in ({"type": "x", "m": dict.fromkeys(map(str, range(width - 2)), 0)},
+                           {"type": "x", "m": [0] * (width - 2)},
+                           {"type": "x", "m": [{} for _ in range(width - 2)]},
+                           {"type": "x", "m": [{"k": 0} for _ in range((width - 2) // 2)] + [0] * ((width - 2) % 2)}):
+                with self.subTest(over=width - bound, shape=json.dumps(shaped["m"][:1] if type(shaped["m"]) is list else "object")):
+                    self.assertEqual(refuse(shaped, "claude", SESSION), None if width == bound else over)
+        deep = {"type": "x"}
+        for _ in range(provider_home.TRANSCRIPT_NESTING):
+            deep = {"d": deep}
+        self.assertIsNone(refuse(deep, "claude", SESSION))
+        self.assertEqual(refuse({"d": deep}, "claude", SESSION), "a record nested beyond the bounds")
+
+    # Owner ruling 2026-12-24: the shape of a real Codex `world_state` record (sanitized: every value but the
+    # structure replaced), whose `command_sessions` name INTEGER shell sessions under `session_id`. They are no
+    # conversation: a rollout holding it resumes.
+    WORLD_STATE = {"timestamp": "xxxxxxxxxxxx", "ordinal": 0, "type": "world_state", "payload": {"full": False, "state": {
+        "command_sessions": {"sessions": {"1": {"session_id": 1, "command": "xxxxxxxxxxxx", "status": "running"},
+                                          "2": {"session_id": 2, "command": "xxxxxxxxxxxx", "status": "exited"}}}}}}
+
+    def test_captured_real_transcripts_resume_in_place(self):
+        """Owner ruling 2026-12-24: the proof reads provider output, so it is
+        tested against captured REAL output (tests/fixtures/transcripts,
+        sanitized by its `sanitize.py`), used exactly as supplied. Each
+        provider's real transcript is resumed on the same worker; the same
+        file with one record naming another session at a conversation-identity
+        position is refused, and status shows that refusal as a WARNING naming
+        the failed check. Round 3: the same file with a credential-named member
+        injected is resumed -- Baton filters no secrets. A Codex `world_state`
+        record's integer command session ids are no conversation and resume;
+        a string foreign conversation id at a conversation position refuses."""
+        real = {"claude": (CLAUDE_REAL, (TRANSCRIPTS / (CLAUDE_REAL + ".jsonl")).read_bytes()),
+                "codex": (CODEX_REAL, (TRANSCRIPTS / ("rollout-2026-12-24T00-00-00-" + CODEX_REAL + ".jsonl")).read_bytes())}
+        view = __import__("tools.job_observation", fromlist=["x"])
+        world = (json.dumps(self.WORLD_STATE, separators=(",", ":")) + "\n").encode()
+        with self.captured():
+            for provider, (session, raw) in real.items():
+                tag = provider[:2]
+                lines = raw.splitlines(keepends=True)
+                injected = json.loads(lines[-1])
+                injected["GITHUB_TOKEN"] = "not-real"
+                secret = b"".join(lines[:-1]) + json.dumps(injected).encode() + b"\n"
+                accepted = [("s", raw), ("cr", secret)]
+                if provider == "codex":
+                    accepted.append(("ws", raw + world))
+                for kind, body in accepted:
+                    with self.subTest(provider, kind=kind):
+                        name = tag + kind
+                        self.attempt(name + "1", worker="wa-" + name, provider=provider, events=[self.turn(session)],
+                                     transcript=(session, body))
+                        decided = self.decide(self.control, delivery=self.attempt(name + "2", worker="wa-" + name, provider=provider,
+                                                                                  ended=False),
+                                              phase="implementation", names=[name + "1"], home_root=self.homes)
+                        self.assertEqual((decided["mode"], decided["session_id"], decided["transcript_digest"], decided["carry"]),
+                                         ("resume", session, _digest(body), False))
+                # The last record holding the session at a current-conversation position: it names another.
+                at = max(index for index, line in enumerate(lines)
+                         if session in provider_home._identities(json.loads(line), provider))
+                other = lines[:at] + [lines[at].replace(session.encode(), OTHER.encode())] + lines[at + 1:]
+                refused = [("ot", b"".join(other), "a record names another session at line " + str(at + 1))]
+                if provider == "codex":
+                    # A forked rollout naming its parent, and a world_state naming other threads, still resume.
+                    forked = raw + (json.dumps(dict(self.WORLD_STATE, payload=dict(
+                        self.WORLD_STATE["payload"], thread_id=OTHER, forked_from_id=OTHER))) + "\n").encode()
+                    self.attempt(tag + "fk1", worker="wa-" + tag + "fk", provider=provider, events=[self.turn(session)],
+                                 transcript=(session, forked))
+                    decided = self.decide(self.control, delivery=self.attempt(tag + "fk2", worker="wa-" + tag + "fk",
+                                                                              provider=provider, ended=False),
+                                          phase="implementation", names=[tag + "fk1"], home_root=self.homes)
+                    self.assertEqual((decided["mode"], decided["transcript_digest"]), ("resume", _digest(forked)))
+                    foreign = {"timestamp": "x", "type": "session_meta", "payload": {"id": OTHER}}
+                    refused.append(("wf", raw + (json.dumps(foreign) + "\n").encode(),
+                                    "a record names another session at line " + str(len(lines) + 1)))
+                for kind, broken, why in refused:
+                    with self.subTest(provider, kind=kind):
+                        name = tag + kind
+                        self.attempt(name + "1", worker="wa-" + name, provider=provider, events=[self.turn(session)],
+                                     transcript=(session, broken))
+                        decided = self.decide(
+                            self.control, delivery=self.attempt(name + "2", worker="wa-" + name, provider=provider, ended=False),
+                            phase="implementation", names=[name + "1"], home_root=self.homes)
+                        self.assertEqual((decided["mode"], decided["transcript_digest"]), ("fresh", None))
+                        self.assertEqual(decided["reason"], "transcript unproved: transcript (" + why + ")")
+                        label = session_continuity.label_of(self.control, name + "2")
+                        self.assertEqual(label["warning"], "context not resumed")
+                        self.assertEqual(view.provider_session_text(label).split("; ")[0],
+                                         "WARNING: context not resumed: transcript unproved: transcript (" + why + ")")
+            # A routine fresh start is no warning.
+            self.decide(self.control, delivery=self.attempt("rf1b", worker="wa-rf", ended=False),
+                                      phase="implementation", names=[], home_root=self.homes)
+            routine = session_continuity.label_of(self.control, "rf1b")
+            self.assertNotIn("warning", routine)
+            self.assertTrue(view.provider_session_text(routine).startswith("context fresh (first attempt)"))
+        self.assertIsNone(provider_home._record_refusal(self.WORLD_STATE, "codex", CODEX_REAL))
+
+    def test_a_session_is_never_copied_to_another_worker_or_stage(self):
+        """Owner ruling 2026-12-24: a session belongs to one worker in one
+        stage of a Job. When the stage's previous attempt ran on another
+        worker (a reassignment, a tier nomination) the attempt starts fresh
+        with the reason, before either HOME is opened, and nothing is placed
+        in its HOME -- whatever the account."""
+        raw = (TRANSCRIPTS / (CLAUDE_REAL + ".jsonl")).read_bytes()
+        view = __import__("tools.job_observation", fromlist=["x"])
+        with self.captured():
+            for phase in ("implementation", "review"):
+                with self.subTest(phase):
+                    name = phase[:3]
+                    self.attempt(name + "1", worker="wa-" + name, phase=phase, events=[self.turn(CLAUDE_REAL)],
+                                 transcript=(CLAUDE_REAL, raw))
+                    target = self.attempt(name + "2", worker="wb-" + name, phase=phase, ended=False)
+                    opened, honest = [], provider_home._transcript_digest
+                    with mock.patch.object(provider_home, "_transcript_digest",
+                                           side_effect=lambda *a, **k: opened.append(1) or honest(*a, **k)):
+                        decided = self.decide(self.control, delivery=target, phase=phase, names=[name + "1"],
+                                              home_root=self.homes)
+                    self.assertEqual((decided["mode"], decided["carry"], decided["reason"]),
+                                     ("fresh", False, "worker changed (wa-" + name + " to wb-" + name + ")"))
+                    self.assertEqual(opened, [], "no HOME is opened for another worker's session")
+                    session_continuity.acquire_home(self.control, target, home_root=self.homes, previous_runtime=self.ceased)
+                    place = provider_home.location(self.homes, target["home_identity"])
+                    self.assertEqual(list((place / "home").rglob("*.jsonl")), [], "nothing was copied")
+                    label = session_continuity.label_of(self.control, name + "2")
+                    self.assertNotIn("warning", label)
+                    self.assertTrue(view.provider_session_text(label).startswith(
+                        "context fresh (worker changed (wa-" + name + " to wb-" + name + "))"), label)
+
+    def test_an_attempt_whose_failed_resume_nothing_undoes_is_never_offered_one(self):
+        """Owner ruling 2026-12-24: a MANUAL operation's stage takes the one decision path, with no
+        special case. An attempt that holds neither a line writer nor a review attachment
+        has no restore and no attachment ending to undo a failed resume, so it starts fresh and says why."""
+        self.assertEqual(session_continuity.unrestorable(self.control, "m1", 1), session_continuity.UNDOABLE)
+        self.assertFalse(session_continuity.reads_only(self.control, "m1", 1))
+
+    def test_every_stage_resumes_only_its_own_session(self):
+        """Owner ruling 2026-12-24: every stage is sticky, a review exactly
+        like a producer. A review's round 2 on the same worker resumes its own
+        session; the implementation and the review of one Job, on two workers,
+        keep separate sessions; one worker serving design and implementation
+        keeps two separate sessions, each stage resuming only its own."""
+        design_session, code_session, review_session = SESSION, OTHER, "77777777-2222-4333-8444-555555555555"
+        with self.captured():
+            # One worker, two stages: design and implementation share the worker's HOME, never a session.
+            self.attempt("d1", worker="worker-dual", phase="design", events=[self.turn(design_session)],
+                         transcript=(design_session, claude_record(design_session)))
+            target = self.attempt("d2", worker="worker-dual", phase="design", ended=False)
+            design = self.decide(self.control, delivery=target, phase="design", names=["d1"], home_root=self.homes)
+            self.assertEqual((design["mode"], design["session_id"], design["from_attempt"]), ("resume", design_session, "d1"))
+            self.ended(target, [self.outcome("resumed", design_session), self.start("probe"),
+                                self.turn(design_session, kind="probe")])
+            # The implementation's first attempt is FRESH although its worker's HOME holds the design's session.
+            target = self.attempt("i1", worker="worker-dual", ended=False)
+            first = self.decide(self.control, delivery=target, phase="implementation", names=[], home_root=self.homes)
+            self.assertEqual((first["mode"], first["reason"]), ("fresh", "first attempt"))
+            self.ended(target, [self.outcome("fresh", reason="first attempt"), self.turn(code_session)])
+            home = provider_home.location(self.homes, target["home_identity"]) / "home/.claude/projects/-output"
+            (home / (code_session + ".jsonl")).write_bytes(claude_record(code_session))
+            code = self.decide(self.control, delivery=self.attempt("i2", worker="worker-dual", ended=False),
+                               phase="implementation", names=["i1"], home_root=self.homes)
+            self.assertEqual((code["mode"], code["session_id"], code["from_attempt"]), ("resume", code_session, "i1"))
+            self.assertEqual(sorted(one.name for one in home.iterdir()), sorted([design_session + ".jsonl", code_session + ".jsonl"]))
+            # The review of the same Job, on its own worker: its own session, never the implementation's.
+            self.attempt("r1", worker="worker-review", phase="review", events=[self.turn(review_session)],
+                         transcript=(review_session, claude_record(review_session)))
+            review = self.decide(self.control, delivery=self.attempt("r2", worker="worker-review", phase="review", ended=False),
+                                 phase="review", names=["r1"], home_root=self.homes)
+            self.assertEqual((review["mode"], review["session_id"], review["from_attempt"], review["carry"]),
+                             ("resume", review_session, "r1", False))
+            # A review whose bound worker changed starts fresh, with the reason.
+            moved = self.decide(self.control, delivery=self.attempt("r3", worker="worker-other", phase="review", ended=False),
+                                phase="review", names=["r1", "r2"], home_root=self.homes)
+            self.assertEqual((moved["mode"], moved["reason"]), ("fresh", "worker changed (worker-review to worker-other)"))
+            self.assertEqual({one: session_continuity.label_of(self.control, one)["phase"] for one in ("i2", "d2", "r2")},
+                             {"i2": "implementation", "d2": "design", "r2": "review"})
+
+    def ended(self, delivery, events):
+        """An attempt decided above takes its HOME, runs with ledger `events` and ends."""
+        self.hold(delivery)
+        self.ledger(delivery["attempt_id"], events)
+        self.done.add(delivery["attempt_id"])
 
     def test_settled_records_say_what_the_ledger_proves(self):
         probe = lambda session=SESSION, **more: self.turn(session, kind="probe", **more)
@@ -3490,6 +3561,12 @@ class ManagerRecords(TestCase):
             self.assertEqual((settled["outcome"], settled["reason"], settled["session_id"]),
                              ("fresh", "transcript is not the recorded bytes", OTHER))
             self.assertEqual(session_continuity.resume_verdict(self.control, "x2"), ("keep",))
+            # Owner ruling 2026-12-24: a resume was decided and the worker's own
+            # check ran it fresh -- a WARNING, never a routine fresh start.
+            label = session_continuity.label_of(self.control, "x2")
+            self.assertEqual(label["warning"], "context not resumed")
+            self.assertTrue(__import__("tools.job_observation", fromlist=["x"]).provider_session_text(label).startswith(
+                "WARNING: context not resumed: transcript is not the recorded bytes"))
             # ...but never when a resume WAS dispatched beside that claim.
             self.resuming("xa", [self.outcome("fresh", SESSION, "transcript is not the recorded bytes"),
                                  self.start("probe"), probe()])
@@ -3504,9 +3581,11 @@ class ManagerRecords(TestCase):
             self.assertEqual((settled["usage"], settled["cost_microusd"], settled["elapsed_ms"], settled["session_id"]),
                              ({"input_tokens": 12, "output_tokens": 1}, None, 122000, OTHER))
             self.assertEqual((settled["cost_state"], settled["usage_state"]), ("unavailable", "measured"))
-            # A review is labelled fresh from its phase.
+            # Owner ruling 2026-12-24: no stage is fresh by its phase. A review with no resume decision (one composed
+            # before this build) says so, exactly as any stage's attempt does.
             self.attempt("v1", phase="review", events=[self.turn(OTHER)])
-            self.assertEqual(session_continuity.settle(self.control, "v1")["reason"], "a review is always fresh")
+            self.assertEqual(session_continuity.settle(self.control, "v1")["reason"],
+                             "no resume decision (started before Job 05K or under a provider context)")
             # Exact replay: the record is written once.
             self.assertEqual(session_continuity.settle(self.control, "v1"), session_continuity.settled_of(self.control, "v1"))
 
@@ -3653,13 +3732,17 @@ class WorkerTurn(TestCase):
         self.assertEqual((plan["probe"], plan["member"], plan["reason"]), (False, True, "transcript is not the recorded bytes"))
         self.transcript = None
         self.assertEqual(self.plan(self.agent())["reason"], "transcript missing or not the recorded bytes")
-        # Every other turn has no resume decision at all.
+        # Owner ruling 2026-12-24: every stage resumes -- a review and a supervised (required-check) review turn
+        # plan exactly as a producer does; only a turn with no outcome contract has no resume decision.
         self.transcript = "sha256:" + "a" * 64
-        for role, outcomes, supervised in (("review", ("proposal",), None), ("implementation", None, None),
-                                           ("implementation", ("proposal",), {"ledger": "x"})):
+        for role, outcomes, supervised in (("review", ("review",), None), ("review", ("review",), {"ledger": "x"}),
+                                           ("research", ("research",), None)):
             agent = self.agent()
             agent._seen["role"] = role
-            self.assertIsNone(agent._resume_plan(None, supervised, "/output", outcomes))
+            self.assertEqual(agent._resume_plan(None, supervised, "/output", outcomes),
+                             {"requested": SESSION, "probe": True, "member": True, "reason": None}, role)
+        agent = self.agent()
+        self.assertIsNone(agent._resume_plan(None, None, "/output", None))
         self.document = dict(self.document, mode="fresh", session_id=None, transcript_digest=None, reason="first attempt")
         self.assertEqual(self.plan(self.agent()), {"requested": None, "probe": False, "member": False, "reason": "first attempt"})
         self.document = "unreadable"
@@ -3809,14 +3892,3 @@ class StatusWords(TestCase):
         self.assertEqual(attempts[2]["ending"], "resume-discarded")
         self.assertTrue(attempts[3]["context"].startswith("context fresh (resume discarded: the provider refused)"))
         self.assertEqual(view._live_session_text(stage), view.provider_session_text(successor))
-
-
-class OnlyAProducerResumes(TestCase):
-    """084C3: which attempts resume is read through the frozen stage lookup, not a list of stage words."""
-
-    def test_producers_resume_and_reviews_and_operations_are_fresh(self):
-        self.assertEqual({key: session_continuity.resumes(key) for key in (
-            "implementation", "design", "review", "design-review", "publication", "integration", None)},
-            {"implementation": True, "design": True, "review": False, "design-review": False, "publication": False,
-             "integration": False, None: False})
-        self.assertEqual(sorted(session_continuity.ROLES), ["design", "implementation"])

@@ -68,6 +68,27 @@ VERBS = {
 PAUSE_VERBS = ("pause", "resume")
 
 
+def next_login(account, root):
+    """Owner ruling 2026-12-24: THE ONE SUGGESTED NAME of another login of `account`'s subscription: `<account>-2`,
+    `-3`, ... (a trailing `-N` of `account` itself is replaced), the first that NAME accepts (57 characters after the
+    provider prefix) and that the broker root `root` holds no directory for. None when `account` is no account name."""
+    if not NAME.fullmatch(account or ""):
+        return None
+    prefix = account.split("-", 1)[0] + "-"
+    body = re.sub(r"-\d+$", "", account[len(prefix):]) or account[len(prefix):]
+    try:
+        taken = set(os.listdir(root)) if root else set()
+    except OSError:
+        taken = set()
+    turn = 2
+    while True:
+        suffix = "-" + str(turn)
+        name = prefix + body[:57 - len(suffix)] + suffix
+        if name not in taken:
+            return name
+        turn += 1
+
+
 class AccountRefusal(command_errors.CommandRefusal):
     """An expected `account` precondition; the message names its fix."""
 

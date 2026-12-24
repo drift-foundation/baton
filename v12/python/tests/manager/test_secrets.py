@@ -872,9 +872,10 @@ COVERED_ELSEWHERE = {
         "manager-derived checkpoint identity and revision, walked candidate/fence evidence inside the journalled recovery act",
     ("review_cycles.py", "freeze_unreleased_recovered_checkpoint", "review_lines"):
         "same recovery act: closed state and derived checkpoint/revision",
-    ("review_cycles.py", "end_retained_review", "review_attachments"):
+    # The one writer that ends a review without a verdict (retained, uncertain and discarded endings alike).
+    ("review_cycles.py", "_end_review_without_verdict", "review_attachments"):
         "constant ended state and manager clock inside a journalled act over walked attachment identities",
-    ("review_cycles.py", "end_retained_review", "review_lines"):
+    ("review_cycles.py", "_end_review_without_verdict", "review_lines"):
         "constant review-ready state inside the same journalled act",
     ("review_cycles.py", "hold_design_continuation", "review_lines"):
         "constant correction-ready state inside a journalled act whose signature walks the exact design receipt identities",

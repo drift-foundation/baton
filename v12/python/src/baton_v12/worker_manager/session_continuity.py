@@ -1,8 +1,14 @@
-"""Job 05K: best-effort resume of a Job line's provider conversation.
+"""Job 05K: best-effort resume of a stage's provider conversation.
 
 Owner rulings 2026-12-16 (DESIGN section 9, "Best-effort session resume";
-design K): keep each implementation or design attempt's provider session id
-with its worker and hand it back to the NEXT attempt of the same Job line.
+design K): keep each attempt's provider session id with its worker and hand
+it back to the NEXT attempt of the same stage. Owner ruling 2026-12-24: a
+worker is used like a person in one continuous chat. EVERY stage is sticky
+and resumes its own session -- a review stage exactly like a coder or
+researcher stage -- and a MANUAL operation by its frozen stage key. A session
+belongs to one worker in one stage of a Job: a stage resumes only its own
+earlier rounds on the same worker, never another stage's session, and a
+session is never shared or copied between workers or stages.
 THE RESUME RUNS IN PLACE: the resuming attempt is an ordinary attempt on the
 ordinary line, in the ordinary container; the only difference is the provider
 session it is handed. One container per attempt: it runs only the resumed
@@ -13,14 +19,16 @@ puts the line back at the checkpoint the correction was based on, and ONE
 fresh successor attempt of the same round runs over the restored line.
 Nothing here holds, refuses or blocks a Run: the provider transcript is a
 cache, and the reviewed checkpoint plus the correction inputs (task, handoff,
-findings, attachments) stay the accepted state. Reviews are always fresh.
+findings, attachments) stay the accepted state. A review writes no line, so
+its failed resume has nothing to put back: it is abandoned and its one fresh
+successor runs over the same frozen checkpoint.
 
 Records, all in the control store's operations journal (no schema change):
 
   * `provider-resume.decided` -- what one attempt was told before launch, as
     the `provider-resume.json` document beside its task. Resume is decided
     only on PROOF (review r1 R2): the source is the immediately preceding
-    attempt of this Job line, its settled record names a session of the same
+    attempt of this stage on this worker, its settled record names a session of the same
     vendor, its runtime has provably ceased while it still holds its HOME,
     its HOME holds exactly one provenance- and content-validated transcript
     whose digest the document carries, the line can be put back if the
@@ -52,7 +60,6 @@ import re
 from ..contracts import ContractRefusal, digest
 from .store import manager_signature
 from . import attempt_logs, model_attribution
-from ..job_manager import stage_roles
 
 DOCUMENT = "provider-resume.json"
 SCHEMA = "baton.provider-resume/1"
@@ -84,9 +91,6 @@ DISCARDED = "resume discarded: "
 # A resume whose worker (or container) died inside the resumed turn. Stopgap
 # until Job 05T reconciles such an attempt itself.
 INTERRUPTED = "interrupted by restart"
-# 084C3: WHICH ATTEMPTS RESUME is answered by `resumes` from the attempt's lane. `ROLES` names the producer lanes only
-# for `tools/stage_execution.py`'s reader until it moves to `resumes` (084D1).
-ROLES = tuple(key for key, stage in stage_roles.KEYED.items() if stage_roles.is_producer(stage))
 KINDS = ("turn", "probe", "fresh", "repair", "catchup")
 STATES = ("measured", "incomplete", "unavailable")
 MAX_INVOCATIONS = 8
@@ -97,16 +101,6 @@ CLAUDE_TOKENS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
 CODEX_TOKENS = ("input_tokens", "cached_input_tokens", "output_tokens",
                 "reasoning_output_tokens")
 TOKENS = tuple(dict.fromkeys(CLAUDE_TOKENS + CODEX_TOKENS))
-
-
-def resumes(lane):
-    """Whether an attempt in LANE may resume its provider session: a producer's (084C3).
-
-    LANE is the worker lane the attempt ran in (its launch role, `model_attribution.select`'s phase), which is derived
-    from the stage's FROZEN KIND (DESIGN "Execution"; the lanes stay the internal lanes, 084B2a) -- never the stage's
-    key, which a team names freely. Each lane is spelled as the built-in stage of its kind, so the frozen stage lookup's
-    record for it answers that kind. A review lane, or an operation that is no template stage, is always fresh."""
-    return stage_roles.is_producer(stage_roles.key_stage(lane))
 
 
 def _id(kind, attempt):
@@ -216,9 +210,7 @@ def _composed(selected, attempt, decision, invocations, settled, complete):
     delivery = selected["delivery"]
     phase = selected["phase"]
     requested = decision["session_id"] if decision is not None and decision["mode"] == "resume" else None
-    if not resumes(phase):
-        outcome, reason = "fresh", "a " + str(phase) + " is always fresh"
-    elif decision is None:
+    if decision is None:
         outcome, reason = "fresh", "no resume decision (started before Job 05K or under a provider context)"
     elif decision["mode"] == "fresh":
         outcome, reason = "fresh", decision["reason"]
@@ -271,7 +263,7 @@ def _composed(selected, attempt, decision, invocations, settled, complete):
         session = next((one["session_id"] for one in reversed(invocations)
                         if one["kind"] in ("turn", "fresh", "repair") and one["completed"] and one["ok"]
                         and one["session_id"] is not None), None)
-    ledger_state = None if complete and (settled is not None or not resumes(phase) or decision is None
+    ledger_state = None if complete and (settled is not None or decision is None
                                          or decision["mode"] != "resume") else "incomplete"
     return {"schema": RECORD_SCHEMA, "attempt_id": attempt,
             "job_id": delivery["home_identity"]["job_id"], "phase": phase,
@@ -325,18 +317,36 @@ def _fresh(document, reason, **members):
     return document
 
 
-def decide(control, *, delivery, phase, names, home_root=None, excluded=(), frozen=None, reserve=None):
-    """The resume decision for one implementation or design attempt.
+# Owner ruling 2026-12-24: the reason of a fresh decision whose resume was possible (same vendor, same worker,
+# the previous attempt settled with a session) but whose proof failed. Status shows it as a WARNING (`label_of`'s
+# `warning`, its headline), never as a routine fresh start.
+TRANSCRIPT_UNPROVED = "transcript unproved"
+NOT_RESUMED = "context not resumed"
+# Owner ruling 2026-12-24: a session belongs to one worker in one stage, and is never copied to another worker.
+WORKER_CHANGED = "worker changed"
+# Neither a line restore nor an attachment ending undoes this attempt's failed resume.
+UNDOABLE = "a failed resume of this attempt could not be undone"
 
-    `names` are the same stage's earlier attempt ids, oldest first; only the
-    IMMEDIATELY preceding one is a source (an older conversation across a
+
+def _unproved_reason(check, detail):
+    return TRANSCRIPT_UNPROVED + ": " + check + " (" + detail + ")"
+
+
+def decide(control, *, delivery, phase, names, home_root=None, excluded=(), frozen=None, reserve=None):
+    """The resume decision for one attempt of any stage (owner ruling 2026-12-24: every stage is sticky).
+
+    `names` are the SAME STAGE's earlier attempt ids, oldest first -- never
+    another stage's, so one worker serving two stages keeps two sessions; only
+    the IMMEDIATELY preceding one is a source (an older conversation across a
     vendor change, or behind an attempt with no session, is never reached
-    for). Resume requires that attempt's settled record to name a session of
-    this vendor, its runtime to have provably ceased while it still holds its
-    per-Job HOME, and exactly one validated transcript there, whose digest
-    the document carries for the worker to confirm before resuming. Anything
-    short of that proof is fresh with the reason. Journalled before delivery;
-    a replay answers the same decision.
+    for). Resume requires that attempt to have run on THIS worker (a session
+    is never copied to another: a changed worker is fresh, WORKER_CHANGED), its
+    settled record to name a session of this vendor, its runtime to have
+    provably ceased while it still holds its per-Job HOME, and exactly one
+    validated transcript there, whose digest the document carries for the
+    worker to confirm before resuming. Anything short of that proof is fresh
+    with the reason. Journalled before delivery; a replay answers the same
+    decision. `phase` is the attempt's launch lane, recorded only.
 
     `frozen` is the caller's reason this attempt may not resume at all (its
     Run's allowances predate the resume allowance; its line could not be put
@@ -348,8 +358,6 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
     held = _read(control, DECISION_KIND, attempt)
     if held is not None:
         return held
-    if not resumes(phase):
-        raise ContractRefusal("refused", "precondition", "only a producer's attempts resume; a review is always fresh")
     worker = delivery["home_identity"]["worker_id"]
     provider = delivery["contract"]["selection"]["provider"]
     document = dict.fromkeys(MEMBERS)
@@ -376,7 +384,10 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
     document["from_worker"] = source["worker_id"]
     settled = settle(control, previous)
     source_provider = selected["delivery"]["contract"]["selection"]["provider"]
-    if source_provider != provider:
+    if source["worker_id"] != worker:
+        # Before any HOME is opened: the source HOME is another worker's.
+        reason = WORKER_CHANGED + " (" + source["worker_id"] + " to " + worker + ")"
+    elif source_provider != provider:
         reason = "different vendor (" + source_provider + " to " + provider + ")"
     elif settled is None:
         reason = "previous attempt has not settled"
@@ -396,19 +407,21 @@ def decide(control, *, delivery, phase, names, home_root=None, excluded=(), froz
     from . import provider_home
     from .attempts import provider_home_cessation_of
     root = selected.get("home_root") or home_root
+    # Owner ruling 2026-12-24: a resume was possible here, so a failed proof is
+    # a WARNING, and its reason names the ONE check that failed.
     try:
+        if root is None or root != home_root:
+            raise provider_home.TranscriptUnproved("source HOME", "the source HOME is not under this manager's HOME root")
         found = provider_home._transcript_digest(
             root, source, provider=provider, session_id=settled["session_id"], holder=previous,
-            previous_runtime=lambda holder: provider_home_cessation_of(control, holder),
-            excluded=excluded) if root is not None and root == home_root else None
-    except (ValueError, OSError):
-        found = None
-    if found is None:
-        return _write(control, DECISION_KIND, attempt, _fresh(document, "transcript unproved (source HOME, holder cessation or transcript)"))
+            previous_runtime=lambda holder: provider_home_cessation_of(control, holder), excluded=excluded)
+    except provider_home.TranscriptUnproved as failed:
+        return _write(control, DECISION_KIND, attempt, _fresh(document, _unproved_reason(failed.check, str(failed))))
+    except (ValueError, OSError) as failed:
+        return _write(control, DECISION_KIND, attempt, _fresh(document, _unproved_reason("source HOME", str(failed) or type(failed).__name__)))
     if reserve is not None and not reserve():
         return _write(control, DECISION_KIND, attempt, _fresh(document, "allowance frozen before 05K"))
-    document.update(mode="resume", session_id=settled["session_id"], transcript_digest=found,
-                    carry=source["worker_id"] != worker)
+    document.update(mode="resume", session_id=settled["session_id"], transcript_digest=found)
     return _write(control, DECISION_KIND, attempt, document)
 
 
@@ -431,11 +444,20 @@ def unrestorable(control, attempt, generation):
     was based on. So only an attempt whose line writer is based on a frozen
     checkpoint that a changes-requested verdict sent back is offered a
     resume. A first writer (nothing reviewed to return to) runs fresh.
+
+    A REVIEW writes no line (owner ruling 2026-12-24: it resumes like any
+    stage): an attempt attached as the reviewer of a frozen checkpoint, read
+    only, with no line writer, has nothing to put back, so a failed resume
+    is undone by abandoning the attempt alone (`episodes.discard_resumed`).
     Asked once, before the decision is journalled; reads only."""
     from . import review_cycles
     try:
         writer = review_cycles.writer_for_attempt(control, attempt_id=attempt, generation=generation)
-        if writer is None or writer["state"] != "active" or writer["based_checkpoint_id"] is None:
+        if writer is None and reads_only(control, attempt, generation):
+            return None
+        if writer is None:
+            return UNDOABLE
+        if writer["state"] != "active" or writer["based_checkpoint_id"] is None:
             return "no reviewed checkpoint to restore the line to"
         verdict = review_cycles.current_verdict(control, writer["based_checkpoint_id"])
     except ContractRefusal:
@@ -443,6 +465,17 @@ def unrestorable(control, attempt, generation):
     if verdict is None or verdict["disposition"] != "changes-requested" or verdict["line_id"] != writer["line_id"]:
         return "no reviewed checkpoint to restore the line to"
     return None
+
+
+def reads_only(control, attempt, generation):
+    """Whether this attempt writes no line: it is attached as the reviewer of a frozen checkpoint (read-only mount)
+    and no line writer was granted to it. Reads only; a record that cannot be read answers False."""
+    from . import review_cycles
+    try:
+        return review_cycles.review_for_attempt(control, attempt_id=attempt, generation=generation) is not None \
+            and review_cycles.writer_for_attempt(control, attempt_id=attempt, generation=generation) is None
+    except ContractRefusal:
+        return False
 
 
 def resume_verdict(control, attempt):
@@ -588,15 +621,17 @@ def abandon_interrupted(control, attempt):
 REJECTED = "the resumed turn's model attribution was not accepted by the host ("
 
 
-def _envelope_outputs(control, attempt, generation):
+def _envelope_outputs(control, attempt, generation, workspace=None):
     """The outputs the worker's completion envelope on this attempt's line
-    answers, each with the status the freeze would give it, or None when the
+    (or, for a review, in its own output `workspace`) answers, each with the
+    status the freeze would give it, or None when the
     envelope is present and not a readable document (the freeze refuses that
     for any attempt). An absent envelope answers no outputs. Reads only, from
     a descriptor that follows no link, as the freeze itself reads it."""
     from . import review_cycles, sealing
     try:
-        line = review_cycles.consumption_subject(control, attempt_id=attempt, generation=generation)["line_path"]
+        line = workspace if workspace is not None else review_cycles.consumption_subject(
+            control, attempt_id=attempt, generation=generation)["line_path"]
         raw = sealing._read_without_following(os.path.join(line, sealing.COMPLETION_MANIFEST))
         if raw is None:
             return []
@@ -608,14 +643,32 @@ def _envelope_outputs(control, attempt, generation):
             path, metadata = one["path"], one["result_metadata"]
             if type(path) is not str or os.path.isabs(path) or ".." in path.split("/") or type(metadata) is not dict:
                 return None
-            answered.append({"status": "present" if os.path.isdir(os.path.join(line, path)) else "missing-optional",
+            answered.append({"status": "present" if _directory_beneath(line, path) else "missing-optional",
                              "result_metadata": metadata})
         return answered
     except (ContractRefusal, OSError, ValueError, RecursionError, KeyError, TypeError):
         return None
 
 
-def abandon_rejected(control, attempt, generation):
+def _directory_beneath(root, path):
+    """Whether `path` names a directory under `root` reached through no link: every component is opened
+    `O_NOFOLLOW` beneath the one before (the worker writes this tree, so `os.path.isdir`, which follows
+    a link, would answer about wherever the worker pointed it)."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in (one for one in path.split("/") if one not in ("", ".")):
+            try:
+                below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            except OSError:
+                return False
+            os.close(fd)
+            fd = below
+        return True
+    finally:
+        os.close(fd)
+
+
+def abandon_rejected(control, attempt, generation, workspace=None):
     """Round 9 (review r8 item 9; owner ruling 2026-12-16): the abandonment
     record of a PROVED resume whose model attribution this host would not
     accept, or None.
@@ -657,7 +710,7 @@ def abandon_rejected(control, attempt, generation):
     try:
         # The committed judgement decides; the envelope is read only to make it.
         if model_attribution.judgment_of(control, attempt) is None:
-            outputs = _envelope_outputs(control, attempt, generation)
+            outputs = _envelope_outputs(control, attempt, generation, workspace)
             if outputs is None:
                 raise ContractRefusal(
                     "refused", "precondition",
@@ -742,42 +795,12 @@ def document_bytes(document):
 
 
 def acquire_home(control, delivery, *, home_root, excluded=(), previous_runtime=None):
-    """`provider_home.acquire` for this attempt's per-Job HOME, and, under
-    the SAME place lock once the holder is recorded, the decided transcript
-    carried in from the previous worker's HOME (review r2 F4). Launch
-    admission takes that lock too, so the destination's not-started check and
-    the copy are serialized with the launch: no start can intervene between
-    them. A carry that cannot be proved is skipped silently; the worker then
-    finds no transcript with the decided digest and runs fresh."""
+    """`provider_home.acquire` for this attempt's per-Job HOME. Nothing is
+    carried into it: a session is resumed only in the HOME of the worker that
+    made it (owner ruling 2026-12-24)."""
     from . import provider_home
-
-    def prepared(place):
-        try:
-            _carried(control, delivery, place, home_root=home_root, excluded=excluded)
-        except (ContractRefusal, ValueError, OSError, KeyError, TypeError):
-            pass
     return provider_home._acquire(home_root, **delivery["home_identity"], attempt_id=delivery["attempt_id"],
-                                  excluded=excluded, previous_runtime=previous_runtime, prepared=prepared)
-
-
-def _carried(control, delivery, place, *, home_root, excluded):
-    attempt = delivery["attempt_id"]
-    decision = decision_of(control, attempt)
-    if decision is None or decision["mode"] != "resume" or not decision["carry"]:
-        return False
-    from .attempts import attempt_runtime_of, provider_home_cessation_of
-    runtime = attempt_runtime_of(control, attempt)
-    if runtime is None or runtime["execution_runtime"] != "not-started":
-        return False
-    source = model_attribution.selection_of(control, decision["from_attempt"])
-    if source is None or (source.get("home_root") or home_root) != home_root:
-        return False
-    from . import provider_home
-    return provider_home._carry_transcript(
-        home_root, place=place, source=source["delivery"]["home_identity"], target=delivery["home_identity"],
-        source_holder=decision["from_attempt"], provider=delivery["contract"]["selection"]["provider"],
-        session_id=decision["session_id"], expected=decision["transcript_digest"],
-        previous_runtime=lambda holder: provider_home_cessation_of(control, holder), excluded=excluded)
+                                  excluded=excluded, previous_runtime=previous_runtime)
 
 
 def attribution_binding(control, attempt):
@@ -799,6 +822,20 @@ def attribution_binding(control, attempt):
 
 
 def label_of(control, attempt):
+    """`_label_of` plus its `warning` (owner ruling 2026-12-24), the headline of a fresh label whose
+    resume was possible but did not happen: NOT_RESUMED when the manager's proof failed (its `reason` names the
+    failed check) or a resume was decided and the worker's own check of the
+    decided transcript ran it fresh (its `reason` says why)."""
+    label = _label_of(control, attempt)
+    if label is None or label["outcome"] != "fresh":
+        return label
+    reason = label.get("reason") if type(label.get("reason")) is str else ""
+    if label.get("requested") is not None or reason.startswith(TRANSCRIPT_UNPROVED):
+        label["warning"] = NOT_RESUMED
+    return label
+
+
+def _label_of(control, attempt):
     """The attempt's resume label, read from records only; None before 05K
     for an attempt with neither a decision nor a settled record.
 
@@ -818,16 +855,13 @@ def label_of(control, attempt):
                 label.update(outcome="discarded", reason=abandoned["reason"], session_id=None)
         return label
     decision = decision_of(control, attempt)
-    selected = model_attribution.selection_of(control, attempt)
-    if decision is None and (selected is None or resumes(selected["phase"])):
+    if decision is None:
         return None
+    selected = model_attribution.selection_of(control, attempt)
     base = {"attempt_id": attempt, "phase": selected["phase"] if selected is not None else None,
             "worker_id": selected["delivery"]["home_identity"]["worker_id"] if selected is not None else None,
             "session_id": None, "usage": {}, "usage_state": "unavailable", "cost_microusd": None,
             "cost_state": "unavailable", "elapsed_ms": None, "elapsed_state": "unavailable", "turns": None}
-    if decision is None:
-        return dict(base, requested=None, carried_from=None, outcome="fresh",
-                    reason="a " + str(base["phase"]) + " is always fresh")
     if decision["mode"] == "fresh":
         return dict(base, requested=None, carried_from=None, outcome="fresh", reason=decision["reason"])
     # Round 9: a decided resume this manager ended before it settled (it was

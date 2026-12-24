@@ -30,8 +30,10 @@ def operation_of(job_id):
     return KIND + ":" + digest({"job_id": job_id}).split(":", 1)[1]
 
 
-def accepted_candidate(store, job_id, operations, control):
-    """This Job's phases and its retained, importable accepted candidate, or a refusal."""
+def accepted_candidate(store, job_id, operations, control, *, mail=True):
+    """This Job's phases and its retained, importable accepted candidate, or a refusal. 092 M3 (plan 3.3): NO FALSE
+    READY -- a cross-team message the Run never handled holds the candidate (`mail_delivery.require_handled`, the
+    rule status reads), with its exits; only declining the candidate (`mail=False`) is not held by it."""
     from . import owner_phase_start, run_replacement
     run_replacement.require_unfenced(store._connection, job_id)
     if owner_phase_start.pending(store, job_id):
@@ -76,6 +78,9 @@ def accepted_candidate(store, job_id, operations, control):
         review_response.retained_for_checkpoint(control, verdict["checkpoint_id"])
     if verdict is None or verdict["disposition"] != "accepted" or verdict["importable"] is not True:
         _refuse(f"Job {job_id} {NO_ACCEPTED}")
+    if mail:
+        from . import mail_delivery
+        mail_delivery.require_handled(store, control, job_id)
     return phases, verdict
 
 
@@ -197,7 +202,7 @@ def decline(store, job_id, *, candidate, reason, actor, operations, control):
     if type(actor) is not dict or not actor.get("participant") or not actor.get("principal"):
         _refuse("declining an integration requires the verified owner binding")
     phase_identity = _phase_identity(store, job_id)
-    phases, verdict = accepted_candidate(store, job_id, operations, control)
+    phases, verdict = accepted_candidate(store, job_id, operations, control, mail=False)
     if candidate != verdict["head_object"]:
         _refuse(f"candidate {candidate} is not Job {job_id}'s accepted candidate {verdict['head_object']}")
 

@@ -116,6 +116,22 @@ def _access_of(kind, delivered):
     return document["claudeAiOauth"]["accessToken"] if kind == "claude" else document["tokens"]["access_token"]
 
 
+def into_ended_root(parent, call, holder=None):
+    """Owner ruling 2026-12-24: `call()` as a delivery into the credential root `holder` (the broker leases the token
+    to it while it exists). With none, a root made under `parent` for this delivery alone and removed right after,
+    as an attempt that ended. Shared by every test that delivers through the reader directly."""
+    from baton_v12.worker_manager.credentials import DELIVERING_INTO
+    ended = holder is None
+    holder = tempfile.mkdtemp(prefix="holder-", dir=parent) if ended else holder
+    entered = DELIVERING_INTO.set(holder)
+    try:
+        return call()
+    finally:
+        DELIVERING_INTO.reset(entered)
+        if ended:
+            os.rmdir(holder)
+
+
 class _Account(unittest.TestCase):
     kind = None
     lifetime = None
@@ -149,9 +165,23 @@ class _Account(unittest.TestCase):
         with open(os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
             stream.write(text)
 
-    def deliver(self):
+    def deliver(self, holder=None):
+        """One delivery into the credential root `holder`, else into one that ends at once (`into_ended_root`)."""
         reader = user_credentials.UserCredentialSources(self.registry, max_bearer=4096, refresher=self.provider.refresh)
-        return reader.resolve_file(f"{self.kind}-subscription", "shared-account")
+        return into_ended_root(self.root, lambda: reader.resolve_file(f"{self.kind}-subscription", "shared-account"), holder)
+
+    def holder(self, name):
+        place = os.path.join(self.root, name)
+        os.mkdir(place, 0o700)
+        return place
+
+    def refresh_due(self):
+        """Advance the clock just into the broker's refresh window of the stored token."""
+        with open(self.source, "rb") as stream:
+            document = json.loads(stream.read())
+        shape = credential_broker._SHAPES[f"{self.kind}-oauth-broker"]
+        self.clock.advance(shape.remaining(document, self.clock()) - user_credentials.MIN_WORKER_VALIDITY_SECONDS
+                           - credential_broker.MIN_REFRESH_MARGIN_SECONDS + 60)
 
     def assert_no_refresh_token(self, delivered):
         for token in self.provider.issued_refresh:
@@ -163,8 +193,8 @@ class _TwoRunsSurvive:
 
     cycles = 4
 
-    def run_attempt(self, run, results):
-        delivered = self.deliver()
+    def run_attempt(self, run, results, holder=None):
+        delivered = self.deliver(holder)
         self.assert_no_refresh_token(delivered)
         results[run] = delivered
 
@@ -176,10 +206,13 @@ class _TwoRunsSurvive:
         for cycle in range(self.cycles):
             results = {}
             barrier = threading.Barrier(2)
+            # Owner ruling 2026-12-24: each Run's attempt holds its credential root while it runs; it ends below,
+            # before the token ages into the refresh window, so the next cycle's refresh revokes nobody's token.
+            holders = {run: self.holder(f"root-{run}-{cycle}") for run in homes}
 
             def attempt(run):
                 barrier.wait()
-                self.run_attempt(run, results)
+                self.run_attempt(run, results, holders[run])
             threads = [threading.Thread(target=attempt, args=(run,)) for run in homes]
             for one in threads:
                 one.start()
@@ -194,6 +227,8 @@ class _TwoRunsSurvive:
                     self.assertTrue(self.provider.accepts(_access_of(self.kind, self.home_bytes(homes[run]))),
                                     f"{run} lost its credential in cycle {cycle}")
                 self.clock.advance(1800)
+            for place in holders.values():
+                os.rmdir(place)  # the attempts end: their credential roots are torn down
             # Let the access token age into the broker's refresh window.
             self.clock.advance(self.lifetime - 7200 - credential_broker.MIN_REFRESH_MARGIN_SECONDS)
         self.assertFalse(self.provider.revoked)
@@ -252,6 +287,114 @@ class _TwoRunsSurvive:
         os.chmod(self.source, 0o640)
         with self.assertRaises(user_credentials.SourceRefusal):
             self.deliver()
+
+
+class _LeasedLogin:
+    """Owner ruling 2026-12-24: a refresh revokes the access token delivered before it, so every delivery leases the
+    token to its credential root, and a delivery that would refresh the login waits while another lease is live."""
+
+    def leases(self):
+        with open(self.source + ".broker-leases", "rb") as stream:
+            return json.loads(stream.read())
+
+    def test_a_refresh_waits_while_another_holder_runs_and_goes_ahead_when_it_ends(self):
+        first = self.holder("attempt-one")
+        held = _access_of(self.kind, self.deliver(first))
+        self.assertEqual(stat.S_IMODE(os.stat(self.source + ".broker-leases").st_mode), 0o600)
+        lease, = self.leases().values()
+        self.assertEqual((lease["holder"], lease["attempt"]), (first, "attempt-one"))
+        self.refresh_due()
+        start = self.provider.refreshes
+        with self.assertRaises(user_credentials.LoginInUse) as caught:
+            self.deliver(self.holder("attempt-two"))
+        self.assertIn("is in use by attempt attempt-one; refreshing it now would revoke that token", str(caught.exception))
+        self.assertNotIn(self.root, str(caught.exception))
+        self.assertEqual((caught.exception.account, [one["attempt"] for one in caught.exception.holders]),
+                         (os.path.basename(self.root), ["attempt-one"]))
+        self.assertEqual(self.provider.refreshes, start)
+        self.assertTrue(self.provider.accepts(held), "the running holder's token was revoked")
+        asked = dict(format=f"{self.kind}-oauth-broker", token_endpoint=ENDPOINT, client_id=CLIENT,
+                     min_validity_seconds=user_credentials.MIN_WORKER_VALIDITY_SECONDS)
+        # The gate's read is the broker's own decision, and it changes nothing.
+        before = self.leases()
+        self.assertEqual([one["attempt"] for one in credential_broker.in_use(self.source, **asked)], ["attempt-one"])
+        self.assertEqual(self.leases(), before)
+        # An operator's refresh takes no lease and waits the same way.
+        with self.assertRaises(credential_broker.LoginInUse):
+            credential_broker.access_only(self.source, format=f"{self.kind}-oauth-broker", refresher=self.provider.refresh,
+                                          min_validity_seconds=user_credentials.MIN_WORKER_VALIDITY_SECONDS,
+                                          token_endpoint=ENDPOINT, client_id=CLIENT)
+        # The holder ends (its credential root is torn down): the next delivery refreshes and takes its own lease.
+        os.rmdir(first)
+        fresh = _access_of(self.kind, self.deliver(os.path.join(self.root, "attempt-two")))
+        self.assertNotEqual(fresh, held)
+        self.assertEqual(self.provider.refreshes, start + 1)
+        self.assertEqual([one["attempt"] for one in self.leases().values()], ["attempt-two"])
+        for token in [*self.provider.issued_refresh, *self.provider.access]:
+            with open(self.source + ".broker-leases") as stream:
+                self.assertNotIn(token, stream.read())
+
+    def asked(self, **given):
+        return dict(format=f"{self.kind}-oauth-broker", token_endpoint=ENDPOINT, client_id=CLIENT,
+                    min_validity_seconds=user_credentials.MIN_WORKER_VALIDITY_SECONDS, **given)
+
+    def test_a_crashed_attempts_own_lease_never_blocks_its_retry(self):
+        """Owner, round 4: a crash between materialization and the runtime start leaves the attempt's credential root
+        and its lease. Its retry names that same root, so the gate and the delivery leave its own lease out."""
+        root = self.holder("attempt-crashed")
+        held = _access_of(self.kind, self.deliver(root))
+        self.refresh_due()
+        self.assertEqual([one["attempt"] for one in credential_broker.in_use(self.source, **self.asked())], ["attempt-crashed"])
+        self.assertEqual(credential_broker.in_use(self.source, **self.asked(holder=root)), [])
+        start = self.provider.refreshes
+        retried = _access_of(self.kind, self.deliver(root))
+        self.assertNotEqual(retried, held)
+        self.assertEqual(self.provider.refreshes, start + 1)
+        lease, = self.leases().values()
+        self.assertEqual(lease["holder"], root)
+
+    def test_the_gate_read_is_read_only_and_proves_the_directories_it_opened(self):
+        """Owner, round 4: the peek creates and writes nothing (not even the lock of a login never delivered from),
+        and asks the same directory proof a delivery asks."""
+        listing = lambda: sorted(os.listdir(self.root))
+        before = listing()
+        seen = []
+        self.assertEqual(credential_broker.in_use(self.source, **self.asked(proved=lambda *found: seen.append(found))), [])
+        self.assertEqual((listing(), len(seen)), (before, 1))
+        self.deliver(self.holder("attempt-one"))
+        self.refresh_due()
+        files = {name: os.stat(os.path.join(self.root, name)).st_mtime_ns for name in listing()}
+        with open(self.source + ".broker-leases", "rb") as stream:
+            leases = stream.read()
+
+        def refuse(*found):
+            raise user_credentials.SelectionChanged("another directory now")
+        self.assertEqual(credential_broker.in_use(self.source, **self.asked(proved=refuse)), [])  # the delivery says why
+        self.assertEqual(len(credential_broker.in_use(self.source, **self.asked())), 1)
+        self.assertEqual({name: os.stat(os.path.join(self.root, name)).st_mtime_ns for name in listing()}, files)
+        with open(self.source + ".broker-leases", "rb") as stream:
+            self.assertEqual(stream.read(), leases)
+
+    def test_a_delivery_that_needs_no_refresh_shares_the_token(self):
+        first, second = self.holder("attempt-one"), self.holder("attempt-two")
+        self.assertEqual(_access_of(self.kind, self.deliver(first)), _access_of(self.kind, self.deliver(second)))
+        self.assertEqual(sorted(one["attempt"] for one in self.leases().values()), ["attempt-one", "attempt-two"])
+
+    def test_a_crashed_holders_lease_is_void_once_its_token_expired(self):
+        self.deliver(self.holder("attempt-crashed"))  # its root stays: the holder never ended
+        self.clock.advance(self.lifetime + 60)
+        start = self.provider.refreshes
+        self.deliver(self.holder("attempt-next"))
+        self.assertEqual(self.provider.refreshes, start + 1)
+        self.assertEqual([one["attempt"] for one in self.leases().values()], ["attempt-next"])
+
+    def test_an_unreadable_lease_file_names_its_fix(self):
+        self._private(self.source + ".broker-leases", "not json")
+        with self.assertRaises(user_credentials.SourceRefusal) as caught:
+            self.deliver()
+        self.assertIn("lease file account.json.broker-leases cannot be read; once every attempt delivered from this login "
+                      "has ended, remove it", str(caught.exception))
+        self.assertNotIn(self.root, str(caught.exception))
 
 
 class _RefreshCrashSafety:
@@ -418,7 +561,7 @@ class _RefreshCrashSafety:
         self.assertTrue(os.path.lexists(self.source + ".broker-inflight"))
 
 
-class ClaudeBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
+class ClaudeBrokeredAccount(_TwoRunsSurvive, _LeasedLogin, _RefreshCrashSafety, _Account):
     """Claude: delivered per attempt, read-only, as the 01K access-only shape."""
 
     kind = "claude"
@@ -457,7 +600,7 @@ class ClaudeBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
         self.assertEqual(delivered.encode(), self.deliver())
 
 
-class CodexBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
+class CodexBrokeredAccount(_TwoRunsSurvive, _LeasedLogin, _RefreshCrashSafety, _Account):
     """Codex: seeded-refreshed retained home; the leaf is replaced at 0600 per attempt."""
 
     kind = "codex"
@@ -507,6 +650,24 @@ class CodexBrokeredAccount(_TwoRunsSurvive, _RefreshCrashSafety, _Account):
         self.assertEqual(self.provider.refreshes - start, 1)
         refreshed = credential_broker._instant(document["last_refresh"])
         self.assertEqual(refreshed, self.clock())
+
+
+    def test_a_holder_keeps_its_lease_past_the_age_deadline_until_its_token_expires(self):
+        """Review r2: the broker's eight-day age deadline is when IT refreshes; the delivered token works until its
+        own `exp` (ten days here), so the holder's lease lasts that long and a refresh before it waits."""
+        first = self.holder("attempt-one")
+        held = _access_of(self.kind, self.deliver(first))
+        lease, = self.leases().values()
+        self.assertEqual(lease["expires_at"], T0 + self.lifetime)
+        self.clock.advance(credential_broker.CODEX_REFRESH_AGE_SECONDS + 3600)  # day eight passed, token still valid
+        start = self.provider.refreshes
+        with self.assertRaises(user_credentials.LoginInUse):
+            self.deliver(self.holder("attempt-two"))
+        self.assertEqual(self.provider.refreshes, start)
+        self.assertTrue(self.provider.accepts(held))
+        os.rmdir(first)
+        self.deliver(os.path.join(self.root, "attempt-two"))
+        self.assertEqual(self.provider.refreshes, start + 1)
 
 
 if __name__ == "__main__":

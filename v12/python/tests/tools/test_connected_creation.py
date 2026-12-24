@@ -1219,6 +1219,15 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         """One worker composed by the REAL `pool compose-worker` command."""
         from tools import pool
         from baton_v12.worker_manager import source_boundary
+        from baton_v12.job_manager import model_catalog
+        from tools import pool_apply
+        # 09Y: a worker names no model, so the instance's tier map names each assignment's (`pool set-tier`'s entry).
+        held = pool_apply.settings_of(self.state)
+        if not held.get(model_catalog.TIER_MAP):
+            place = Path(self.state, "config", pool_apply.SETTINGS)
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_text(json.dumps(dict(held, schema=pool_apply.SETTINGS_SCHEMA, **{model_catalog.TIER_MAP: {"claude": {"1": {
+                "model": "claude-sonnet-5-5", "level": "medium", "reported_identity": "claude-sonnet-5-5"}}}})))
 
         task, record_path = self.installed_task()
         marker = os.path.join(self.root, "verifier-layout-marker.json")
@@ -1232,9 +1241,8 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
                 "--image-reference", "baton-v12-worker:test",
                 "--image-digest", self.config["image_digest"],
                 "--cli-build", "2.1.247", "--network", self.config["network"],
-                # 06D: every ordinary worker names its model and level.
-                "--provider", "claude", "--requested-model", "claude-sonnet-5-5",
-                "--reported-identity", "claude-sonnet-5-5", "--reasoning-level", "medium",
+                # 09Y: a worker names its provider; the tier map names each assignment's model@level.
+                "--provider", "claude",
                 "--credential-sources",
                 os.path.join(self.root, "credential-sources.json"),
                 "--credential", "claude=operator-file:w202663-development",
@@ -1396,6 +1404,9 @@ class TheReusableInstanceComposesHandoffCapableWorkers(
         self.default_lanes(issued)
         selector = instance.layout(self.state)["instance"]
         said = io.StringIO()
+        # 09Y: the fixture's tier-1 entry (`composed_by_command`) out, so the map serves claude only at tier 0.
+        self.assertEqual(pool_apply.set_tier(selector, "claude", "1", None, None, remove=True, stream=said), 0,
+                         said.getvalue())
         self.assertEqual(pool_apply.set_tier(selector, "claude", "0", "claude-opus-5-5@low", "claude-opus-5-5",
                                              remove=False, stream=said), 0, said.getvalue())
         configuration_before = Path(os.path.join(self.state, "deployment.json")).read_bytes()

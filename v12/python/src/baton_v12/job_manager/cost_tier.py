@@ -560,7 +560,7 @@ def _slot_parts(key):
 
 
 def binding_sets(stages, workers, held_map, default, *, candidates=None, fixed=None, prefer=None, order=None,
-                 produced=(), diverse=None):
+                 produced=(), diverse=None, load=None):
     """THE ONE FEASIBILITY FUNCTION (proposal 2.6, 2.7): every binding set that can run EVERY template stage of
     STAGES (frozen records), best first, as `{slot: worker}`; empty when none exists.
 
@@ -575,7 +575,10 @@ def binding_sets(stages, workers, held_map, default, *, candidates=None, fixed=N
     Sets rank by: PREFER, the slots a set keeps as bound (more first); a delivery review on another provider than the
     producers' (owner Round 13: preferred); then THE ONE ORDER `reserve` uses too (`scheduler.preference`, 084L2):
     SCH-3b's identity distance of each review from the producers, then workers composed for their slots' lanes
-    (`scheduler.home_lane`: a preference, never a restriction); ORDER, ranking a worker id (smaller first). PRODUCED names the providers that already produced in this Run (a producer since
+    (`scheduler.home_lane`: a preference, never a restriction); then (owner ruling 2026-12-24) LOAD, the other Runs
+    each worker is busy with (`scheduler.worker_load`), summed over the slots a set binds afresh (fewer first), so a
+    first binding spreads over otherwise-equal workers while a kept binding is never moved; ORDER, ranking a worker id
+    (smaller first). PRODUCED names the providers that already produced in this Run (a producer since
     reassigned away included): the delivery review is compared with those too.
 
     084L (owner round 4): ALSO `scheduler.eligible`'s. HELD_MAP None (a generation that froze no map) checks no
@@ -588,10 +591,7 @@ def binding_sets(stages, workers, held_map, default, *, candidates=None, fixed=N
             keys.append(slot(one))
     options = []
     for key in keys:
-        _, provider = _slot_parts(key)
-        allowed = [w for w in workers if _serves(w, provider)
-                   and (candidates is None or key not in candidates or w["worker_id"] in candidates[key])
-                   and ((fixed or {}).get(key) is None or w["worker_id"] == fixed[key])]
+        allowed = _allowed(workers, key, candidates, fixed)
         if not allowed:
             return []
         options.append(allowed)
@@ -608,11 +608,22 @@ def binding_sets(stages, workers, held_map, default, *, candidates=None, fixed=N
                        for one in records if stage_roles.is_review(one))
         kept = sum(1 for key, worker in held.items() if (prefer or {}).get(key) == worker["worker_id"])
         off_lane = sum(1 for key, worker in held.items() if not home_lane(worker, _slot_parts(key)[0]))
-        rank = (-kept, same, *preference(distance, off_lane),
+        busy = sum((load or {}).get(worker["worker_id"], 0) for key, worker in held.items()
+                   if (prefer or {}).get(key) != worker["worker_id"])
+        rank = (-kept, same, *preference(distance, off_lane), busy,
                 tuple((order or (lambda worker_id: worker_id))(held[key]["worker_id"]) for key in keys))
         found.append((rank, held))
     found.sort(key=lambda one: one[0])
     return [held for _, held in found]
+
+
+def _allowed(workers, key, candidates=None, fixed=None):
+    """THE WORKERS a binding set may hold in slot KEY: those serving it (`_serves`), among CANDIDATES' ids for it when
+    given (the Run's frozen profiles, `narrow`) and the one FIXED names when pinned."""
+    _, provider = _slot_parts(key)
+    return [w for w in workers if _serves(w, provider)
+            and (candidates is None or key not in candidates or w["worker_id"] in candidates[key])
+            and ((fixed or {}).get(key) is None or w["worker_id"] == fixed[key])]
 
 
 def _feasible(records, held, held_map, tiers, final, produced=()):
@@ -648,23 +659,10 @@ def _same_vendor(reviewer, producers, produced):
 def infeasible(stages, workers, held_map, default, *, candidates=None, fixed=None, diverse=False):
     """Why no binding set exists, naming each stage, its tier and the providers that lack it (the DECISION's and the
     up-front refusals' cause), or None when one does. Same arguments as `binding_sets`."""
-    from . import model_catalog
     if binding_sets(stages, workers, held_map, default, candidates=candidates, fixed=fixed, diverse=diverse):
         return None
     records = _template_stages(stages)
-    lacking = []
-    for one in records:
-        lane, provider = _slot_parts(slot(one))
-        tier = stage_tier(one, default)[0]
-        providers = sorted({w.get("provider") for w in workers if _serves(w, provider) and w.get("provider")})
-        if provider is not None and provider not in providers:
-            lacking.append(f"stage {one['key']} ({one['name']}) names provider {provider}, and the pool has no "
-                           f"{lane} worker of it")
-        elif held_map is not None and not any(model_catalog.serving_tier(held_map, one_provider, tier) is not None
-                                              for one_provider in providers):
-            lacking.append(f"stage {one['key']} ({one['name']}) runs at tier {tier}, and "
-                           + (f"no tier map entry serves it for {', '.join(providers)}" if providers
-                              else f"the pool has no {lane} worker with a provider"))
+    lacking = lacking_stages(records, workers, held_map, default)
     if lacking:
         return "; ".join(lacking)
     final = stage_roles.delivery_review(records)
@@ -674,6 +672,164 @@ def infeasible(stages, workers, held_map, default, *, candidates=None, fixed=Non
                                                                       if held_map is not None else " exists")
                if final is not None and diverse else
                "a review's worker must not be a producer's"))
+
+
+# A tier map entry SIMULATED to judge what mapping would admit (`frozen_never`, `sufficient_needs`); never journalled.
+_SIMULATED_ENTRY = {"model": "-", "level": "-", "reported_identity": "-"}
+
+
+def frozen_never(stages, workers, held_map, default, *, candidates=None, fixed=None, produced=(), diverse=False):
+    """09L (Drift 00D): whether NO POOL CHANGE can ever admit this Run as frozen -- no tier map entry and no added
+    worker. Same arguments as `binding_sets`. A worker the Run may take in a slot restricted by CANDIDATES carries one
+    of its frozen profiles, so it runs the provider of one of the pool workers carrying them; SIMULATED: every tier
+    each stage needs mapped for every provider, and a fresh worker (its own participant and principal) of each such
+    provider in every slot not FIXED -- a slot with no candidates restriction of every provider. When even that has
+    no binding set, `pool set-tier` and `pool add-worker` cannot help; a slot whose frozen profiles no pool worker
+    with a provider carries is not judged here (adding a worker carrying them may). Pure."""
+    from .scheduler import run_slots
+    records = _template_stages(stages)
+    keys = list(run_slots(records))
+    every = sorted({w["provider"] for w in workers if w.get("provider")} | set(held_map or {}))
+    fresh, held = [], {key: set(ids) for key, ids in (candidates or {}).items()}
+    for key in keys:
+        if (fixed or {}).get(key) is not None:
+            continue
+        restricted = key in held
+        # The providers of the workers carrying its frozen profiles, whichever provider the slot names: a frozen
+        # profile of another provider than a named one can never serve it.
+        providers = sorted({w["provider"] for w in workers if w["worker_id"] in held[key] and w.get("provider")}
+                           if restricted else every)
+        if not providers:
+            return False
+        for provider in providers:
+            name = f"09L-fresh:{key}:{provider}"
+            fresh.append({"worker_id": name, "provider": provider, "participant": name, "canonical_principal": name})
+            if restricted:
+                held[key].add(name)
+    tiers = {stage_tier(one, default)[0] for one in records}
+    entry = _SIMULATED_ENTRY
+    mapped = {provider: dict({str(tier): entry for tier in tiers if type(tier) is int}, **((held_map or {}).get(provider) or {}))
+              for provider in set(every) | {w["provider"] for w in fresh}}
+    if held_map is not None and any(type(tier) is not int for tier in tiers):
+        return False
+    return not binding_sets(stages, list(workers) + fresh, None if held_map is None else mapped, default,
+                            candidates=held, fixed=fixed, produced=produced, diverse=diverse)
+
+
+def _profiles_carried(store, job_id, workers):
+    """09L (review r1 EDGE): whether every profile the Run's template stages froze is carried by a worker of the
+    active pool (`profile_choices.matches`). A frozen profile no present worker carries may run a provider none of
+    them runs, so `frozen_never` cannot judge it: a worker carrying it may yet be added."""
+    from . import profile_choices
+    from .submission import stages_of
+    keys = {one["key"] for one in _template_stages(stage_roles.job_stages(store, job_id))}
+    return all(any(profile_choices.matches({"eligible_profiles": [held]}, w["profile_name"], w["profile_digest"])
+                   for w in workers)
+               for row in stages_of(store, job_id) if row["kind"] in keys
+               for held in row.get("eligible_profiles", [row]))
+
+
+def never_exits(store, stage, held):
+    """09L (Drift 00D): the exits of a Run no pool change can admit as frozen (`frozen_never`), as argv data
+    (`baton_v12.exits`) built by the one Job command builders (`job_words`) on this store's instance
+    (`worker_lock.selector_of`): the latest unaccepted candidate written read-only for owner review and a host fix
+    (when a producer ran), cancelling exactly this Run, and -- for each tier in HELD's `replace` -- a successor Run
+    at that tier. One exit saying why when no instance names this store."""
+    from .. import exits
+    from . import job_words, worker_lock
+    selector, job, run = worker_lock.selector_of(store), stage.get("work_id"), stage["job_id"]
+    if selector is None or job is None:
+        return [exits.exit("none", None, ("export the draft candidate, or " if held["candidate"] else "")
+                           + "cancel this Run (" + worker_lock.NO_SELECTOR + ")")]
+    one = job_words.word_exit
+    found = []
+    if held["candidate"]:
+        found.append(one("draft", job_words.candidate(job, selector, diff="<file>", draft=True),
+                         "write the latest unaccepted candidate read-only for owner review and a host fix (it answers "
+                         "with the wait instead while the producer has frozen no candidate)"))
+    found.append(one("cancel", job_words.cancel_run(job, run, selector, reason="<text>"), "cancel this Run"))
+    for tier in held["replace"]:
+        found.append(one("replace", job_words.replace_run(job, run, selector, request="<new-uuid>", reason="<text>",
+                                                          tier=str(tier)),
+                         f"then, once the Run has ended, replace it at tier {tier}: a new Run binds its workers afresh"))
+    return found
+
+
+def replace_tiers(stages, workers, held_map, *, candidates=None, diverse=False):
+    """09L: the tiers a SUCCESSOR Run (`job replace-run`, its frozen profiles inherited, no binding and nothing
+    produced yet) runs whole on this pool and tier map; [] when none."""
+    from . import model_catalog
+    return [tier for tier in model_catalog.map_tiers(held_map)
+            if binding_sets(stages, workers, held_map, {"tier": tier, "reason": "owner"}, candidates=candidates,
+                            diverse=diverse)]
+
+
+def lacking_stages(records, workers, held_map, default, candidates=None, fixed=None):
+    """Each template stage of RECORDS whose slot no worker can run: a named provider no worker runs, or a tier no
+    tier map entry serves for the providers of its workers -- 09L (Drift 00D): with CANDIDATES and FIXED (`narrow`:
+    the Run's frozen profiles and bindings), only the workers the Run may hold there. A list of reasons."""
+    from . import model_catalog
+    lacking = []
+    for one in _template_stages(records):
+        lane, provider = _slot_parts(slot(one))
+        tier = stage_tier(one, default)[0]
+        held = _allowed(workers, slot(one), candidates, fixed)
+        providers = sorted({w.get("provider") for w in held if w.get("provider")})
+        whose = f"{lane} worker this Run may bind ({', '.join(sorted(w['worker_id'] for w in held))})" if (
+            candidates or fixed) and held else f"{lane} worker"
+        if provider is not None and provider not in providers:
+            lacking.append(f"stage {one['key']} ({one['name']}) names provider {provider}, and the pool has no "
+                           f"{lane} worker of it" + (" this Run may bind" if candidates or fixed else ""))
+        elif held_map is not None and not any(model_catalog.serving_tier(held_map, one_provider, tier) is not None
+                                              for one_provider in providers):
+            lacking.append(f"stage {one['key']} ({one['name']}) runs at tier {tier}, and "
+                           + (f"no tier map entry serves it for {', '.join(providers)}, the provider of every {whose}"
+                              if providers and (candidates or fixed) else
+                              f"no tier map entry serves it for {', '.join(providers)}" if providers
+                              else f"the pool has no {whose} with a provider"))
+    return lacking
+
+
+def unmapped_needs(records, workers, held_map, default, candidates=None, fixed=None):
+    """Owner ruling 2026-12-24: THE TIER MAP ENTRIES `(provider, tier)` the template stages of RECORDS lack -- for each
+    stage, in order, each provider (sorted) of the workers its slot may hold (`_allowed`) that no entry of HELD_MAP
+    serves at the stage's tier; HELD_MAP None (no map): every one. Once each. What a reservation refusal's
+    `pool set-tier` exits name (`untiered_exits`) and the up-front checks' too (`tools.creation_ports`). Pure."""
+    from . import model_catalog
+    needs = {}
+    for one in _template_stages(records):
+        tier = stage_tier(one, default)[0]
+        providers = sorted({w["provider"] for w in _allowed(workers, slot(one), candidates, fixed) if w.get("provider")})
+        for provider in providers:
+            if type(tier) is int and model_catalog.serving_tier(held_map, provider, tier) is None:
+                needs.setdefault((provider, tier), None)
+    return list(needs)
+
+
+def binds_afresh(store, stage):
+    """Owner ruling 2026-12-24: whether reserving STAGE may bind a slot afresh -- its own role, or any slot of its
+    Run's template stages, not bound yet (`scheduler.role_assignment`, `_bindings`): only then is load read."""
+    from .scheduler import role_assignment
+    from .scheduler import run_slots
+    keys = list(run_slots(stage_roles.job_stages(store, stage["job_id"])))
+    return (role_assignment(store, stage["job_id"], stage["kind"]) is None
+            or any(one is None for one in _bindings(store, stage["job_id"], keys).values()))
+
+
+def sufficient_needs(stages, workers, held_map, default, needs, **kept):
+    """Owner ruling 2026-12-24 (review r2): THE SMALLEST MAPPING among NEEDS (`unmapped_needs`, in its order) that lets
+    a binding set run every stage of STAGES (`binding_sets` with KEPT: the Run's candidates, fixed bindings, produced
+    providers and diversity): one entry when one suffices (the first that does), else the shortest prefix of NEEDS
+    that does; [] when even all of them would not (no tier map entry can help). Simulated (`_SIMULATED_ENTRY`); pure."""
+    def runs(chosen):
+        mapped = {provider: dict(tiers) for provider, tiers in (held_map or {}).items()}
+        for provider, tier in chosen:
+            mapped.setdefault(provider, {})[str(tier)] = _SIMULATED_ENTRY
+        return bool(binding_sets(stages, workers, mapped, default, **kept))
+    for one in needs:
+        if runs([one]):
+            return [one]
+    return next((list(needs[:count]) for count in range(2, len(needs) + 1) if runs(needs[:count])), [])
 
 
 def _workers(store):
@@ -750,7 +906,7 @@ def unmapped_request(store, stage):
     return "; ".join(asked) + ", and the active pool generation froze no tier map" if asked else None
 
 
-def narrow(store, stage, eligible, *, fresh=False, order=None):
+def narrow(store, stage, eligible, *, fresh=False, order=None, settled=None):
     """`(eligible, tiering)`: the candidates of this stage's slot that a feasible binding set holds, best first, and
     what decided it. `tiering` is None when no selection applies: an operation (no template stage);
     a generation that froze no tier map (084L4) still selects, as `{"map": False, ...}`. `fresh` (review r3): the candidates a NEW choice may take, the slot's current
@@ -770,13 +926,16 @@ def narrow(store, stage, eligible, *, fresh=False, order=None):
     if held_map is None and (cause := unmapped_request(store, stage)) is not None:
         return [], {"map": False, "infeasible": cause, "tier": stage_tier(record, default)[0],
                     "reason": stage_tier(record, default)[1], "slot": slot(record), "catalog": catalog,
-                    "default": default, "rebind": False}
+                    "default": default, "rebind": False,
+                    "needs": unmapped_needs(stage_roles.job_stages(store, stage["job_id"]), _workers(store), None,
+                                            default)}
     # 084L4 (review r4 item 2): WORKER-LEVEL FEASIBILITY HOLDS WITH OR WITHOUT A TIER MAP -- a generation that froze
     # none checks no tier (`binding_sets`), but this slot still takes only a worker some binding set of the Run holds,
     # so an alias of the sole reviewer (its principal, a producer's profile) is never reserved to produce.
     stages = stage_roles.job_stages(store, stage["job_id"])
     mine = slot(record)
-    keys = list(dict.fromkeys(slot(one) for one in _template_stages(stages)))
+    from .scheduler import run_slots
+    keys = list(run_slots(stages))
     bound = _bindings(store, stage["job_id"], keys)
     workers = _workers(store)
     known = {w["worker_id"] for w in workers}
@@ -792,11 +951,16 @@ def narrow(store, stage, eligible, *, fresh=False, order=None):
             candidates[key] = held
     produced = _produced(store, stage["job_id"])
     diverse = run_diversity(store, stage["job_id"]) == "required"
+    # Owner ruling 2026-12-24: a slot bound afresh goes to the worker busy with fewer other Runs among otherwise-equal
+    # sets (`scheduler.worker_load`), read only for the reservation that binds it (SETTLED, `scheduler.load_settled`,
+    # read before its transaction); every other reader asks which workers qualify, never in which order.
+    from .scheduler import worker_load
+    load = None if settled is None or fresh else worker_load(store, known, settled, besides=stage["job_id"])
 
     def sets_under(held):
         return binding_sets(stages, workers, held_map, default, candidates=held, fixed=fixed, produced=produced,
                             prefer={} if fresh else {key: one["worker_id"] for key, one in bound.items() if one},
-                            order=order, diverse=diverse)
+                            order=order, diverse=diverse, load=load)
     sets = sets_under(candidates)
     tier, reason = stage_tier(record, default)
     if not sets:
@@ -818,13 +982,35 @@ def narrow(store, stage, eligible, *, fresh=False, order=None):
         if groups:
             return [], {"map": held_map is not None, "locked": groups, "tier": tier, "reason": reason, "slot": mine,
                         "catalog": catalog, "default": default, "rebind": False}
-        cause = infeasible(stages, workers, held_map, default, diverse=diverse) or (
+        # 09L (Drift 00D): a pool that could run the Run but for its frozen profiles names the stage those profiles'
+        # workers cannot run; and when NO POOL CHANGE can admit it (`frozen_never`), the decision says so and names
+        # only what can: the draft candidate, cancellation, a successor Run (`scheduler._emptied`).
+        # Review r1: the Run's own (frozen, bound) workers first, so the pool-wide diagnosis never masks them.
+        cause = "; ".join(lacking_stages(stages, workers, held_map, default, candidates, fixed)) or infeasible(
+            stages, workers, held_map, default, diverse=diverse) or (not fixed and infeasible(
+                stages, workers, held_map, default, candidates=candidates, diverse=diverse)) or (
             f"no binding set runs every stage with the Run's bound workers ("
             + ", ".join(f"{key}: {worker_id}" for key, worker_id in sorted(fixed.items())) + ") and eligible "
             f"workers for its other slots" + (f", its delivery review off the providers that already produced "
                                               f"({', '.join(sorted(produced))})" if produced and diverse else ""))
+        # Review r2 EDGE: judged over LOOSE, which keeps the Run's locked and closed workers -- reopened, they count.
+        never = (held_map is not None and _profiles_carried(store, stage["job_id"], workers)
+                 and frozen_never(stages, workers, held_map, default, candidates=loose, fixed=fixed,
+                                  produced=produced, diverse=diverse))
+        # Owner ruling 2026-12-24 (review r2): the ONE smallest mapping that admits the Run with its own workers and
+        # bindings, which the refusal's `pool set-tier` exits name (`sufficient_needs`).
+        needs = sufficient_needs(stages, workers, held_map, default,
+                                 unmapped_needs(stages, workers, held_map, default, candidates, fixed),
+                                 candidates=candidates, fixed=fixed, produced=produced,
+                                 diverse=diverse) if held_map is not None else []
         return [], {"map": held_map is not None, "unbound": held_map is None, "infeasible": cause, "tier": tier,
-                    "reason": reason, "slot": mine, "catalog": catalog, "default": default, "rebind": False}
+                    "reason": reason, "slot": mine, "catalog": catalog, "default": default, "rebind": False,
+                    "needs": needs,
+                    **({"never": {"candidate": bool(produced) or stage_roles.is_review(record),
+                                  "replace": replace_tiers(stages, workers, held_map, candidates=dict(candidates, **{
+                                      key: held for key in fixed if (held := _slot_candidates(
+                                          store, stage["job_id"], key, first=False)) is not None}), diverse=diverse)}}
+                       if never else {})}
     chosen = list(dict.fromkeys(one[mine]["worker_id"] for one in sets))
     by_worker = {}
     for one in sets:
@@ -882,14 +1068,19 @@ def restart(selector):
     return "restart the stack (" + stop + ", then " + start + ")"
 
 
-def untiered_fix(scale, mapped=True):
+def untiered_fix(scale, mapped=True, needs=()):
     """084T: what makes a stage runnable that no binding set can run: a tier map entry (the read-only `pool set-tier`
     prints the map and the command that sets one, runnable as printed) or a worker, then a fresh pool generation.
     Not MAPPED (084L4: the generation froze no tier map, so only independence decides): an independent worker.
-    The same remedies as data: `untiered_exits`."""
+    NEEDS (owner ruling 2026-12-24): the stack stopped, each lacking entry's own setter, then the start -- each
+    exit of `untiered_exits`, named in order. The same remedies as data: `untiered_exits`."""
     selector = scale.get("instance")
     if not mapped:
         return f"add an independent worker (pool add-worker); then {restart(selector)}"
+    if needs:
+        from .. import command_line
+        return "; ".join(one["text"] + (" (" + command_line.named(one["command"], one.get("fill")) + ")"
+                                        if one["command"] else "") for one in untiered_exits(scale, needs=needs))
     return (f"map the tier for a provider ({_catalog().instance_line(_SET_TIER_WORDS, selector, lacking=_LACKING)} "
             f"prints the tier map and the command that sets an entry), or add a worker of a provider that maps it "
             f"(pool add-worker); then {restart(selector)}")
@@ -914,18 +1105,35 @@ def restart_exits(selector):
     return [_instance_exit(label, words, text, selector) for label, words, text in _RESTART]
 
 
-def untiered_exits(scale, mapped=True):
+def untiered_exits(scale, mapped=True, needs=()):
     """R144 (review r1 #9): `untiered_fix`'s remedies as exits (`baton_v12.exits`): the read-only `pool set-tier` that
     prints the tier map and the command setting an entry, or a worker (no command: its model, level, account and id
-    are the owner's choice), then the restart. Not MAPPED: the independent worker and the restart."""
+    are the owner's choice), then the restart. Not MAPPED: the independent worker and the restart. NEEDS (owner ruling
+    2026-12-24: `sufficient_needs`, the smallest mapping that admits the refused assignment): in place of the read-only
+    print, the stack's stop first (`pool set-tier` changes the map only with the stack stopped), then each entry's own
+    setter `pool set-tier PROVIDER TIER <model>@<level> --reported-identity <identity>` (`set_tier_exits`), the model,
+    level and identity left for the owner to fill, or a worker, then the start."""
     from .. import exits
     selector = scale.get("instance")
     if not mapped:
         return [exits.exit("add-worker", None, "add an independent worker (pool add-worker)"), *restart_exits(selector)]
+    worker = exits.exit("add-worker", None, "or add a worker of a provider that maps the tier (pool add-worker)")
+    if needs:
+        stop, start = restart_exits(selector)
+        return [stop, *set_tier_exits(selector, needs), worker, start]
     return [_instance_exit("set-tier", _SET_TIER_WORDS, "print the tier map and the command that sets an entry for "
-                                                        "the tier", selector),
-            exits.exit("add-worker", None, "or add a worker of a provider that maps the tier (pool add-worker)"),
-            *restart_exits(selector)]
+                                                        "the tier", selector), worker, *restart_exits(selector)]
+
+
+def set_tier_exits(selector, needs):
+    """Owner ruling 2026-12-24: one template exit per `(provider, tier)` of NEEDS -- the one `pool set-tier` spelling
+    (`model_catalog.set_tier_argv`) on the instance SELECTOR names, as the one template exit (`job_words.word_exit`):
+    its `<model>@<level>` and `<identity>` (and the instance when none is known) left to fill. It changes the map only
+    with the stack stopped (`pool set-tier` refuses otherwise)."""
+    from .job_words import word_exit
+    return [word_exit("set-tier", _catalog().set_tier_argv(provider=provider, tier=tier, selector=selector or "<instance>"),
+                      f"with the stack stopped, map tier {tier} for provider {provider}: the model@level it runs and "
+                      f"the identity the provider reports for that model") for provider, tier in needs]
 
 
 def no_choice_exits(store, stage, scale):
@@ -945,7 +1153,7 @@ def empty_exits(tiering):
         return [*restart_exits(frozen.get("instance")),
                 _instance_exit("refresh", ["pool", "refresh"], "if start refuses a configuration that has moved on, "
                                                                "re-derive the pool first", frozen.get("instance"))]
-    return untiered_exits(frozen, mapped=not tiering.get("unbound"))
+    return untiered_exits(frozen, mapped=not tiering.get("unbound"), needs=tiering.get("needs") or ())
 
 
 def empty_cause(stage, tiering, lane, profiles):
@@ -963,10 +1171,19 @@ def empty_cause(stage, tiering, lane, profiles):
     if tiering.get("unbound"):
         return (f"no binding set of the active pool can run every stage of this Run ({tiering['infeasible']})",
                 UNBOUND_ADVICE)
+    if tiering.get("never") is not None:
+        held = tiering["never"]
+        return (f"no binding set of the active pool can run every stage of this Run with the workers its frozen "
+                f"profiles allow ({tiering['infeasible']}), and no pool change can give one: a worker carrying a frozen "
+                f"profile runs that profile's provider, so no tier map entry and no added worker admits this Run",
+                ("export the candidate as a draft for owner review and a host fix, or " if held["candidate"] else "")
+                + "cancel this Run" + (f", then replace it at tier {', '.join(str(one) for one in held['replace'])}: "
+                                       f"a new Run binds its workers afresh" if held["replace"] else
+                                       "; job replace-run keeps these frozen profiles and would hold the same way"))
     if not tiering.get("map"):
         return (f"this Run's template names what only a tier map applies ({tiering['infeasible']})", UNTIERED_ADVICE)
     return (f"no binding set of the active pool and its tier map can run every stage of this Run ({tiering['infeasible']})",
-            UNTIERED_ADVICE)
+            UNTIERED_SET_ADVICE if tiering.get("needs") else UNTIERED_ADVICE)
 
 
 # 084L4: `empty_cause`'s advice when, without a tier map, no worker pairing is independent: another worker.
@@ -977,12 +1194,27 @@ UNBOUND_ADVICE = ("add an independent worker (pool add-worker); then restart the
 UNTIERED_ADVICE = ("map the tier for a provider (the read-only pool set-tier prints the tier map and the command that "
                    "sets an entry), or add a worker of a provider that maps it (pool add-worker); then restart the "
                    "stack (the commands below); or cancel")
+# Owner ruling 2026-12-24: the advice when the DECISION's exits name the smallest sufficient mapping's own setters
+# (`untiered_exits` with needs): `pool set-tier` changes the map only with the stack stopped.
+UNTIERED_SET_ADVICE = ("stop the stack, then map the tier the commands below name (pool set-tier, naming the model@level "
+                       "and the identity the provider reports), or add a worker of a provider that maps it (pool "
+                       "add-worker); then start the stack (the commands below); or cancel")
 
 
 def journal(store, connection, stage, selected, tiering, *, rebound=False):
     """Inside the reservation: the Run's default tier on its first tiered reservation, the binding set the first
     dispatch binds whole (the other slots it leaves unbound), and the attempt's tier and selection."""
-    if tiering is None or not tiering.get("map"):
+    if tiering is None:
+        # 09Y (owner ruling 2026-12-24): THE MANUAL RESEARCH OPERATION is no template stage, so no binding set
+        # chooses it, but it runs the tier map's entry for its worker's provider at the Job's tier like any stage
+        # naming no tier of its own (`journal_mapped`). Every other operation runs no tier selection.
+        from .scheduler import stage_record
+        if stage_roles.is_research_operation(stage.get("kind"), stage_record(store, stage)):
+            journal_mapped(store, connection, stage, selected, lambda provider, tier: (
+                f"the research phase of Run {stage['job_id']} runs on worker {selected['worker_id']} (provider "
+                f"{provider}), and no tier map entry serves the Job's tier {tier} for it"))
+        return
+    if not tiering.get("map"):
         return
     from . import model_catalog
     from .scheduler import bind_slot
@@ -1031,27 +1263,31 @@ def _journal_attempt(store, connection, stage, worker_id, selection, held_slot, 
 
 
 def answer_candidates(store, stage, eligible):
-    """Review r2 C-b: `(eligible, cause)` for an ADDRESSED ANSWER REVIEW, which is not chosen by a binding set but
-    still runs only what the Run may run: without a tier map, nothing when the Run asks for what only a map applies
+    """Review r2 C-b: `(eligible, cause, needs)` for an ADDRESSED ANSWER REVIEW, which is not chosen by a binding set
+    but still runs only what the Run may run: without a tier map, nothing when the Run asks for what only a map applies
     (`unmapped_request`); with one, the addressed workers of the stage's named provider (if any) whose provider has a
     map entry at the stage's tier (`answer_cause`). CAUSE says why none remains (the scheduler's DECISION, before any
-    reservation)."""
+    reservation); NEEDS (owner ruling 2026-12-24) the one smallest mapping that admits it -- the first addressed
+    provider's entry at that tier -- which the DECISION's `pool set-tier` exits name (`untiered_exits`)."""
+    from . import model_catalog
     from .scheduler import stage_record
     held_map = tier_map(store)
-    if held_map is None:
-        cause = unmapped_request(store, stage)
-        return (eligible, None) if cause is None else ([], cause)
     record = stage_record(store, stage)
     default = start_of(store, stage.get("work_id"), stage["job_id"])
     tier = stage_tier(record, default)[0]
     providers = {row["worker_id"]: row.get("provider") for row in _workers(store)}
+    named = sorted({str(providers.get(w["worker_id"])) for w in eligible})
+    lacking = [(provider, tier) for provider in sorted({providers.get(w["worker_id"]) for w in eligible} - {None})
+               if type(tier) is int and model_catalog.serving_tier(held_map, provider, tier) is None][:1]
+    if held_map is None:
+        cause = unmapped_request(store, stage)
+        return (eligible, None, []) if cause is None else ([], cause, lacking)
     kept = [w for w in eligible if answer_cause(record, providers.get(w["worker_id"]), held_map, default) is None]
     if kept or not eligible:
-        return kept, None
-    named = sorted({str(providers.get(w["worker_id"])) for w in eligible})
-    return [], (f"its addressed worker runs {', '.join(named)}, and "
-                + (f"stage {record['key']} names provider {record['provider']}" if record.get("provider")
-                   and record["provider"] not in named else f"no tier map entry serves tier {tier} for it"))
+        return kept, None, []
+    if record.get("provider") and record["provider"] not in named:
+        return [], f"its addressed worker runs {', '.join(named)}, and stage {record['key']} names provider {record['provider']}", []
+    return [], f"its addressed worker runs {', '.join(named)}, and no tier map entry serves tier {tier} for it", lacking
 
 
 def answer_cause(record, provider, held_map, default):
@@ -1072,8 +1308,18 @@ def answer_cause(record, provider, held_map, default):
 
 def journal_answer(store, connection, stage, selected):
     """Review r1 C-b: AN ADDRESSED ANSWER REVIEW is not chosen and binds nothing, but runs the map's selection for
-    its worker's provider at its stage's tier like any assignment; refused (rolling the reservation back) when the
-    map has no such entry. Nothing without a tier map."""
+    its worker's provider at its stage's tier like any assignment (`journal_mapped`)."""
+    journal_mapped(store, connection, stage, selected, lambda provider, tier: (
+        f"stage {stage['stage_id']} answers a request addressed to {selected['participant']}, whose worker "
+        f"{selected['worker_id']} runs provider {provider}, and no tier map entry serves tier {tier} for it"))
+
+
+def journal_mapped(store, connection, stage, selected, cause):
+    """THE ONE JOURNAL of an assignment no binding set chooses (an addressed answer review; 09Y, the MANUAL research
+    operation): the map's selection for SELECTED's provider at the stage's tier (`stage_tier`: its own, else the
+    Job's, `start_of`); refused (rolling the reservation back) when the map has no such entry, CAUSE(provider, tier)
+    saying why, with the `pool set-tier` exits naming that provider and tier (owner ruling 2026-12-24). Nothing
+    without a tier map."""
     held_map = tier_map(store)
     if held_map is None:
         return
@@ -1086,11 +1332,10 @@ def journal_answer(store, connection, stage, selected):
     selection = model_catalog.tier_selection(held_map, provider, tier)
     if selection is None:
         frozen = facts(store)
+        needs = [(provider, tier)] if provider and type(tier) is int else []
         from .. import exits
-        raise exits.refusal("refused", "precondition", (
-            f"stage {stage['stage_id']} answers a request addressed to {selected['participant']}, whose worker "
-            f"{selected['worker_id']} runs provider {provider}, and no tier map entry serves tier {tier} for it; "
-            f"{untiered_fix(frozen)}"), untiered_exits(frozen))
+        raise exits.refusal("refused", "precondition", f"{cause(provider, tier)}; {untiered_fix(frozen, needs=needs)}",
+                            untiered_exits(frozen, needs=needs))
     _journal_attempt(store, connection, stage, selected["worker_id"], selection, slot(record), reason, default["tier"])
 
 

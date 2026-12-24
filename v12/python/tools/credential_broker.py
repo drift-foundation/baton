@@ -23,6 +23,21 @@ THE RULE (owner option A). The broker is the ONLY refresher of an account.
     than the minimum worker validity (the provider bound plus a margin). The
     broker refreshes first when it would not, and refuses when it cannot.
 
+ONE LOGIN, LEASED (owner ruling 2026-12-24). A refresh grant also revokes the
+access token delivered before it, so a second worker's delivery that refreshed
+the login killed the first worker mid-run. Every delivery therefore takes a
+LEASE in the login's own account directory (`<source>.broker-leases`, under the
+same exclusive lock): the holder (the credential root the token is delivered
+into, which names the instance and the attempt) and the delivered token's
+expiry. A lease is live while its holder's credential root exists and the token
+has not expired, so an ended holder (its root torn down) or a crashed one (its
+token expired) never blocks for ever. A delivery that would REFRESH the login
+is refused (`LoginInUse`, naming each holder) while any other live lease
+exists; one that needs no refresh shares the current token. The leases live
+with the login, so every instance on the broker root, every judge and every
+preparation child is seen. Separate logins of one subscription refresh
+independently and never wait for each other.
+
 STANDARD LIBRARY ONLY, like `user_credentials`, which is its one caller.
 No refusal names a path, a token or a response body.
 """
@@ -42,8 +57,8 @@ except ImportError:                                        # run as a script
     from broker_contract import BROKER_CONTRACT_VERSION
 
 __all__ = ["BROKER_CONTRACT_COMPATIBLE", "BROKER_CONTRACT_VERSION", "BROKER_FORMATS", "BrokerRefusal",
-           "ContractRefusal", "HttpRefresher", "RELOGIN", "RefreshUncertain", "MIN_REFRESH_MARGIN_SECONDS",
-           "access_only", "check_contract", "read_contract", "root_of_source", "stamp_contract"]
+           "ContractRefusal", "HttpRefresher", "LoginInUse", "NO_LEASE", "RELOGIN", "RefreshUncertain", "MIN_REFRESH_MARGIN_SECONDS",
+           "access_only", "check_contract", "in_use", "read_contract", "root_of_source", "stamp_contract"]
 
 CLAUDE_FORMAT = "claude-oauth-broker"
 CODEX_FORMAT = "codex-oauth-broker"
@@ -90,6 +105,21 @@ class ContractRefusal(BrokerRefusal):
     """The broker root follows a contract this release does not implement; nothing was written."""
 
 
+class LoginInUse(BrokerRefusal):
+    """A delivery that would refresh a login another live lease holds (owner ruling 2026-12-24). `holders` is
+    `[{"holder", "attempt", "expires_at"}]`, each live lease that keeps the login from being refreshed now."""
+
+    def __init__(self, account, holders):
+        self.account, self.holders = account, holders
+        super().__init__(f"login {account} is in use by " + ", ".join(holder_said(one) for one in holders)
+                         + "; refreshing it now would revoke that token, so this delivery waits until it ends")
+
+
+def holder_said(lease):
+    """'attempt A' of one lease (never its path: no refusal names one), or 'an unattributed delivery'."""
+    return f"attempt {lease['attempt']}" if lease.get("attempt") else "an unattributed delivery"
+
+
 class RefreshUncertain(BrokerRefusal):
     """The grant may have been spent: no answer was read (timeout, transport)."""
 
@@ -110,6 +140,48 @@ def _lock_path(place):
 
 def _inflight_path(place):
     return place + ".broker-inflight"
+
+
+def _leases_path(place):
+    return place + ".broker-leases"
+
+
+# `access_only(..., holder=NO_LEASE)`: a read that delivers nothing (an operator's `account refresh`) takes no lease.
+NO_LEASE = object()
+
+
+def _read_leases(place, *, dir_fd=None):
+    """{key: {"holder", "attempt", "expires_at"}} of one login, {} when none was ever taken. A lease file this broker
+    cannot read is refused with its fix (it holds no secret: removing it only forgets who holds the login)."""
+    try:
+        handle = os.open(_leases_path(place), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return {}
+    try:
+        raw = os.read(handle, MAX_SOURCE_BYTES + 1)
+    finally:
+        os.close(handle)
+    try:
+        leases = json.loads(raw.decode("utf-8"))
+        if type(leases) is not dict or not all(type(one) is dict and type(one.get("expires_at")) in (int, float)
+                                               for one in leases.values()):
+            raise ValueError("not a lease document")
+    except (UnicodeError, ValueError, RecursionError):
+        raise BrokerRefusal("the login's lease file " + os.path.basename(_leases_path(place)) + " cannot be read; once every "
+                            "attempt delivered from this login has ended, remove it from the account directory (it records "
+                            "only who holds the login) and retry") from None
+    return leases
+
+
+def _live(leases, now):
+    """The leases still held: the token not expired and the holder's credential root still present."""
+    return {key: one for key, one in leases.items()
+            if one["expires_at"] > now and (not one.get("holder") or os.path.lexists(one["holder"]))}
+
+
+def _write_leases(place, leases, *, dir_fd=None):
+    if leases or _present(_leases_path(place), dir_fd=dir_fd):
+        _write_source(_leases_path(place), leases, dir_fd=dir_fd)
 
 
 # Job 06F: `dir_fd`, here and below, is the account directory (or broker root) `access_only` opened once; `place`
@@ -352,7 +424,12 @@ class _Claude:
 
     @classmethod
     def remaining(cls, document, now):
-        return cls.oauth(document)["expiresAt"] / 1000 - now
+        return cls.expires_at(document) - now
+
+    @classmethod
+    def expires_at(cls, document):
+        """When the delivered access token itself stops working (a lease's end)."""
+        return cls.oauth(document)["expiresAt"] / 1000
 
     @classmethod
     def refresh_token(cls, document):
@@ -409,9 +486,15 @@ class _Codex:
 
     @classmethod
     def remaining(cls, document, now):
-        expiry = _jwt_claim(cls.tokens(document)["access_token"], "exp") - now
+        expiry = cls.expires_at(document) - now
         age_limit = _instant(document.get("last_refresh")) + CODEX_REFRESH_AGE_SECONDS - now
         return min(expiry, age_limit)
+
+    @classmethod
+    def expires_at(cls, document):
+        """When the delivered access token itself stops working (its JWT `exp`), not the broker's earlier age-based
+        refresh deadline: a holder keeps using its token past that deadline, so its lease does too."""
+        return _jwt_claim(cls.tokens(document)["access_token"], "exp")
 
     @classmethod
     def refresh_token(cls, document):
@@ -508,7 +591,7 @@ class HttpRefresher:
 
 
 def access_only(place, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock=None, root=None,
-                proved=None):
+                proved=None, holder=NO_LEASE, peek=False):
     """The access-only derivative of ONE account's source, refreshing it first if needed.
 
     Under an exclusive lock on the source's sibling lock file: re-read the
@@ -537,6 +620,14 @@ def access_only(place, *, format, min_validity_seconds, refresher, token_endpoin
     actually opened (each a descriptor, or the `OSError` its open raised; the
     root None when there is none) before the contract is read or anything in
     the account directory is read or created; it examines them and may refuse.
+
+    THE LEASE (owner ruling 2026-12-24). `holder` is the credential root the
+    derivative is delivered into (None: a delivery that names none, leased
+    until its token expires); `NO_LEASE` only for a read that delivers
+    nothing. A refresh is refused with `LoginInUse` while another live lease
+    exists; every delivery records its own lease. `peek` answers that decision
+    (the live holders a delivery would wait for now, [] when none) and does
+    nothing else (`in_use`).
     """
     clock = (lambda: time.time()) if clock is None else clock
     root = root_of_source(place) if root is None else root
@@ -565,28 +656,50 @@ def access_only(place, *, format, min_validity_seconds, refresher, token_endpoin
         if root_fd is not None:
             check_contract(".", dir_fd=root_fd)
         return _derived(name, account_fd, root_fd, format=format, min_validity_seconds=min_validity_seconds, refresher=refresher,
-                        token_endpoint=token_endpoint, client_id=client_id, clock=clock)
+                        token_endpoint=token_endpoint, client_id=client_id, clock=clock, holder=holder, peek=peek)
     finally:
         for handle in opened:
             os.close(handle)
 
 
-def _derived(place, dir_fd, root_fd, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock):
+def _derived(place, dir_fd, root_fd, *, format, min_validity_seconds, refresher, token_endpoint, client_id, clock,
+             holder=NO_LEASE, peek=False):
     """`access_only` of the source named `place` in the account directory held open as `dir_fd`."""
     shape = _SHAPES.get(format)
     if shape is None:
         _refuse("unsupported broker credential format")
     if type(min_validity_seconds) is not int or min_validity_seconds <= 0:
         _refuse("a broker minimum validity is a positive whole number of seconds")
-    lock = os.open(_lock_path(place), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
+    if peek:
+        # READ-ONLY (owner, round 4): an existing lock is shared, and a login never delivered from has no lock and no
+        # lease, so nothing is created here.
+        try:
+            lock = os.open(_lock_path(place), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return []
+    else:
+        lock = os.open(_lock_path(place), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH if peek else fcntl.LOCK_EX)
         if _present(_inflight_path(place), dir_fd=dir_fd):
             # A previous refresh ended between the grant and storing its answer.
             _refuse(RELOGIN)
         document = _parse(_read_locked_source(place, dir_fd=dir_fd))
         now = clock()
-        if shape.remaining(document, now) < min_validity_seconds + MIN_REFRESH_MARGIN_SECONDS:
+        # A peek names the asking holder (or none) only to leave its own lease out; it takes none.
+        key = (holder if holder is not NO_LEASE else None) if peek else (
+            None if holder is NO_LEASE else (holder or "unattributed-" + os.urandom(8).hex()))
+        leases = _live(_read_leases(place, dir_fd=dir_fd), now)
+        # THE ONE DECISION (owner ruling 2026-12-24): a refresh is due, and the live holders other than this one that
+        # it would revoke. `peek` (`in_use`) answers it; a delivery acts on it.
+        due = shape.remaining(document, now) < min_validity_seconds + MIN_REFRESH_MARGIN_SECONDS
+        blocking = [one for name, one in sorted(leases.items()) if name != key] if due else []
+        if peek:
+            return blocking
+        if blocking:
+            # A refresh would revoke the token a live holder is using. Wait, never revoke.
+            raise LoginInUse(_account_of(place, dir_fd), blocking)
+        if due:
             # THE GRANT SPENDS THE STORED REFRESH TOKEN. The marker is durable
             # before the request and cleared only once the newest refresh token
             # is durable (or the provider definitely refused), so a crash in
@@ -627,6 +740,39 @@ def _derived(place, dir_fd, root_fd, *, format, min_validity_seconds, refresher,
             if shape.remaining(document, now) < min_validity_seconds:
                 _refuse("the refreshed access token does not outlive the minimum worker validity")
         derivative = shape.derivative(document)
+        if key is not None:
+            # THE LEASE IS RECORDED BEFORE THE DERIVATIVE LEAVES THIS LOCK, so no later refresh can miss it.
+            leases[key] = dict(holder=holder or None, attempt=os.path.basename(holder) if holder else None,
+                               expires_at=int(shape.expires_at(document)))
+        _write_leases(place, leases, dir_fd=dir_fd)
     finally:
         os.close(lock)
     return json.dumps(derivative, indent=2).encode("utf-8")
+
+
+def _account_of(place, dir_fd):
+    """The account directory's name, for what a refusal says (`place` is a name in the directory `dir_fd` holds)."""
+    directory = os.path.dirname(place)
+    if directory:
+        return os.path.basename(directory)
+    try:
+        return os.path.basename(os.readlink(f"/proc/self/fd/{dir_fd}")) if dir_fd is not None else "the login"
+    except OSError:
+        return "the login"
+
+
+def in_use(place, *, format, min_validity_seconds, token_endpoint, client_id, root=None, clock=None, holder=None,
+           proved=None):
+    """Owner ruling 2026-12-24: the live leases a delivery from this login into `holder` (the credential root the
+    asking attempt delivers into; its own surviving lease, e.g. after a crash before its runtime started, never blocks
+    it) would wait for NOW: a refresh is due and another holder's token is live. [] when it could go ahead. The
+    broker's own decision (`access_only(peek=True)`: the same opened directories, the caller's `proved` directory
+    proof, the contract, marker, shared lock and source read), and READ-ONLY: it creates and writes nothing. Read
+    for the admission gate, so a waiting attempt is shown before its delivery is tried; the delivery decides again
+    under the exclusive lock. A login this read refuses answers [] (the delivery then says what is wrong)."""
+    try:
+        return access_only(place, format=format, min_validity_seconds=min_validity_seconds, refresher=None,
+                           token_endpoint=token_endpoint, client_id=client_id, clock=clock, root=root, peek=True,
+                           holder=holder or NO_LEASE, proved=proved)
+    except Exception:                                    # noqa: BLE001 - the delivery itself says what is wrong
+        return []

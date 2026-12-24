@@ -2213,7 +2213,7 @@ FAMILY_OWNERS = {
     "owner_phase_start.py": ("owner_phase_start.py:prepare", "authenticated Job owner Start selection, committed line/review records"),
     "implementation_recovery.py": ("implementation_recovery.py:prepare", "owner Start selection and retained manager custody; protocol_residue checks workspace inputs"),
     "provider_home.py": ("provider_home.py:acquire", "admitted provider home identity; acquire/check_placement and credential delivery own filesystem access"),
-    "session_continuity.py": ("session_continuity.py:_write", "Job 05K: Baton's own decision, settled, abandonment and held-restore records over an admitted attempt; the worker's ledger passes _ledger's closed event shape and a transcript passes provider_home._validated_transcript"),
+    "session_continuity.py": ("session_continuity.py:_write", "Job 05K: Baton's own decision, settled, abandonment and held-restore records over an admitted attempt; the worker's ledger passes _ledger's closed event shape and a transcript passes provider_home._transcript_verdict"),
     "mount_reservations.py": ("mount_reservations.py:reserve", "Baton-composed runtime mount vectors and committed reservations"),
     "private_verifier.py": ("private_verifier.py:validate_binding", "Baton request/custody/service handoffs; external request/result documents pass request/result and validate_binding"),
     "image_receipts.py": ("image_receipts.py:_retain", "Baton selection and observations; valid plus exact runtime labels precede retention"),
@@ -2232,6 +2232,7 @@ HANDOFF_OPERANDS = {
     "attempts.py:provider_home_cessation_of": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:execution_inert": ("attempt_id", "attempts.py:_require_attempt"),
     "attempts.py:ended_before_start": ("attempt_id", "attempts.py:_require_attempt"),
+    "attempts.py:finalization_record_of": ("attempt_id", "attempts.py:_require_attempt"),  # 09V
     "attempts.py:execution_blockers": ("participant", "attempts.py:execution_blockers"),
     "credentials.py:CredentialHome.adopt": ("file_slots", "credentials.py:CredentialHome.materialize"),
     "credentials.py:CredentialHome.materialize": ("file_slots", "credentials.py:CredentialHome.materialize"),
@@ -2274,6 +2275,8 @@ HANDOFF_OPERANDS = {
     "provider_context.py:contexts": ("control", "provider_context.py:contexts"),
     "review_cycles.py:current_verdict": ("checkpoint_id", "review_cycles.py:current_verdict"),
     "review_cycles.py:end_retained_review": ("attempt_id", "review_cycles.py:end_retained_review"),
+    "review_cycles.py:end_uncertain_review": ("attempt_id", "review_cycles.py:end_uncertain_review"),  # 09V
+    "review_cycles.py:end_discarded_review": ("attempt_id", "review_cycles.py:end_discarded_review"),
     "review_cycles.py:freeze_checkpoint": ("generation", "review_cycles.py:_freeze_checkpoint"),
     "review_cycles.py:freeze_recovered_checkpoint": ("attempt_id generation profile", "review_cycles.py:_freeze_checkpoint"),
     "review_cycles.py:hold_design_continuation": ("receipt", "review_cycles.py:hold_owner_continuation"),
@@ -2826,6 +2829,11 @@ STATED_OWNERS = {
     ("caller", "review_cycles.py:freeze_checkpoint", "profile"):
         "the same, for freeze and validate",
     ("caller", "review_cycles.py:record_verdict", "profile"): "the same",
+    # 09T: the mail cutoff's capability, asked once right before the verdict transaction opens (DB-1); its answer is
+    # typed by `review_cycles._cutoff` ({position, mailbox}) before the transaction, else nothing is recorded.
+    ("caller", "review_cycles.py:record_verdict", "cutoff"):
+        "a capability called once before the verdict transaction whose answer `_cutoff` types as exactly a whole-number "
+        "position and a boolean before anything is journalled; any other answer refuses with nothing recorded",
     # W385331: the native response record types its profile aggregate through
     # the same `_profile` as the verdict record.
     ("caller", "review_cycles.py:record_response", "profile"): "the same",
@@ -4093,6 +4101,9 @@ DELEGATED = {
         ("review_cycles.py:writer_of", "caller:writer_id"),
     ("caller", "review_cycles.py:record_verdict", "attachment_id"):
         ("review_cycles.py:_attachment", "caller:attachment_id"),
+    # 09T: the verdict cutoff reader hands its attempt to the proved verdict reader, which types it first.
+    ("caller", "review_cycles.py:verdict_cutoffs_for_attempt", "attempt_id"):
+        ("review_cycles.py:verdicts_for_attempt", "caller:attempt_id"),
     # W385331: the native response record reaches its attachment the same way.
     ("caller", "review_cycles.py:record_response", "attachment_id"):
         ("review_cycles.py:_attachment", "caller:attachment_id"),
@@ -5669,6 +5680,7 @@ PROBE_FAMILIES = {
     ("adopted", "review_cycles.py:_verdict_row", "a persisted checkpoint verdict"): "review_cycles.py:record_verdict",
     ("adopted", "store.py:replayed_as_signed", "managed verifier failure"): "private_verifier.py:failure_of",
     ("caller", "intake.py:removal_terminal_of", "a runtime attempt id"): "attempts.py:_require_attempt",
+    ("caller", "intake.py:discharge_settled_quiescence_gate", "a runtime attempt id"): "attempts.py:_require_attempt",
     ("caller", "intake.py:retain_removal_terminal", "a runtime attempt id"): "attempts.py:_require_attempt",
     ("caller", "oci.py:OciAdapter.retire_stopped", "an owner settlement retirement"): "oci.py:OciAdapter.retire_stopped",
     ("caller", "private_verifier.py:request", "resolved verification profile"): "private_verifier.py:request",
@@ -12821,6 +12833,9 @@ class EveryProbeProvesItArrived(BoundaryCase):
             # 04N: the historical verdict reader types its attempt before it selects.
             (at("verdicts_for_attempt", "attempt_id"), "a runtime attempt id"):
                 lambda: review_cycles.verdicts_for_attempt(self.store, SURROGATE),
+            # 09T: the verdict cutoff reader's attempt arrives at the proved verdict reader, typed there.
+            (at("verdict_cutoffs_for_attempt", "attempt_id"), "a runtime attempt id"):
+                lambda: review_cycles.verdict_cutoffs_for_attempt(self.store, SURROGATE),
             (at("line_of", "line_id"), "a development line identity"):
                 lambda: review_cycles.line_of(self.store, SURROGATE),
             (at("writer_of", "writer_id"), "a line writer identity"):

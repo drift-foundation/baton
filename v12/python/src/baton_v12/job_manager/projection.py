@@ -488,6 +488,11 @@ def _observed_state(entry):
     settled = (entry.get("ending") or {}).get("settlement")
     if settled is not None and settled.get("evidence", {}).get("outcome") == "managed-verification-failed":
         return "exceptional"
+    from .review_driver import UNCERTAIN_OUTCOME
+    if settled is not None and settled.get("evidence", {}).get("outcome") == UNCERTAIN_OUTCOME:
+        # 09V: an uncertain review's ATTEMPT settled (runtime ceased and cleaned, allocation released) and the
+        # STAGE has no verdict: held for the owner, never `completed`, so no dependency gate opens on it.
+        return native_handoffs.ANSWERED_STATE
     if settled is not None and settled.get("evidence", {}).get("outcome") == "cancelled" \
             and entry.get("cancellation") is not None:
         # 02S owner rule: an ending the Job's cancellation retired is
@@ -1649,6 +1654,13 @@ def _correction_hold(snapshot, job_id):
                                               for label, line in correction_hold.commands(held)])}
 
 
+def _review_uncertainty(store, job_id):
+    """09V: `{"review_uncertainty": item}` while the Run holds one for its owner (`review_uncertainty.held_of`)."""
+    from . import review_uncertainty
+    held = review_uncertainty.held_of(store, job_id)
+    return {} if held is None else {"review_uncertainty": held}
+
+
 def _review_rounds(store, operations, job_id, stages, gathered):
     """04N: one Job's review rounds; corrections are gathered once per build."""
     if not hasattr(operations, "review_rounds"):
@@ -2039,6 +2051,8 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
             # Job 054: ADDITIVE. The Run's current correction hold, with the
             # owner's exact commands; absent when the Run is not held.
             **_correction_hold(snapshot, job["job_id"]),
+            # 09V: ADDITIVE. The Run's review uncertainty item held for the owner, with its exits.
+            **_review_uncertainty(store, job["job_id"]),
             # 05C (SCH-3c): ADDITIVE. The Run's cost tier (start, current,
             # no-progress rounds and the owner's nomination commands,
             # history) when it is tiered, and the Job's reserved
@@ -2122,6 +2136,11 @@ def _status(store, operations, *, observed_at, job_ids=None, holders=()):
         # 084B2c (review r1 3): the key of the review whose verdict delivers this Job (`native_handoffs.review_roles`,
         # by its frozen records; None when it has none), so a reader takes READY from that stage whatever its key.
         job["delivery_review"] = delivered.get(job['job_id'])
+        # 092 M3: the Run's cross-team mail holds -- a launch held on a conversation too long for one phase input,
+        # and (plan 3.3) the messages a Run with an accepted delivery verdict never handled -- with their exits.
+        mail_facts = _mail_facts(store, operations, job)
+        if mail_facts:
+            job["mail"] = mail_facts
         job["owner_decisions"] = snapshot["owner_decisions"][job["job_id"]]
         questions = snapshot["owner_questions"][job["job_id"]]
         if questions:
@@ -2239,6 +2258,47 @@ def _integration_of(store, job_id):
         return dict(result, integration=receipt)
     declined = job_integration.declined_of(store, job_id)
     return result if declined is None else dict(result, integration_declined=declined)
+
+
+def _mail_facts(store, operations, job):
+    """092 M3: `{held (with its `reason`), unhandled, exits}` for one Run, each member only when it applies; {} for a Run with neither.
+    `held` only while the held attempt is a current attempt of a stage (the phase was not started again);
+    `unhandled` is asked (`mail_delivery.unhandled`, through the operations' control read) only of a Run whose
+    delivery review recorded an accepted, importable verdict -- the one READY would otherwise be read from. A
+    superseded or cancelled Run owes neither. WHILE ITS REPLACEMENT IS IN PROGRESS (09T: `run_replacement.pending`,
+    the one predicate integration refuses on) an accepted Run keeps its DECISION independently of mail -- settling
+    its last message does not make it READY -- and `replacement` names that Run with its own exits
+    (`mail_delivery.replacement_exits`); the replacement exit, already taken, is not offered again. `exits` are the
+    standing ones; the replacement is added where it would be accepted (`mail_delivery.exits_now`, with the Authority)."""
+    from . import mail_delivery, run_replacement
+    if job.get("superseded") or job.get("cancellation") is not None:
+        return {}
+    replacement = job.get("replacement") or {}
+    work = next((stage.get("work_id") for stage in job["stages"] if stage.get("work_id")), None) or "<job>"
+    facts = {}
+    held = mail_delivery.held_of(store, job["job_id"])
+    current = {stage.get("attempt_id") for stage in job["stages"] if stage.get("attempt_id")}
+    if held and held[-1]["attempt_id"] in current:
+        found = mail_delivery.peers(store, held[-1])
+        facts["held"] = dict(held[-1], reason=mail_delivery.TOO_LONG, note=mail_delivery.unclosable(held[-1], found).strip(),
+                             exits=mail_delivery.held_exits(held[-1], work, mail_delivery.selector(store), found))
+    read = getattr(operations, "mail_unhandled", None)
+    accepted = [stage for stage in job["stages"] if stage.get("kind") == job.get("delivery_review")
+                and (stage.get("review_verdict") or {}).get("disposition") == "accepted"
+                and (stage.get("review_verdict") or {}).get("importable") is True]
+    if read is not None and accepted:
+        waiting = read(store, job["job_id"])
+        if waiting:
+            facts["unhandled"] = waiting
+            facts["exits"] = mail_delivery.unhandled_exits(work, [one["message_id"] for one in waiting],
+                                                           mail_delivery.selector(store))
+    fenced = run_replacement.pending(store._connection, job["job_id"]) if accepted else None
+    if fenced is not None:
+        state = (replacement.get("state") if replacement.get("run_id") == fenced["job_id"] and replacement.get("state")
+                 else "admitted" if fenced["admitted"] else "pending")
+        facts["replacement"] = dict(run_id=fenced["job_id"], state=state, admitted=fenced["admitted"],
+                                    exits=mail_delivery.replacement_exits(fenced, work, mail_delivery.selector(store)))
+    return facts
 
 
 def _with_review_verdict(stage, operations, review):

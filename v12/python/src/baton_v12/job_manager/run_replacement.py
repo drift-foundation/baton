@@ -128,10 +128,18 @@ def admitted_in(connection, operation_id):
     return row is not None and row[0] == 'committed'
 
 
-def require_unfenced(connection, job_id):
+def pending(connection, job_id):
+    """09T: THE ONE PREDICATE of a replacement in progress for Run `job_id`: the reservation fencing it (`fence_in`:
+    reserved, not withdrawn) with `admitted` (whether its replacement Run is admitted), or None. Integration refuses
+    on it (`require_unfenced`) and status holds an accepted Run's DECISION on it (`projection._mail_facts`)."""
     fence = fence_in(connection, job_id)
+    return None if fence is None else dict(fence, admitted=admitted_in(connection, fence['operation_id']))
+
+
+def require_unfenced(connection, job_id):
+    fence = pending(connection, job_id)
     if fence is not None:
-        if admitted_in(connection, fence['operation_id']):
+        if fence['admitted']:
             # 03F2: the serving manager records the predecessor superseded on
             # its next pass; close-job then returns that receipt.
             _refuse('Run is fenced by replacement reservation ' + fence['operation_id'] + ': replacement Run ' + fence['job_id']

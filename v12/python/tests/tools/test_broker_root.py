@@ -242,7 +242,9 @@ class _SharedRoot(unittest.TestCase):
             refresher=credential_broker.HttpRefresher(opener=self.endpoint.open))
 
     def deliver(self, team):
-        return self.reader(team).resolve_file("operator-file", f"{self.kind}-{team}")
+        # Owner ruling 2026-12-24: into a credential root that ends with the delivery, as an attempt that finished.
+        from tests.tools.test_credential_broker import into_ended_root
+        return into_ended_root(self.instances, lambda: self.reader(team).resolve_file("operator-file", f"{self.kind}-{team}"))
 
     def stale(self):
         self.clock.advance(LIFETIME - 60)

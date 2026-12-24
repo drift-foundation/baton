@@ -149,6 +149,9 @@ def _read(job_store, *, authority_uuid, incarnation, clock, control_store, obser
         # asked NOW, of the store itself and this read's Authority; never kept.
         from .projection import temp_space_exits_now
         document = temp_space_exits_now(document, live_jobs, authority)
+        # 092 M3 (rule D): a mail hold's `job replace-run` exit only where that command would admit the Run now.
+        from .mail_delivery import exits_now
+        document = exits_now(document, live_jobs, control, authority)
         recovery = _recovery_evidence(document, control)
         document = project_views.catalog(document, authority_store, authority_uuid, jobs, control, authority, recovery)
         if instance_id is not None:
@@ -312,6 +315,11 @@ class _Observing:
         """W385263: the verdict bound to this review attempt and its candidate."""
         return review_verdicts.matching(self._control, attempt_id=attempt_id, generation=generation)
 
+    def mail_unhandled(self, store, job_id):
+        """092 M3: the cross-team messages this Run never handled (`mail_delivery.unhandled`)."""
+        from .mail_delivery import unhandled
+        return unhandled(store, self._control, job_id)
+
 
 def _exchange_read(observed):
     """The one member an observation factory is allowed to contribute.
@@ -438,6 +446,11 @@ class _ReadOnly:
     def review_verdict(self, *, attempt_id, generation):
         """W385263: the verdict bound to this review attempt and its candidate."""
         return review_verdicts.matching(self._control, attempt_id=attempt_id, generation=generation)
+
+    def mail_unhandled(self, store, job_id):
+        """092 M3: the cross-team messages this Run never handled (`mail_delivery.unhandled`)."""
+        from .mail_delivery import unhandled
+        return unhandled(store, self._control, job_id)
 
     # NO `attach` AND NO `drain`, and review [P2, 2026-09-03] is why the
     # earlier draft's were removed rather than wired up. Attaching asks the

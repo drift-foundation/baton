@@ -578,6 +578,9 @@ class CanonicalIdentities(_PauseCase):
         Path(self.root, "deployment.json").write_text(json.dumps(dict(workers=[workers[0]])))
         Path(self.selector).write_text(json.dumps(dict(deployment=str(Path(self.root, "deployment.json")))))
         found = account_identities.of_workers(workers, selector=self.selector)
+        # Owner ruling 2026-12-24: each broker login's full source identity travels too (`logins`, its account first).
+        self.assertEqual([login[0] for login in found["aliased"].pop("logins")], ["claude-team"])
+        self.assertEqual([login[0] for login in found["both"].pop("logins")], ["claude-team", "codex-solo"])
         self.assertEqual(found["aliased"], dict(accounts=["claude-team"], unresolved=[]))
         self.assertEqual(found["both"], dict(accounts=["claude-team", "codex-solo"], unresolved=[]))
         self.assertEqual(found["publication"], dict(accounts=[], unresolved=[]))
@@ -2930,6 +2933,106 @@ class HeldAttempts(_PauseCase):
         self.assertEqual((busy["reason"], busy.get("causes")), ("Waiting for worker capacity", None))
 
 
+class OneLoginOneRefreshEpoch(_PauseCase):
+    """Owner ruling 2026-12-24 (round 2: the guard lives in the broker, per login). A refresh revokes the token
+    delivered before it, so the broker leases every delivered token to its holder and refuses a refresh while another
+    lease is live (`tests.tools.test_credential_broker._LeasedLogin`). Here: the gate asks the broker before a delivery
+    and the attempt WAITS, named on its Run with the exact fix, and the next pass the broker lets through clears it."""
+
+    SAID = "login claude-team is in use by attempt other-attempt; refreshing it now would revoke that token, so this delivery waits until it ends"
+    TEAM = ["claude-team", "/fixture/broker/claude-team/credentials.json", "1:2/1:3", "https://auth.example/token", "client"]
+
+    def busy(self, fix="baton-v12-stack account add claude-team-2 --instance x --request-id y"):
+        return dict(said=self.SAID, holders=[dict(holder="/fixture/home/credentials/other-attempt", attempt="other-attempt",
+                                                  expires_at=1.0)], fix=fix)
+
+    def test_a_delivery_whose_login_is_in_use_waits_named_on_its_run_and_the_next_pass_clears_it(self):
+        from tools import job_observation
+        self.close_reviewer()
+        first = self.attempt("one")
+        self.assertEqual(scheduler.reserve(self.jobs, first)["worker_id"], "impl-a")
+        asked = dict(attempt_id=first["attempt_id"], role="implementation stage", worker_id="impl-a", accounts=["claude-team"],
+                     selector=self.selector, job_id="one", bind_role=False, bound={})
+        for _ in range(2):  # asked on every pass; said once
+            with self.assertRaises(account_pause.Held) as caught:
+                account_pause.admit_unpooled(self.jobs, in_use=self.busy(), **asked)
+        self.assertIsInstance(caught.exception, account_pause.LoginInUse)
+        self.assertFalse(caught.exception.durable)
+        self.assertIn("is waiting, not refused for good: " + self.SAID + "; add a login per worker: `account add`",
+                      caught.exception.message)
+        self.assertEqual(len([one for one in account_pause._records(self.jobs, account_pause.WAIT_KIND) if one.get("cause") == "login"]), 1)
+        self.assertTrue(account_pause.undelivered(self.jobs, first["attempt_id"]))
+        held, = account_pause.held_attempts(self.jobs)
+        wait = held["wait"]
+        self.assertEqual((held["job_id"], wait["state"], wait["reason"], wait["fixes"]), ("one", "WAITING", self.SAID, [self.busy()["fix"]]))
+        cause, = wait["causes"]
+        self.assertEqual((cause["kind"], [one["attempt"] for one in cause["holders"]]), ("login-in-use", ["other-attempt"]))
+        self.assertTrue(cause["detail"].startswith("implementation stage on worker impl-a: waits: " + self.SAID + "; add a login per worker"))
+        doc = status(self.jobs, fixtures.FakeOperations(), observed_at=fixtures.NOW)
+        job = next(one for one in doc["jobs"] if one["job_id"] == "one")
+        self.assertEqual(job["stages"][0]["capacity_wait"], wait)
+        view = job_observation.job_view(doc, job)
+        self.assertEqual((view["headline"], view["headline_reason"]), ("WAITING", self.SAID))
+        facts = view["phases"][0]["facts"]
+        self.assertEqual(facts[facts.index("WAITING: " + cause["detail"]) + 1], job_observation.COMMAND_FACT + self.busy()["fix"])
+        # The broker lets the next pass through: it is admitted and the wait clears before anything is delivered.
+        self.assertEqual(account_pause.admit_unpooled(self.jobs, **asked)["worker_id"], "impl-a")
+        self.assertFalse(account_pause.undelivered(self.jobs, first["attempt_id"]))
+        self.assertEqual(account_pause.held_attempts(self.jobs), [])
+
+    def test_the_production_gate_asks_the_broker_and_prints_another_login_within_the_name_limit(self):
+        from tools import account_command, account_identities, credential_broker
+        root = Path(self.root, "fake-broker")
+        registry = Path(self.root, "config", account_command.REGISTRY)
+        registry.parent.mkdir(mode=0o700, parents=True)
+        account_command._publish_private(registry, {
+            "schema": "baton.user-credential-sources/1", "broker_root": str(root),
+            "sources": [dict(account_command._entry(root, "claude-team"), reference="judge-alias")]})
+        (root / "claude-team-2").mkdir(parents=True)  # taken: the suggestion is the next free one
+        deployment = dict(credential_sources=str(registry),
+                          credential_profile={"claude": dict(provider="operator-file", reference="judge-alias")})
+        gate = account_identities.gate(self.jobs, deployment, worker_id="judge-a", role="derived-result judgment")
+        lease = dict(holder="/elsewhere/credentials/other-attempt", attempt="other-attempt", expires_at=1.0)
+        named = []
+        with mock.patch.object(credential_broker, "in_use", lambda place, **given: named.append(given["holder"]) or [lease]):
+            with self.assertRaises(account_pause.LoginInUse) as caught:
+                gate("judgment-1", job_id="held", holder="/fixture/home/credentials/judgment-1")
+        # The broker is asked with the asking attempt's own credential root (its own lease never blocks it).
+        self.assertEqual(named, ["/fixture/home/credentials/judgment-1"])
+        self.assertIn("login claude-team is in use by attempt other-attempt", caught.exception.message)
+        held, = account_pause.held_attempts(self.jobs)
+        fix, = held["wait"]["fixes"]
+        self.assertEqual(shlex.split(fix)[1:4], ["account", "add", "claude-team-3"])
+        self.assertEqual(gate("judgment-1", job_id="held")["worker_id"], "judge-a")
+        self.assertEqual(account_pause.held_attempts(self.jobs), [])
+
+    def test_the_workers_page_and_the_report_name_current_workers_sharing_one_login_by_its_full_source(self):
+        from tools import job_observation, job_tui
+        other_root = ["claude-team", "/fixture/other-root/claude-team/credentials.json", "5:6/5:7", self.TEAM[3], self.TEAM[4]]
+        with_login = lambda *logins: dict(accounts=["claude-team"], unresolved=[], logins=list(logins))
+        account_pause.record_identities(self.jobs, {"impl-a": with_login(self.TEAM), "impl-b": with_login(self.TEAM),
+                                                    "review-a": with_login(other_root), "removed": with_login(self.TEAM)},
+                                        source="test")
+        logins = account_pause.login_report(self.jobs)
+        # The same account NAME under another root is another login, and a worker no longer in the pool is not listed.
+        self.assertEqual(logins, {"impl-a": [dict(account="claude-team", workers=["impl-a", "impl-b"])],
+                                  "impl-b": [dict(account="claude-team", workers=["impl-a", "impl-b"])]})
+        control, locks = self.control(), worker_lock.state(self.jobs)
+        held = dict(drain=dict(open=None), stop=dict(open=None), requests=[], creation_requests=[], recovery_requests=[],
+                    safety=dict(safe_to_stop=True), switch=dict(ready_to_switch=False), locks=dict(workers={}, accounts={}),
+                    paused_accounts=[], workers=[dict(admission_drain.worker_safety(self.jobs, control, worker, locks=locks,
+                                                                                    selector=self.selector),
+                                                      paused=[], shared_login=logins.get(worker, []))
+                                                 for worker in ("impl-a", "impl-b", "impl-c", "review-a")])
+        document = dict(admission_control=held, jobs=[], works=[])
+        row = next(one for one in job_observation.worker_rows(document) if one["worker_id"] == "impl-a")
+        said = "shares login claude-team with workers impl-b: they wait for each other when a refresh is due; add a login per worker (account add)"
+        self.assertEqual(row["shared_login"], [said])
+        page = job_tui._worker_lines(document, 60)
+        self.assertTrue(all(len(line) <= 60 for line in page), page)
+        self.assertIn(said, " ".join(line.strip() for line in page))
+
+
 class RecoveryAnalysts(analysis.ProductionCase):
     """Round 2 (review item 1): a recovery analysis is dispatched outside the
     pool. Over the real failure-analysis pass (`manager.sweep`) with the
@@ -3353,9 +3456,13 @@ class InstalledRoundTwo(_PauseCase):
         self.assertIn("[claude-team] paused for this instance at ", said)
         self.assertIn("; workers: impl-a\n", said)
         jobs = self.reading()
-        self.assertEqual(account_pause.identities(jobs), {"impl-a": dict(accounts=["claude-team"], unresolved=[]),
-                                                          "review-a": dict(accounts=["codex-solo"], unresolved=[]),
-                                                          "integ-a": dict(accounts=["codex-solo"], unresolved=[])})
+        frozen = account_pause.identities(jobs)
+        # Owner ruling 2026-12-24: each broker login's full source identity is frozen too, its account first.
+        self.assertEqual({worker: [login[0] for login in one.pop("logins")] for worker, one in frozen.items()},
+                         {"impl-a": ["claude-team"], "review-a": ["codex-solo"], "integ-a": ["codex-solo"]})
+        self.assertEqual(frozen, {"impl-a": dict(accounts=["claude-team"], unresolved=[]),
+                                  "review-a": dict(accounts=["codex-solo"], unresolved=[]),
+                                  "integ-a": dict(accounts=["codex-solo"], unresolved=[])})
         self.assertEqual(sorted(account_pause.applying(jobs)), ["impl-a"])
         self.assertEqual(account_pause._records(jobs, account_pause.IDENTITIES_KIND)[0]["source"], "account pause")
 

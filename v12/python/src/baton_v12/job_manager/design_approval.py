@@ -81,11 +81,15 @@ def retried_pair(store, job_id):
     design and design review) -- the pair an owner Start corrects or retries before the approval opens its
     continuation -- else `(None, None)`: an approval after a producer, or one whose continuation reopens the pair
     itself (design-code/1)."""
-    stage, following = continued(store, job_id)
-    if stage is None or following is None or not stage_roles.is_review(stage):
-        return None, None
-    producer = stage_roles.pair(_stages(store, job_id), stage)
-    return (None, None) if producer is None else (producer['key'], stage['key'])
+    return retried_pair_of(_stages(store, job_id))
+
+
+def retried_pair_of(stages):
+    """`retried_pair` over frozen stage records STAGES (`stage_roles.job_stages`, or a template's packaged records):
+    the approval review a later stage continues (`stage_roles.approval_review`) and the producer it judges."""
+    review = stage_roles.approval_review(stages)
+    producer = None if review is None else stage_roles.pair(stages, review)
+    return (None, None) if producer is None else (producer['key'], review['key'])
 
 
 def approved_producer(store, job_id):

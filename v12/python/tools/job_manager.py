@@ -760,6 +760,7 @@ def _submit(taken, clock, stream):
             return _emit(submit(store, document), stream)
         from baton_v12.worker_manager import workspaces
         from baton_v12.job_manager import request_acceptance
+        taken.instance = _deployment_root(taken.instance)
         try:
             with ControlStore.open_readonly(taken.control, incarnation=taken.incarnation, clock=clock) as control:
                 answer = _document_request(taken, store, control, document, request_id=taken.request_id,
@@ -823,6 +824,7 @@ def _fresh_attempt(taken, clock, stream):
     # four stores live; each operand is held to that before anything is
     # opened, so naming another deployment's store is a refusal rather than
     # a successful admission reading somebody else's history.
+    taken.instance = _deployment_root(taken.instance)
     identity = instance_identity(taken.instance)
     _agreeing("job_store", taken.store, "Job store", identity)
     _agreeing("control_store", taken.control, "control store", identity)
@@ -908,15 +910,20 @@ def fresh_attempt_main(argv, *, clock=None, stream=None):
     return _fresh_attempt(taken, clock or _utc_clock(), stream if stream is not None else sys.stdout)
 
 
+def _deployment_root(place):
+    """09K: the deployment root an `--instance` names (`instance.destination_of`: an instance.json names its
+    directory). Omitted -- the installed dispatcher hands every leaf its own instance (059, `command_errors.own_instance`),
+    so only a release's command omits it -- refused naming --instance."""
+    from tools import instance
+    return instance.destination_of(instance.given(place))
+
+
 def _instance_stores(taken):
     """059 (owner ruling 2026-12-16): the control and Authority stores are the
     instance's own. Omitted, each is derived from --instance; given, a value
     naming another store refuses, naming the instance's."""
     from tools import instance
-    if taken.instance is None:
-        taken.instance = instance.own_selector()
-    if os.path.isfile(str(taken.instance)):
-        taken.instance = os.path.dirname(os.path.realpath(str(taken.instance)))  # an instance.json names its root
+    taken.instance = _deployment_root(taken.instance)
     places = instance.layout(os.path.realpath(str(taken.instance)))
     for name, place in (("control", "control_store"), ("authority", "authority_store")):
         given = getattr(taken, name)
@@ -1601,6 +1608,9 @@ def _serve(taken, clock, stream):
                 # by the control store; a live attempt's slot is kept.
                 from tools import credential_sweep
                 credential_sweep.serving_sweep(control, getattr(operations, "configuration", {}))
+                # 092 M1 (r1 C-a): A TEAM WITH MAIL SET UP IS REGISTERED WHEN ITS MANAGER STARTS, idle or not.
+                from tools import mail_command
+                mail_command.serving_registration()
                 running = [True]
 
                 def stop(number, frame):
@@ -1616,6 +1626,7 @@ def _serve(taken, clock, stream):
                     return _emit(reconcile(store, operations, now=clock()),
                                  stream)
                 from baton_v12.job_manager import creation_requests, owner_phase_start, owner_settlement, manual_takeover, start_withdrawal, request_acceptance, recovery_admission
+                from tools import mail_intake
 
                 admission_seen = [([], [])]
 
@@ -1648,7 +1659,8 @@ def _serve(taken, clock, stream):
                     while running[0]:
                         left = ends - time.monotonic()
                         if left <= 0:
-                            if creation_requests.has_pending(store) or request_acceptance.pending(store) or recovery_admission.pending(store):
+                            # 092 M2: AND MAIL WAITING (end of the interval only, never in the quick poll).
+                            if creation_requests.has_pending(store) or request_acceptance.pending(store) or recovery_admission.pending(store) or mail_intake.pending():
                                 raise Asked()
                             return
                         time.sleep(min(_REQUEST_POLL_SECONDS, left))
@@ -1695,6 +1707,8 @@ def _serve(taken, clock, stream):
                     configuration = getattr(operations, "configuration", {})
                     root = str(Path(configuration["state_root"]).parent) if configuration.get("state_root") else None
                     ownership = _answer_requests(taken, store, control, instance_id=root)
+                    # 092 M2: each waiting message recorded on its conversation Job (one transaction each).
+                    mail_intake.serving_intake(clock=clock)
                     admission_seen[0] = admission_signal()
                     asked.forget()  # 047: the remembered quiet answer compared the previous signal
                     # 047b: RECONCILE ON RE-ENTRY ONLY WHEN SOMETHING MOVED. An

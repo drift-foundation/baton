@@ -83,6 +83,21 @@ INSTANCE = "<instance.json>"
 SELECTED = contextvars.ContextVar("baton_v12_selected_instance", default=None)
 
 
+# 09K (owner 2026-12-23; copilot rule, round 3): THIS installed invocation's OWN instance -- the instance.json of the
+# instance whose distro holds the running command -- resolved ONCE by the dispatcher (`tools.stack_command.main`) when
+# the operator named no selection, and handed to exactly one leaf: the first selector-taking parser
+# (`tools.command_errors.own_instance`) or the `job` router (`tools.job_finish.with_own_instance`), via `take_own`.
+# None from a release's or a source run's command, whose leaves then refuse naming --instance.
+OWN = contextvars.ContextVar("baton_v12_own_instance", default=None)
+
+
+def take_own():
+    """The dispatcher's own instance for the one leaf that takes it, then None (`OWN` holds the dispatcher's one
+    resolver, asked here: the instance is read only when a leaf takes it)."""
+    held = OWN.get()
+    return held.pop()() if held else None
+
+
 def instance(given=None):
     """THE ONE effective selector of a printed command: the caller's, else this invocation's (`SELECTED`), else the
     `<instance.json>` blank."""

@@ -215,9 +215,15 @@ def _open(selector_path):
     return selector_path, owner, Authority.open(places['authority_store'], expected_authority_uuid=selector['authority_uuid'])
 
 
+def work_number(operation_id):
+    """THE ONE operation-UUID-to-Job-number rule (`-W<number>`, the canonical Job id after the Authority's prefix):
+    the same under any Authority, so a capture is still recognised after a move (09N r3 K)."""
+    return '-W' + str(UUID(operation_id).int)
+
+
 def _work_of(authority, request_id):
     """The Job a `job create` request id names (the Authority's own rule)."""
-    return authority.authority_uuid[:8] + '-W' + str(UUID(request_id).int)
+    return authority.authority_uuid[:8] + work_number(request_id)
 
 
 # Owner ruling 2026-12-16 (05Q review r6): ONE REQUEST ID, ONE COMPLETE

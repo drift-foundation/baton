@@ -1524,6 +1524,14 @@ def _quiescence_gate_token(expect):
     return f"{QUIESCENCE_GATE}:{expect['generation']}"
 
 
+def _holds_quiescence_gate(work, expect):
+    """Whether WORK (an Authority projection) is held by exactly the `runtime-quiescence` gate the fence of fixed
+    assignment EXPECT installed -- the one question every discharge caller asks before `discharge_quiescence_gate`
+    (whose Authority equality check still decides)."""
+    gate = work.get("gate") if type(work) is dict else None
+    return expect is not None and type(gate) is dict and gate.get("token") == _quiescence_gate_token(expect)
+
+
 def gate_discharge_of(store, attempt_id):
     """The committed discharge for this attempt, or absence.
 
@@ -6578,7 +6586,7 @@ def retire_stopped_runtime(adapter, operands, operation, *, what):
 def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
     """Retain exact ended execution, optionally retiring an owner-selected stopped runtime."""
     from . import tokens
-    kind = "runtime.owner-start-retained"
+    kind = SETTLED_KIND
     operation = {"operation_id": kind + ":" + attempt_id}
     row = attempts._require_attempt(store, attempt_id)
     operands = {"attempt_id": attempt_id, "runtime_id": row["runtime_id"],
@@ -6663,6 +6671,49 @@ def settle_ended_attempt(store, adapter, *, attempt_id, retire_stopped=False):
     return result
 
 
+def _carry_absence(store, port, *, attempt_id, expect, runtime, kind, identity, operands, signed=None):
+    """THE ONE CROSSING of a committed absence proof to the Authority's `runtime-quiescence` gate, for the cleanup
+    families whose own owner already proved the runtime gone (an integration retirement, an owner settlement): the
+    journalled answer under IDENTITY is replayed, else the session's Work is proved this attempt's authority, the gate
+    of fixed assignment EXPECT is satisfied with RUNTIME's absence, and the answer journalled. SIGNED adds members to
+    the signature only (the cleanup operation the proof is)."""
+    gate = _quiescence_gate_token(expect)
+    evidence = {"kind": RUNTIME_ABSENT, "runtime": runtime}
+    signature = manager_signature(kind, dict(operands, **(signed or {}), gate=gate, evidence=evidence))
+    found, prior = store.replay(identity, signature, kind=kind)
+    if found:
+        return prior
+    _same_authority(port, expect, attempt_id)
+    receipt = port.satisfy_gate(expect["work_ref"]["work_id"], identity, gate, evidence)
+    if receipt["kind"] != RUNTIME_ABSENT:
+        raise ContractRefusal("integrity", "schema", f"attempt {name_value(attempt_id)}'s gate discharge answered "
+                              "another evidence kind")
+    return store.transact(identity, kind, signature,
+                          lambda _: dict(operands, gate=gate, evidence=evidence, authority_receipt=receipt))
+
+
+SETTLED_KIND = "runtime.owner-start-retained"
+
+
+def discharge_settled_quiescence_gate(store, port, *, attempt_id):
+    """09S: THE GATE OF AN ATTEMPT ENDED BY ITS OWNER SETTLEMENT (`settle_ended_attempt`, a cancelled attempt's
+    removal). A worker that faulted never reaches the ordinary ending that carries its absence proof, so a cancelled
+    Run's Work stayed held by the fence's `runtime-quiescence` gate and `job replace-run` refused it. The settlement's
+    own committed record, read through its owning validator `owner_start_cleanup_of` (exact cessation, token and
+    retained custody), is the proof (`_carry_absence`). None when no owner settlement ended this attempt (its gate is
+    another family's to discharge)."""
+    boundaries.identity(attempt_id, "a runtime attempt id")
+    settled = owner_start_cleanup_of(store, attempt_id=attempt_id)
+    if settled is None or settled["assignment"] is None:
+        return None  # no owner settlement ended it: another cleanup family's gate, not this one's
+    operands = {key: settled[key] for key in ("attempt_id", "runtime_id", "assignment")}
+    operation = {"operation_id": SETTLED_KIND + ":" + attempt_id}
+    return _carry_absence(store, port, attempt_id=attempt_id, expect=operands["assignment"],
+                         runtime=operands["runtime_id"], kind=SETTLED_KIND + ".discharge",
+                         identity=operation["operation_id"] + ":discharge", operands=operands,
+                         signed={"cleanup_operation": operation})
+
+
 def settlement_intent_of(store, *, attempt_id):
     """Exact committed settlement intent, including the interval before axis update."""
     kind = "runtime.owner-start-retained.intent"
@@ -6675,7 +6726,7 @@ def settlement_intent_of(store, *, attempt_id):
 
 
 def owner_start_cleanup_of(store, *, attempt_id, retention_policy_digest=None):
-    kind = "runtime.owner-start-retained"
+    kind = SETTLED_KIND
     operation = {"operation_id": kind + ":" + attempt_id}
     record = store.operation_record(operation["operation_id"])
     if record is None:

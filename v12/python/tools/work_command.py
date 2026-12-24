@@ -572,7 +572,7 @@ def main(argv=None):
         # 05O: --instance names the store and its UUID (and, for a label act,
         # the acting owner); the explicit pair still works.
         one.add_argument("--instance", default=None, metavar="INSTANCE_JSON",
-                         help="the installed instance.json; `job label`/`job unlabel` default it to the command's own")
+                         help="the installed instance.json (default: this command's own instance)")
         one.add_argument("--authority-store", default=None)
         one.add_argument("--authority-uuid", default=None)
 

@@ -1793,13 +1793,20 @@ class JobFinish(JobArchiveCase):
     def test_the_instance_defaults_to_the_commands_own(self):
         import sys
         from unittest import mock
+        from baton_v12 import command_line
         from tools import instance, job_finish, stack_command
         with mock.patch.object(stack_command, "frozen", return_value=False):
             with self.assertRaisesRegex(instance.InstanceRefusal, "--instance"):
                 job_finish.with_own_instance([self.display(1)])
+        # 09K (round 3): the dispatcher resolves the command's own instance (`stack_command._own`) and hands it over
+        # (`command_line.OWN`); `with_own_instance` takes it, never resolving it itself.
         executable = str(Path(self.selector).parent / instance.DISTRO / "baton-v12-stack")
         with mock.patch.object(stack_command, "frozen", return_value=True), mock.patch.object(sys, "executable", executable):
-            self.assertEqual(job_finish.with_own_instance([self.display(1)]), [self.display(1), "--instance", self.selector])
+            token = command_line.OWN.set([stack_command._own])
+            try:
+                self.assertEqual(job_finish.with_own_instance([self.display(1)]), [self.display(1), "--instance", self.selector])
+            finally:
+                command_line.OWN.reset(token)
         self.assertEqual(job_finish.with_own_instance(["--instance", "x"]), ["--instance", "x"])
 
 def work_of(one):
