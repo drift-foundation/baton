@@ -69,6 +69,9 @@ from unittest import mock
 
 from tools import user_credentials
 
+# Job 0A9: every resolve names the provider-turn ceiling a brokered or dedicated credential must outlive.
+CEILING = user_credentials.RunCeiling.fixed(user_credentials.MIN_WORKER_VALIDITY_SECONDS)
+
 # -- the production seam, imported the way every other module imports it -------
 #
 # NO GUARD, NO FALLBACK AND NO SKIP. There is no stand-in here because a
@@ -400,14 +403,14 @@ class TheRegistryIsClosedAndBounded(_Fixture):
         place = self.private("enormous.json",
                              "x" * (user_credentials.MAX_REGISTRY_BYTES + 1))
         with self.refusing() as caught:
-            self.resolver(place).resolve("acme-vault", "opaque")
+            self.resolver(place).resolve("acme-vault", "opaque", ceiling=CEILING)
         self.assertIn("wider than", str(caught.exception))
         self.assertNamesNoPath(caught.exception)
 
     def test_a_registry_that_is_not_json_is_refused(self):
         place = self.private("broken.json", "{not json at all")
         with self.refusing() as caught:
-            self.resolver(place).resolve("acme-vault", "opaque")
+            self.resolver(place).resolve("acme-vault", "opaque", ceiling=CEILING)
         self.assertIn("one JSON document", str(caught.exception))
         self.assertNamesNoPath(caught.exception)
 
@@ -439,11 +442,11 @@ class SelectionIsExactAndHasNoFallback(_Fixture):
 
     def test_each_exact_pair_resolves_to_its_own_source(self):
         reading = self.resolver(self.place)
-        self.assertEqual(reading.resolve("acme-vault", "op://vault/first"),
+        self.assertEqual(reading.resolve("acme-vault", "op://vault/first", ceiling=CEILING),
                          "canary-first-9f2a")
-        self.assertEqual(reading.resolve("acme-vault", "op://vault/second"),
+        self.assertEqual(reading.resolve("acme-vault", "op://vault/second", ceiling=CEILING),
                          "canary-second-4c71")
-        self.assertEqual(reading.resolve("other-broker", "op://vault/first"),
+        self.assertEqual(reading.resolve("other-broker", "op://vault/first", ceiling=CEILING),
                          "canary-third-0b83")
 
     def test_the_resolver_is_the_provider_callable_the_manager_asks(self):
@@ -463,25 +466,25 @@ class SelectionIsExactAndHasNoFallback(_Fixture):
         place = self.registry("wide-sources.json", [
             {"provider": "vault/team", "reference": wide, "path": source}])
         self.assertGreater(len(wide), 512)
-        self.assertEqual(self.resolver(place).resolve("vault/team", wide),
+        self.assertEqual(self.resolver(place).resolve("vault/team", wide, ceiling=CEILING),
                          "canary-wide-pair-3311")
 
     def test_the_same_reference_under_another_provider_is_another_source(self):
         reading = self.resolver(self.place)
         self.assertNotEqual(
-            reading.resolve("acme-vault", "op://vault/first"),
-            reading.resolve("other-broker", "op://vault/first"))
+            reading.resolve("acme-vault", "op://vault/first", ceiling=CEILING),
+            reading.resolve("other-broker", "op://vault/first", ceiling=CEILING))
 
     def test_an_unknown_reference_does_not_fall_back_to_the_provider(self):
         with self.refusing() as caught:
-            self.resolver(self.place).resolve("acme-vault", "op://vault/none")
+            self.resolver(self.place).resolve("acme-vault", "op://vault/none", ceiling=CEILING)
         self.assertIn("no fallback", str(caught.exception))
         self.assertNamesNoPath(caught.exception)
 
     def test_an_unknown_provider_does_not_fall_back_to_the_reference(self):
         with self.refusing() as caught:
             self.resolver(self.place).resolve("third-broker",
-                                              "op://vault/first")
+                                              "op://vault/first", ceiling=CEILING)
         self.assertIn("no fallback", str(caught.exception))
 
     def test_a_single_entry_registry_is_not_a_default_source(self):
@@ -489,7 +492,7 @@ class SelectionIsExactAndHasNoFallback(_Fixture):
             {"provider": "acme-vault", "reference": "op://vault/only",
              "path": self.first}])
         with self.refusing() as caught:
-            self.resolver(lone).resolve("acme-vault", "op://vault/other")
+            self.resolver(lone).resolve("acme-vault", "op://vault/other", ceiling=CEILING)
         self.assertIn("not the only entry", str(caught.exception))
 
     def test_no_operand_refuses_where_the_credential_is_asked_for(self):
@@ -497,7 +500,7 @@ class SelectionIsExactAndHasNoFallback(_Fixture):
         # activation must never learn that it would have had no source.
         reading = self.resolver(None)
         with self.refusing() as caught:
-            reading.resolve("acme-vault", "op://vault/first")
+            reading.resolve("acme-vault", "op://vault/first", ceiling=CEILING)
         self.assertIn(user_credentials.OPERAND, str(caught.exception))
 
     def test_an_empty_source_is_not_a_credential(self):
@@ -506,7 +509,7 @@ class SelectionIsExactAndHasNoFallback(_Fixture):
             {"provider": "acme-vault", "reference": "op://vault/empty",
              "path": empty}])
         with self.refusing() as caught:
-            self.resolver(place).resolve("acme-vault", "op://vault/empty")
+            self.resolver(place).resolve("acme-vault", "op://vault/empty", ceiling=CEILING)
         self.assertIn("empty", str(caught.exception))
         self.assertNamesNoPath(caught.exception)
 
@@ -516,7 +519,7 @@ class SelectionIsExactAndHasNoFallback(_Fixture):
             {"provider": "acme-vault", "reference": "op://vault/padded",
              "path": padded}])
         self.assertEqual(
-            self.resolver(place).resolve("acme-vault", "op://vault/padded"),
+            self.resolver(place).resolve("acme-vault", "op://vault/padded", ceiling=CEILING),
             "canary-padded-77aa")
 
 
@@ -535,7 +538,7 @@ class AmbiguityRefusesRatherThanChoosing(_Fixture):
             {"provider": "acme-vault", "reference": "op://vault/one",
              "path": self.second}])
         with self.refusing() as caught:
-            self.resolver(place).resolve("acme-vault", "op://vault/one")
+            self.resolver(place).resolve("acme-vault", "op://vault/one", ceiling=CEILING)
         self.assertIn("twice", str(caught.exception))
         self.assertNamesNoPath(caught.exception)
 
@@ -551,7 +554,7 @@ class AmbiguityRefusesRatherThanChoosing(_Fixture):
             {"provider": "other-broker", "reference": "op://vault/dup",
              "path": self.second}])
         with self.refusing() as caught:
-            self.resolver(place).resolve("acme-vault", "op://vault/unique")
+            self.resolver(place).resolve("acme-vault", "op://vault/unique", ceiling=CEILING)
         self.assertIn("twice", str(caught.exception))
 
     def test_one_file_may_back_two_distinct_pairs(self):
@@ -563,9 +566,9 @@ class AmbiguityRefusesRatherThanChoosing(_Fixture):
             {"provider": "acme-vault", "reference": "op://vault/b",
              "path": self.first}])
         reading = self.resolver(place)
-        self.assertEqual(reading.resolve("acme-vault", "op://vault/a"),
+        self.assertEqual(reading.resolve("acme-vault", "op://vault/a", ceiling=CEILING),
                          "canary-first-1111")
-        self.assertEqual(reading.resolve("acme-vault", "op://vault/b"),
+        self.assertEqual(reading.resolve("acme-vault", "op://vault/b", ceiling=CEILING),
                          "canary-first-1111")
 
 
@@ -659,9 +662,9 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
 
     def test_each_wide_pair_selects_its_own_source_exactly(self):
         reading = self.resolver(self.place)
-        self.assertEqual(reading.resolve(self.PROVIDER, self.REFERENCE),
+        self.assertEqual(reading.resolve(self.PROVIDER, self.REFERENCE, ceiling=CEILING),
                          self.EXACT)
-        self.assertEqual(reading.resolve(self.PROVIDER, self.NEIGHBOUR),
+        self.assertEqual(reading.resolve(self.PROVIDER, self.NEIGHBOUR, ceiling=CEILING),
                          self.OTHER)
 
     def test_the_resolver_callable_selects_the_wide_pair_too(self):
@@ -674,14 +677,14 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
     def test_an_unknown_wide_pair_refuses_without_quoting_either_value(self):
         unknown = self.REFERENCE + "r"
         with self.refusing() as caught:
-            self.resolver(self.place).resolve(self.PROVIDER, unknown)
+            self.resolver(self.place).resolve(self.PROVIDER, unknown, ceiling=CEILING)
         self.assertIn("no fallback", str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, self.PROVIDER, unknown)
 
     def test_a_wide_pair_under_an_unknown_provider_refuses_the_same_way(self):
         other = self.PROVIDER + "p"
         with self.refusing() as caught:
-            self.resolver(self.place).resolve(other, self.REFERENCE)
+            self.resolver(self.place).resolve(other, self.REFERENCE, ceiling=CEILING)
         self.assertIn("no fallback", str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, other, self.REFERENCE)
 
@@ -692,14 +695,14 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
             {"provider": self.PROVIDER, "reference": self.REFERENCE,
              "path": self.other}])
         with self.refusing() as caught:
-            self.resolver(place).resolve(self.PROVIDER, self.REFERENCE)
+            self.resolver(place).resolve(self.PROVIDER, self.REFERENCE, ceiling=CEILING)
         self.assertIn("twice", str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, self.PROVIDER,
                                            self.REFERENCE)
 
     def test_a_wide_pair_with_no_operand_refuses_without_quoting_it(self):
         with self.refusing() as caught:
-            self.resolver(None).resolve(self.PROVIDER, self.REFERENCE)
+            self.resolver(None).resolve(self.PROVIDER, self.REFERENCE, ceiling=CEILING)
         self.assertIn(user_credentials.OPERAND, str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, self.PROVIDER,
                                            self.REFERENCE)
@@ -709,7 +712,7 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
         # because they are composed from the same `what`.
         os.chmod(self.exact, 0o640)
         with self.refusing() as caught:
-            self.resolver(self.place).resolve(self.PROVIDER, self.REFERENCE)
+            self.resolver(self.place).resolve(self.PROVIDER, self.REFERENCE, ceiling=CEILING)
         self.assertIn("no group and no other permission",
                       str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, self.PROVIDER,
@@ -718,7 +721,7 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
     def test_a_wide_pair_whose_source_is_absent_refuses_boundedly(self):
         os.remove(self.exact)
         with self.refusing() as caught:
-            self.resolver(self.place).resolve(self.PROVIDER, self.REFERENCE)
+            self.resolver(self.place).resolve(self.PROVIDER, self.REFERENCE, ceiling=CEILING)
         self.assertIn("ordinary private file", str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, self.PROVIDER,
                                            self.REFERENCE)
@@ -729,7 +732,7 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
             {"provider": self.PROVIDER, "reference": self.REFERENCE,
              "path": empty}])
         with self.refusing() as caught:
-            self.resolver(place).resolve(self.PROVIDER, self.REFERENCE)
+            self.resolver(place).resolve(self.PROVIDER, self.REFERENCE, ceiling=CEILING)
         self.assertIn("empty", str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, self.PROVIDER,
                                            self.REFERENCE)
@@ -741,7 +744,7 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
              "path": wide}])
         with self.refusing() as caught:
             self.resolver(place, max_bearer=64).resolve(self.PROVIDER,
-                                                        self.REFERENCE)
+                                                        self.REFERENCE, ceiling=CEILING)
         self.assertIn("wider than", str(caught.exception))
         self.assertNotIn("canary-over-bound-", str(caught.exception))
         self.assertBoundedSelectionRefusal(caught, self.PROVIDER,
@@ -754,7 +757,7 @@ class ALargeOpaqueSelectionIsExactAndIsNeverQuotedBack(_Fixture):
         provider = "хранилище-команды"
         reference = "op://" + "🔑" * 64
         with self.refusing() as caught:
-            self.resolver(None).resolve(provider, reference)
+            self.resolver(None).resolve(provider, reference, ceiling=CEILING)
         message = str(caught.exception)
         self.assertGreater(len(provider.encode("utf-8")), len(provider))
         self.assertIn(f"{len(provider.encode('utf-8'))} and "
@@ -781,7 +784,7 @@ class EveryReadIsProvedAtTheDescriptor(_Fixture):
              "path": path}])
 
     def resolving(self, place):
-        return self.resolver(place).resolve("acme-vault", "op://vault/one")
+        return self.resolver(place).resolve("acme-vault", "op://vault/one", ceiling=CEILING)
 
     # -- injecting a failure at EXACTLY one descriptor -------------------------
     #
@@ -988,7 +991,7 @@ class EveryReadIsProvedAtTheDescriptor(_Fixture):
         place = self.registry_naming(wide, name="wide.json")
         with self.refusing() as caught:
             self.resolver(place, max_bearer=64).resolve("acme-vault",
-                                                        "op://vault/one")
+                                                        "op://vault/one", ceiling=CEILING)
         self.assertIn("wider than", str(caught.exception))
         # A PREFIX IS NOT A CREDENTIAL, and a refusal is not a place to put
         # one either: neither the value nor its beginning rides out in prose.
@@ -1158,7 +1161,7 @@ class TheReaderAgreesWithTheProfileTheManagerResolves(_Seam):
         place = self.registry("sources.json", sources)
         reading = self.resolver(place, max_bearer=credentials.MAX_BEARER)
         for pair, canary in canaries.items():
-            self.assertEqual(reading.resolve(*pair), canary)
+            self.assertEqual(reading.resolve(*pair, ceiling=CEILING), canary)
 
     def test_the_widths_this_reader_used_to_invent_are_really_exceeded(self):
         # NOT A TAUTOLOGY. If the profile above stopped carrying a provider
@@ -1817,8 +1820,10 @@ class DedicatedClaudeWorkerCredential(_Seam):
             credential_home=self.manager, credential_provider=self.reader, group=os.getgid(),
             _provider_mount=lambda launched: SimpleNamespace(boundary=lambda: (provider_home, "/run/baton/provider-home", True)))
         # 05U round 5: this IS the launch path, and only the launch path materializes for an unstarted attempt.
-        worker._proved_provider = lambda attempt_id: _SingleWorker._proved_provider(worker, attempt_id)
-        delivery, orphan = _SingleWorker._credential(worker, attempt, {"execution_runtime": "not-started"}, None, starting=True)
+        worker._proved_provider = lambda attempt_id, ceiling: _SingleWorker._proved_provider(worker, attempt_id, ceiling)
+        # Job 0A9: every delivery names the Run's provider-turn ceiling the dedicated token must outlive.
+        delivery, orphan = _SingleWorker._credential(worker, attempt, {"execution_runtime": "not-started"}, None, starting=True,
+                                                     ceiling=user_credentials.RunCeiling.fixed(7200))
         self.assertIsNone(orphan)
         return self.delivered(self.manager, delivery)
 
@@ -1859,7 +1864,7 @@ class DedicatedClaudeWorkerCredential(_Seam):
         for delivery in (first, second):
             with open(delivery.mounts()[0][0], "rb") as stream:
                 self.assertEqual(stream.read(), self.raw.encode())
-        self.assertEqual(self.reader.resolve_file("claude-subscription", "dedicated-worker"), self.raw.encode())
+        self.assertEqual(self.reader.for_run(CEILING).resolve_file("claude-subscription", "dedicated-worker"), self.raw.encode())
         with open(self.source, "rb") as stream:
             self.assertEqual(stream.read(), self.raw.encode())
 

@@ -990,11 +990,18 @@ def _create(taken, clock, stream):
         if capture is None or (taken.project is not None and taken.project != capture["project_uuid"]):
             raise ContractRefusal("refused", "precondition", "`job schedule` requires the captured project")
         request.update(schema=creation.START_REQUEST_SCHEMA, capture=capture, project_uuid=capture["project_uuid"])
-        if taken.source_commit is None:
-            raise ContractRefusal("refused", "precondition", "`job schedule` requires --source-commit with an exact Git commit")
-        request["source_commit"] = taken.source_commit
-    elif taken.source_commit is not None:
-        raise ContractRefusal("refused", "precondition", "--source-commit is for `job schedule J`")
+        # 0AK: --source-base ready is an EXPLICIT choice, exclusive with the exact commit; neither is a default.
+        if getattr(taken, "source_base", None) is not None:
+            if taken.source_commit is not None:
+                raise ContractRefusal("refused", "precondition", "`job schedule` takes --source-commit C or --source-base ready, not both")
+            request["source_base"] = taken.source_base
+        elif taken.source_commit is None:
+            raise ContractRefusal("refused", "precondition", "`job schedule` requires --source-commit with an exact Git commit, "
+                                  "or --source-base ready to take the declared base when its prerequisites are met")
+        else:
+            request["source_commit"] = taken.source_commit
+    elif taken.source_commit is not None or getattr(taken, "source_base", None) is not None:
+        raise ContractRefusal("refused", "precondition", "--source-commit and --source-base are for `job schedule J`")
     elif taken.work is not None:
         raise ContractRefusal("refused", "precondition", "an existing Job is scheduled with `job schedule J`, not created")
     place = {"instance": os.path.realpath(str(taken.instance)),
@@ -1007,6 +1014,7 @@ def _create(taken, clock, stream):
     # is refused without being created, read or recorded into.
     _instance_of(taken, place)
     with _job_store(taken, clock) as store:
+        request = _turn_replay(store, request)
         # A COMPLETED CREATION ANSWERS FIRST, whoever performed it -- and a
         # changed intent against one is refused here, by the creation's own
         # replay. This is also every Job created before requests existed.
@@ -1025,6 +1033,13 @@ def _create(taken, clock, stream):
         project_catalog._authenticate(instance.read(selector_path), selector_path)
         if "project_uuid" not in request:
             raise ContractRefusal("refused", "precondition", "new ordinary Jobs require --project UUID")
+        if "capture" in request:
+            # 0AK: a Job whose `--source-base ready` first Run still waits has no Run the Authority knows yet, so a
+            # second schedule of it is refused here (its own exact repeat replays above or below).
+            waiting = creation_requests.scheduled_for(store, request["capture"]["work_id"])
+            if waiting is not None and waiting["job_id"] != creation.intent_of(request)["job_id"]:
+                from tools import start_work
+                raise start_work.waiting_refusal(taken.work, waiting, selector_path, "nothing was scheduled")
         prior = creation_requests.status(store, creation.intent_of(request)["job_id"])
         source = prior.get("source") if prior else None
         if source is None:
@@ -1037,7 +1052,9 @@ def _create(taken, clock, stream):
             try:
                 admission = ProjectAdmission(place["instance"], authorization, deployment.configuration(), request)
                 admission.validate(request["project_uuid"])
-                source = (admission.nomination_source(request["source_commit"]) if "capture" in request
+                # 0AK: a `--source-base ready` nomination takes its base later, once (`creation._nomination_source`).
+                source = (None if "source_base" in request
+                          else admission.nomination_source(request["source_commit"]) if "capture" in request
                           else deployment.source_binding(request["project_uuid"], admission.source))
             finally:
                 authorization.dispose()
@@ -1046,7 +1063,11 @@ def _create(taken, clock, stream):
             with ControlStore.open_readonly(taken.control,
                                             incarnation=taken.incarnation,
                                             clock=clock) as control:
-                _performed(taken, store, control, held, place)
+                performed = _performed(taken, store, control, held, place)
+            if performed is None:
+                # 0AK: scheduled; it waits, and the serving manager (or this command again) takes the base later.
+                return _waiting(stream, creation_requests.attempt_status(store, held["job_id"], held["request_id"], held["attempts"]),
+                                taken.work, selector_path)
             # ONE RECEIPT ON EVERY PATH: the creation's own journalled answer,
             # which a retry, a serving manager and a replay all print.
             return _emit(creation.recorded_creation(store, request)[1],
@@ -1057,6 +1078,23 @@ def _create(taken, clock, stream):
             # just recorded; this command reports its answer.
             pass
         return _requested(taken, stream, store, request, held)
+
+
+def _waiting(stream, held, work, selector_path):
+    """0AK: the answer of a `job schedule J --source-base ready` that waits: nominated, its Run not yet created, why,
+    and the commands (as data): `job status J` to read it, then the hold's fixes. Exit 0: the request is recorded
+    and the serving manager performs it."""
+    from tools import start_work
+    hold = held.get("hold") or {}
+    json.dump({"schema": PENDING_SCHEMA, "state": "waiting", "request_id": held["request_id"], "job_id": held["job_id"],
+               "recorded_at": held["recorded_at"], "reason": hold.get("message"),
+               "detail": "nominated: the first Run is created, from the project's declared base at that moment, when "
+                         "the reason above clears; the serving manager asks again on every interval. Read it with "
+                         "the Status command; nothing is created twice",
+               "exits": [start_work.status_exit(work, selector_path), *(hold.get("exits") or [])]},
+              stream, indent=2, ensure_ascii=False)
+    stream.write("\n")
+    return 0
 
 
 def refusal_answer(refusal):
@@ -1112,6 +1150,13 @@ def _performed(taken, store, control, held, place):
             answer = _created(taken, store, control, held["request"], place, identity, deployment, ownership)
         except workspaces.ManagerActive:
             raise
+        except creation.SourceBaseHeld as waiting:
+            # 0AK: NOT AN ANSWER. A `--source-base ready` request that cannot take its base yet stays pending, its
+            # hold saying why with the fix commands; the serving manager asks again each interval. None: no Job.
+            from baton_v12 import exits
+            if creation_requests.attempt_status(store, held["job_id"], held["request_id"], held["attempts"], place=place)["state"] == "pending":
+                creation_requests.hold(store, held, code=waiting.code, message=str(waiting), exits=exits.exits_of(waiting))
+            return None
         except (ContractRefusal, BindingRefusal) as refusal:
             # If replaced, report this attempt's recorded refusal, leaving
             # the next attempt free to proceed.
@@ -1196,6 +1241,10 @@ def _requested(taken, stream, store, request, held):
         held = creation_requests.attempt_status(store, held["job_id"], held["request_id"], held["attempts"])
         if held["state"] == "created":
             return _emit(creation.recorded_creation(store, request)[1], stream)
+        if held["state"] == "pending" and held.get("hold") and "source_base" in request:
+            # 0AK: the serving manager holds it until its base can be taken.
+            from tools import instance
+            return _waiting(stream, held, taken.work, instance.layout(os.path.realpath(str(taken.instance)))["instance"])
         if held["state"] == "refused":
             from tools.creation_ports import ImplementationWorkerRequired
 
@@ -1219,6 +1268,29 @@ def _requested(taken, stream, store, request, held):
               stream, indent=2, ensure_ascii=False)
     stream.write("\n")
     return 0 if taken.no_wait else PENDING_EXIT
+
+
+def _turn_replay(store, request):
+    """Job 0A9 (round 5, C-a): a creation with no stated ceiling and one stating this build's default
+    (`execution_limits.boundary_default`) run the same provider turn. When this store already records the other of
+    the two forms under the request's Job identity (completed or pending), that recorded form is the request, so a
+    retry that states (or omits) the value the original took replays it exactly; otherwise `request` as it is."""
+    from baton_v12.job_manager import creation, creation_requests, execution_limits
+    if "control" in request:
+        return request
+    limits = dict(request.get("overrides", {}).get("execution_limits", {}))
+    turn, build = limits.pop("provider_turn_seconds", None), execution_limits.boundary_default("provider_turn")
+    if turn not in (None, build):
+        return request
+    limits.update({} if turn is not None else {"provider_turn_seconds": build})
+    overrides = {key: value for key, value in request.get("overrides", {}).items() if key != "execution_limits"}
+    overrides.update({"execution_limits": limits} if limits else {})
+    other = {key: value for key, value in request.items() if key != "overrides"}
+    other.update({"overrides": overrides} if overrides else {})
+    asked = creation.intent_of(other)
+    held = creation.created_job_of(store, asked["job_id"]) or creation_requests.status(store, asked["job_id"])
+    recorded = held and (held.get("request_digest") or (held.get("acceptance") or {}).get("request_digest"))
+    return other if recorded == asked["request_digest"] else request
 
 
 def _creation_request(taken):
@@ -1270,8 +1342,15 @@ def _creation_request(taken):
     if taken.submission_id is not None:
         request["task"]["submission_id"] = taken.submission_id
     limits = {}
-    if taken.provider_turn_seconds is not None:
-        limits["provider_turn_seconds"] = taken.provider_turn_seconds
+    # Job 0A9: omitted (and no control profile, which pins its own), the instance's default ceiling (`pool
+    # set-provider-turn`), recorded as this Run's own setting; a retry stating the value the original took replays
+    # it (`_turn_replay`).
+    turn = taken.provider_turn_seconds
+    if turn is None and taken.control_profile is None and getattr(taken, "instance", None) is not None:
+        from tools import pool_apply
+        turn = pool_apply.provider_turn_of(os.path.realpath(str(taken.instance)))
+    if turn is not None:
+        limits["provider_turn_seconds"] = turn
     if taken.verification_command_seconds is not None:
         limits["verification_command_seconds"] = \
             taken.verification_command_seconds
@@ -1332,6 +1411,9 @@ def _status(taken, clock, stream):
     factory = None if taken.observe is None else lambda jobs, control: _observation_from(taken.observe, jobs, control)
     # 07F (R1): the publisher's read is THE status read (`job_status.read`), over the stores named here.
     settings = dict(BATON_V12_JOB_STORE=taken.store, BATON_V12_AUTHORITY_UUID=taken.authority_uuid, BATON_V12_CONTROL_STORE=taken.control)
+    if getattr(taken, "deployment", None):
+        # 092 M4: the deployment configuration, so this read is direct status's: its instance and mailbox too.
+        settings["BATON_V12_STAGE_EXECUTION_CONFIG"] = taken.deployment
 
     def read(warm=None):
         # 047c: ONE INSTANT FOR THE WHOLE READ. Every stamp the document carries
@@ -1810,8 +1892,8 @@ def _answer_requests(taken, store, control, *, instance_id=None):
                 if answer.get("state") != "held-association":
                     adopted = dict(instance=association["instance_id"])
             else:
-                _performed(taken, store, control, held, held["place"])
-                adopted = held["place"]
+                if _performed(taken, store, control, held, held["place"]) is not None:
+                    adopted = held["place"]  # 0AK: a held `--source-base ready` request created nothing to adopt
         except (ContractRefusal, BindingRefusal) as refusal:
             # An eligibility hold never consumes the acceptance or starves
             # another request. The owning admission retains any partial effect.
@@ -2164,7 +2246,11 @@ def main(argv, *, clock=None, stream=None):
     creating = commands.add_parser(
         "create", aliases=["start-work"],
         help=argparse.SUPPRESS, description="Create one ordinary Job from a versioned template.")
-    creating.add_argument("--source-commit", help="required exact Git commit for job schedule (no refs or defaults)")
+    creating.add_argument("--source-commit", help="required exact Git commit for job schedule (no refs or defaults), "
+                          "unless --source-base ready")
+    creating.add_argument("--source-base", choices=["ready"], default=None,
+                          help="job schedule only, instead of --source-commit: the first Run takes the project's "
+                               "declared base (`instance repository update`) when the Job's prerequisites are met")
     creating.add_argument("--work", help="captured Job selected by job schedule")
     creating.add_argument("--instance", default=None,
                           help="the deployment's state root or its instance.json "
@@ -2260,8 +2346,9 @@ def main(argv, *, clock=None, stream=None):
                                "Job id when omitted")
     creating.add_argument("--provider-turn-seconds", type=int, default=None,
                           help="this Job's provider-turn ceiling in seconds, "
-                               "a permitted override; omitted preserves the "
-                               "runner default and submits a /1 document")
+                               "a permitted override; omitted takes the "
+                               "instance default (`pool set-provider-turn`), "
+                               "else preserves the runner default")
     creating.add_argument("--verification-command-seconds", type=int,
                           default=None,
                           help="this Job's verification-command ceiling in "
@@ -2326,6 +2413,8 @@ def main(argv, *, clock=None, stream=None):
     from baton_v12.job_manager import project_views
     project_views.arguments(reading)
     reading.add_argument("--authority-store", help="read-only project catalog, including empty projects")
+    reading.add_argument("--deployment", help="the deployment's stage-execution configuration (BATON_V12_STAGE_EXECUTION_CONFIG): "
+                                              "the read is direct status's, its instance's mail included")
     reading.add_argument("--serve-reads", action="store_true",
                          help="04B: stay up and answer `read <path>` requests on stdin, one compact "
                               "document per request, keeping version-proven memos between reads "

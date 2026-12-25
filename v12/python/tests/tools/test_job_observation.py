@@ -222,11 +222,11 @@ class SharedObservation(unittest.TestCase):
         # 082: the one command renderer (`baton_v12.command_line`, pure text) owns the template label.
         self.assertEqual(imports, {"datetime", "json", "math", "re", "shlex", "baton_v12.command_line"})
         # 08V: the product imports are the shared episode-ending words and (09H) 099's worker-cap arithmetic, modules
-        # that themselves import nothing.
+        # that themselves import nothing, and (0AM) the shared status words.
         self.assertEqual({node.module for node in ast.walk(source) if isinstance(node, ast.ImportFrom)},
-                         {"baton_v12.episode_endings", "baton_v12.worker_caps"})
-        from baton_v12 import episode_endings, worker_caps
-        for module in (episode_endings, worker_caps):
+                         {"baton_v12.episode_endings", "baton_v12.worker_caps", "baton_v12.status_words"})
+        from baton_v12 import episode_endings, status_words, worker_caps
+        for module in (episode_endings, worker_caps, status_words):
             shared = ast.parse(Path(module.__file__).read_text())
             self.assertFalse(any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in ast.walk(shared)))
         calls = {node.func.id for node in ast.walk(source) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
@@ -1403,12 +1403,17 @@ class JobHeadlines(unittest.TestCase):
                 self.check(doc, "IN PROGRESS", "in progress; admission admitted")
                 del stages[1:]
                 stages[0].pop("allocation")
-                # 007: the viewer's UNKNOWN index row says why, explanation first; `status` keeps its bare word.
+                # 007: the viewer's UNKNOWN row says why, explanation first; `status` keeps its bare word. 0AF/0AO: the row
+                # carries the word; under it the model's index reason, then its headline reason, never an identical repeat.
                 status, listed, _ = views(doc)
-                for text, ending in ((status, "UNKNOWN"), (listed, "UNKNOWN · admission evidence missing · implementation")):
-                    line = next(one for one in text.splitlines() if one.startswith(("Job Unnamed (job-a) |", "JOB Unnamed (job-a) |")))
-                    self.assertTrue(line.endswith(ending), line)
+                for text in (status, listed):
+                    lines = text.splitlines()
+                    at = next(index for index, one in enumerate(lines) if one.startswith(("Job Unnamed (job-a) |", "JOB Unnamed (job-a) |")))
+                    self.assertTrue(lines[at].endswith("UNKNOWN"), lines[at])
                     self.assertIn("admission unknown", text)
+                lines = listed.splitlines()
+                self.assertEqual(lines[at + 1:at + 3], ["  admission evidence missing · implementation",
+                                                        "  implementation: reported " + state + "; admission evidence missing"])
 
     def test_cancellation_priority_keeps_phase_positions(self):
         for state, position in (("running","in progress"), ("offered","admitted"), ("queued","ready")):
@@ -1748,9 +1753,9 @@ class AnObservedAgentExitIsNotProgress(unittest.TestCase):
 
     def test_without_a_recorded_hold_the_exit_still_ends_running_and_invents_nothing(self):
         view, phases = self.seen(self.job(deferred=False))
+        # 0AN (owner 2026-12-24): with no recorded refusal the exit is HANDOFF, never PROGRESS.
         self.assertEqual((view["headline"], view["headline_reason"]),
-                         ("BLOCKED", "job-a/implementation: agent exit observed; "
-                                     "this phase has not ended"))
+                         ("HANDOFF", "implementation: agent exited; recording its hand-in"))
         self.assertEqual(phases["implementation"]["reason"],
                          "agent exit observed; this phase has not ended")
 
@@ -1903,9 +1908,99 @@ class AnObservedAgentExitIsNotProgress(unittest.TestCase):
         doc = self.job(deferred=False)
         doc["jobs"][0]["stages"][0]["deferral"] = list(rows)
         view, phases = self.seen(doc)
-        self.assertEqual(view["headline"], "BLOCKED")
+        self.assertEqual(view["headline"], "HANDOFF")   # 0AN: none of them is this attempt's refusal
         self.assertEqual(phases["implementation"]["reason"],
                          "agent exit observed; this phase has not ended")
+
+
+class AnExitedAgentIsAHandoff(unittest.TestCase):
+    """0AN (owner 2026-12-24, round 2): an observed agent exit with NO recorded
+    refusal is HANDOFF, however long -- a HANDOFF that stays is the alarm, no
+    timer changes the word -- naming the phase and how long ago the exit was
+    first observed (the live allocation's `exited_since` to the snapshot's one
+    `observed_at`, through `_elapsed`), left out when not known. A recorded
+    refusal is BLOCKED naming it. The TUI shows the model's word and detail."""
+
+    def job(self, seconds, *, deferred=False):
+        doc = AnObservedAgentExitIsNotProgress().job(axis="quiescent", deferred=deferred)
+        exited = datetime.datetime.fromtimestamp(EPOCH - seconds, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        doc["jobs"][0]["stages"][0]["allocation"]["allocation_state"] = "reserved"
+        doc["admission_control"] = dict(
+            drain=dict(open=None), stop=dict(open=None), requests=[], creation_requests=[], recovery_requests=[],
+            safety=dict(safe_to_stop=False, held_unstarted=[]), switch=dict(ready_to_switch=False),
+            workers=[dict(worker_id="worker-a", classification="ACTIVE", closed=False, last_released_at=None,
+                          runtime_revision=1, blockers=[], outstanding_bindings=[],
+                          allocations=[dict(assignment_id="attempt-impl", allocation_state="reserved",
+                                            stage_id="job-a/implementation", reserved_at="2026-11-19T17:00:00.000Z",
+                                            execution_runtime_since=exited, running_since=None, exited_since=exited)])])
+        return doc
+
+    def seen(self, doc):
+        view = model.job_view(doc, doc["jobs"][0])
+        return view["headline"], view["headline_reason"], model.index_reason(view)
+
+    def test_an_exit_without_a_refusal_is_HANDOFF_however_long(self):
+        for seconds, minutes in ((0, 0), (59, 0), (299, 4), (300, 5), (7200, 120)):
+            with self.subTest(seconds=seconds):
+                sentence = "implementation: agent exited %d min ago; recording its hand-in" % minutes
+                self.assertEqual(self.seen(self.job(seconds)), ("HANDOFF", sentence, sentence))
+
+    def test_a_recorded_refusal_is_BLOCKED_naming_it(self):
+        self.assertEqual(self.seen(self.job(10, deferred=True))[:2],
+                         ("BLOCKED", "job-a/implementation: agent exit observed; conclude refused: "
+                                     + AnObservedAgentExitIsNotProgress.REFUSAL))
+
+    def test_an_unknown_exit_instant_leaves_the_age_out(self):
+        sentence = "implementation: agent exited; recording its hand-in"
+        doc = self.job(10)
+        doc["admission_control"]["workers"][0]["allocations"][0]["exited_since"] = None
+        self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+        doc = self.job(-10)   # first observed after the snapshot's instant: no honest age
+        self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+        doc = self.job(10)
+        del doc["admission_control"]
+        self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+
+    def test_the_phase_is_named_by_its_phase_name_not_its_stage_key(self):
+        doc = self.job(120)
+        doc["jobs"][0]["stages"][0]["phase"] = {"name": "Code implementation", "origin": "template"}
+        self.assertEqual(self.seen(doc)[1], "Code implementation: agent exited 2 min ago; recording its hand-in")
+
+    def test_the_current_exit_leads_an_earlier_attempts_outstanding_note(self):
+        doc = self.job(60)
+        doc["jobs"][0]["stages"][0]["deferral"] = [{"act": "conclude", "episode": 0, "attempt_id": "attempt-earlier",
+                                                    "outstanding": True, "category": "refused", "code": "precondition",
+                                                    "message": "an earlier attempt's note"}]
+        self.assertEqual(self.seen(doc), ("HANDOFF", "implementation: agent exited 1 min ago; recording its hand-in",
+                                          "implementation: agent exited 1 min ago; recording its hand-in"))
+
+    def test_a_BLOCKED_exit_leads_with_the_current_attempts_refusal_not_an_earlier_ones(self):
+        doc = self.job(60, deferred=True)
+        doc["jobs"][0]["stages"][0]["deferral"].insert(0, {"act": "conclude", "episode": 0, "attempt_id": "attempt-earlier",
+                                                           "outstanding": True, "category": "refused", "code": "precondition",
+                                                           "message": "an earlier attempt's refusal"})
+        current = "job-a/implementation: agent exit observed; conclude refused: " + AnObservedAgentExitIsNotProgress.REFUSAL
+        self.assertEqual(self.seen(doc), ("BLOCKED", current, current))
+
+    def test_an_unadmitted_phases_exit_never_takes_the_row(self):
+        doc = self.job(60)
+        doc["jobs"][0]["stages"][1].update(state="answering", attempt_id="attempt-review",
+                                           runtime={"runtime_id": "runtime-review", "execution_runtime": "destroyed"})
+        sentence = "implementation: agent exited 1 min ago; recording its hand-in"
+        self.assertEqual(self.seen(doc), ("HANDOFF", sentence, sentence))
+
+    def test_the_TUI_shows_the_models_word_and_detail(self):
+        from tools import job_tui
+        from tests.tools import test_job_tui
+        with tempfile.TemporaryDirectory(prefix="v12-0an-") as room:
+            place = os.path.join(room, "status.json")
+            Path(place).write_text(json.dumps(self.job(400)))
+            session = job_tui.Session(job_tui.source_from(place))
+            test_job_tui.read(session)
+            painted = "\n".join(session.frame(24, 160).lines)
+        self.assertRegex(painted, r"impl/1/\?\s+HANDOFF\n +implementation: agent exited 6 min ago; recording its hand-in")
+        self.assertNotIn("PROGRESS", painted)
+        self.assertNotIn("BLOCKED", painted)
 
 
 # Simulated provider and engine at their normal boundaries; actual worker,
@@ -2384,20 +2479,24 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
         self.assertEqual(doc, before)
         self.assertEqual(job['stages'][0]['state'], 'exceptional')
 
-    def test_M386415_with_its_accepted_importable_candidate_reads_READY_FOR_INTEGRATION_everywhere(self):
+    def test_M386415_with_its_accepted_importable_candidate_reads_INTEGRATE_everywhere(self):
         doc = self.snapshot(dict(self.VERDICT))
         before = copy.deepcopy(doc)
         view = model.job_view(doc, doc["jobs"][0])
-        self.assertEqual(view["headline"], "READY FOR INTEGRATION")
+        self.assertEqual(view["headline"], "INTEGRATE")
         self.assertIn("340f867479024e6dcffec92345a2dfc5d0263189", view["headline_reason"])
         self.assertIn(self.CHECKPOINT, view["headline_reason"])
         self.assertEqual(view["review_verdict"], self.VERDICT)
         for text in self.surfaces(doc):
-            self.assertIn("READY FOR INTEGRATION", text)
+            self.assertRegex(text, r"\bINTEGRATE\b")
             self.assertNotIn("DONE", text)
+        # 0AM review r2: the viewer list (each monitor tick) says the candidate and its command once.
+        listed = self.surfaces(doc)[1]
+        self.assertEqual(listed.count(view["headline_reason"]), 1, listed)
+        self.assertEqual(listed.count("job candidate"), 1, listed)
         self.assertEqual(doc, before, "interpretation must be pure")
 
-    def test_07A_the_READY_FOR_INTEGRATION_reason_names_the_candidate_bytes_command_with_the_jobs_display_id(self):
+    def test_07A_the_INTEGRATE_reason_names_the_candidate_bytes_command_with_the_jobs_display_id(self):
         doc = self.snapshot(dict(self.VERDICT))
         job = doc["jobs"][0]
         work = job["stages"][0].get("work_id")
@@ -2424,7 +2523,7 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
                 self.assertIn("Run closure has not been recorded", view["headline_reason"])
                 status, listed, detail, tui_list, tui_detail = self.surfaces(doc)
                 for text in (status, listed, detail, tui_list, tui_detail):
-                    self.assertNotIn("READY FOR INTEGRATION", text)
+                    self.assertNotRegex(text, r"\bINTEGRATE\b")
                     self.assertIn("ALL PHASES COMPLETE", text)
                 self.assertNotIn("REVIEW ACCEPTED", tui_list)
                 for text in (status, listed, detail, tui_detail):
@@ -2473,7 +2572,7 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
         self.assertEqual(view["phases"], model.job_view(ready, ready["jobs"][0])["phases"], "phase rows are unchanged")
         for text in self.surfaces(doc):
             self.assertIn("NOT INTEGRATED", text)
-            self.assertNotIn("READY FOR INTEGRATION", text)
+            self.assertNotRegex(text, r"\bINTEGRATE\b")
             self.assertNotIn("DONE", text)
         status_text, monitor_list, detail, tui_list, tui_detail = self.surfaces(doc)
         self.assertNotIn("340f867479024e6dcffec92345a2dfc5d0263189", tui_list)
@@ -2490,7 +2589,7 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
             with self.subTest(label):
                 doc = self.snapshot(dict(self.VERDICT))
                 doc["jobs"][0]["integration_declined"] = None if change is None else dict(self.DECLINED, **change)
-                self.assertEqual(model.job_view(doc, doc["jobs"][0])["headline"], "READY FOR INTEGRATION")
+                self.assertEqual(model.job_view(doc, doc["jobs"][0])["headline"], "INTEGRATE")
         doc = self.snapshot(dict(self.VERDICT))
         doc["schema"] = stack.MANUAL_STATUS_SCHEMA
         job = doc["jobs"][0]
@@ -2505,7 +2604,7 @@ class AllPhasesCompleteShowsOnlyItsOwnVerdict(unittest.TestCase):
             with self.subTest(label):
                 doc = self.snapshot(dict(self.VERDICT))
                 doc["jobs"][0]["integration"] = None if change is None else dict(self.RECEIPT, **change)
-                self.assertEqual(model.job_view(doc, doc["jobs"][0])["headline"], "READY FOR INTEGRATION")
+                self.assertEqual(model.job_view(doc, doc["jobs"][0])["headline"], "INTEGRATE")
         doc = self.snapshot(dict(self.VERDICT))
         doc["schema"] = stack.MANUAL_STATUS_SCHEMA
         job = doc["jobs"][0]
@@ -3459,6 +3558,10 @@ class AdmissionTransitionFromRecordedSnapshots(unittest.TestCase):
         stage["stage_id"] = "12345678-1234-4234-9234-123456789abc/implementation"
         row = self.tui_row(doc)
         self.assertTrue(row.startswith("UNKNOWN · claimed by own offer, admit receipt absent · 12…"), row)
+        # 0AOb review r1 (5): the monitor keeps the model's whole explanation under the row, not only the cut index text.
+        listed = views(doc)[1]
+        self.assertIn("claimed by own offer, admit receipt absent", listed)
+        self.assertIn(model.job_view(doc, doc["jobs"][0])["headline_reason"], listed)
         del stage["claim"]
         self.assertTrue(self.tui_row(doc).startswith("UNKNOWN · admission evidence missing · 12345678-"), self.tui_row(doc))
         listed = "\n".join(self.surfaces(doc)[1:])
@@ -3647,3 +3750,17 @@ class OneRunWordOnEverySurface(unittest.TestCase):
         row = doc["job_rows"][0]
         doc["job_rows"][0] = dict(row, recovery_endings={"attempt-a": dict(availability="unavailable", reason=self.UNREADABLE)})
         self.same_everywhere(doc, "DECISION", "Ending record unavailable")
+
+    def test_a_decision_beside_a_dispatch_deferral_keeps_both_facts_under_the_monitor_row(self):
+        """0AOb review r1 (P): the monitor is a view -- a DECISION's unreadable ending and an unrelated outstanding
+        deferral are both said under the JOB row, which carries the status words only."""
+        doc = self.cases()[1][1]
+        doc["jobs"][0]["stages"][0]["deferral"] = [dict(outstanding=True, act="dispatch", message="worker reply pending",
+                                                        attempt_id="attempt-a", episode=1)]
+        listed = views(doc)[1].splitlines()
+        at = next(index for index, line in enumerate(listed) if line.startswith("JOB 0AB "))
+        under = listed[at + 1:next(index for index, line in enumerate(listed) if line.startswith("  Run age "))]
+        self.assertTrue(listed[at].endswith("DECISION"), listed[at])
+        self.assertTrue(any("Ending record unavailable" in line for line in under), under)
+        self.assertTrue(any("dispatch: " in line for line in under), under)
+        self.assertEqual(len(under), len(set(under)), under)

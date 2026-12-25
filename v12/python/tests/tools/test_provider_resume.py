@@ -921,10 +921,11 @@ class ClaudeLostLedgerIsDiscarded(ClaudeRefusedResumeIsDiscarded):
 
 class ClaudeInterruptedLedgerIsDiscarded(ClaudeLostLedgerIsDiscarded):
     """The stopgap until Job 05T: a ledger that ends at the resumed turn's
-    start (its worker died or was restarted inside it) is "interrupted by
-    restart" and takes the same one ending."""
+    start takes the same one ending. Job 0AE: an unanswered start proves no
+    restart (a worker can return without logging an invocation), so it is
+    never called one."""
 
-    lost = r"^interrupted by restart$"
+    lost = r"^the worker reported no resume outcome$"
 
     def lose(self, ledger):
         raw = ledger.read_bytes().splitlines(True)
@@ -2678,6 +2679,8 @@ class ResumeEvidence(TestCase):
     RESUMED = {"outcome": "resumed", "complete": True, "probe": {"status": 0}}
     NOT_ATTEMPTED = {"outcome": "fresh", "complete": True, "probe": None}
     DISCARDED = {"outcome": "discarded", "complete": True, "probe": {"status": 1}}
+    # Job 0AE: an older worker image claims nothing and writes no outcome line; the host reads its ledger.
+    UNREPORTED = {"outcome": "fresh", "reported": False, "complete": True, "probe": None}
 
     def test_claude_resume_members_are_bound_to_the_decided_session_and_ledger(self):
         delivery = provider_fixtures.delivery()
@@ -2692,6 +2695,9 @@ class ResumeEvidence(TestCase):
         # Owner ruling 2026-12-24: a review resumes like any stage, bound the same way.
         self.assertEqual(checked(good(SESSION), {"outcome": "resumed"}, SESSION, self.RESUMED, "review"), "matched")
         self.assertEqual(checked(good(OTHER), {"outcome": "not-attempted"}, SESSION, self.NOT_ATTEMPTED, "review"), "matched")
+        # Job 0AE: an older image's unclaimed fresh turn, as the host read its ledger, any stage.
+        self.assertEqual(checked(good(OTHER), None, SESSION, self.UNREPORTED, "review"), "matched")
+        self.assertEqual(checked(good(OTHER), None, SESSION, self.UNREPORTED), "matched")
         for raw, resume, requested, ledger, phase in (
                 (good(OTHER), {"outcome": "resumed"}, SESSION, self.RESUMED, "implementation"),      # not the requested session
                 (good(SESSION), {"outcome": "resumed"}, OTHER, self.RESUMED, "implementation"),      # another decision
@@ -2703,6 +2709,9 @@ class ResumeEvidence(TestCase):
                  dict(self.NOT_ATTEMPTED, probe={"status": 1}), "implementation"),                   # a probe the claim hides
                 (good(SESSION), {"outcome": "not-attempted"}, SESSION, self.NOT_ATTEMPTED, "implementation"),  # "fresh" in the old session
                 (good(OTHER), None, SESSION, self.NOT_ATTEMPTED, "implementation"),                  # decided but unclaimed
+                (good(OTHER), None, SESSION, dict(self.UNREPORTED, outcome="discarded"), "implementation"),
+                (good(OTHER), None, SESSION, dict(self.UNREPORTED, probe={"status": 0}), "review"),  # a probe it hides
+                (good(SESSION), None, SESSION, self.UNREPORTED, "review"),                           # "fresh" in the old session
                 (good(SESSION), {"outcome": "resumed"}, None, None, "implementation"),               # never decided
                 (good(OTHER), {"outcome": "resumed"}, SESSION, self.RESUMED, "review"),              # a review, not the requested session
                 # The retired in-container fallback is no longer a claim at all.
@@ -2728,6 +2737,7 @@ class ResumeEvidence(TestCase):
                                             invocation_raw=json.dumps(receipt).encode(), resume=requested)["outcome"]
             self.assertEqual(outcome(fresh, None, None), "configured-model-accepted")
             self.assertEqual(outcome(fresh, SESSION, self.NOT_ATTEMPTED), "configured-model-accepted")
+            self.assertEqual(outcome(fresh, SESSION, self.UNREPORTED), "configured-model-accepted")  # Job 0AE
             self.assertEqual(outcome(resumed, SESSION, self.RESUMED), "configured-model-accepted")
             # Owner ruling 2026-12-24: a review resumes like any stage.
             reviewing = dict(resumed, context_label=policy.context_record(delivery["contract"]["adapter"], "review"))
@@ -3221,19 +3231,62 @@ class ManagerRecords(TestCase):
                     [transcript] = list((held / "home").glob(".claude/projects/*/" + SESSION + ".jsonl"))
                     self.assertEqual(transcript.read_bytes(), raw)
 
-    def test_a_resume_interrupted_by_a_restart_is_labelled_and_its_successor_is_fresh(self):
+    def test_a_completed_turn_without_an_outcome_is_a_kept_fresh_attempt(self):
+        """Job 0AE (live 2026-12-24): a worker whose image predates the
+        runtime ran its decided resume as one complete fresh turn and wrote no
+        outcome line. Nothing proves a restart: the attempt settles fresh with
+        that reason, its results are kept (no abandonment, no rerun), status
+        shows the WARNING, and the next attempt may resume the new session.
+        One rule for every stage: the phase plays no part."""
+        from tools import job_observation
+        with self.captured():
+            for name, events in (("n", [self.start("turn"), self.turn(OTHER)]),
+                                 ("nf", [self.start("turn"), self.turn(OTHER, ok=False)])):
+                with self.subTest(name):
+                    self.resuming(name, events)
+                    settled = session_continuity.settle(self.control, name + "2")
+                    self.assertEqual((settled["outcome"], settled["reason"], settled["requested"]),
+                                     ("fresh", session_continuity.NO_OUTCOME, SESSION))
+                    self.assertNotIn("restart", settled["reason"])
+                    self.assertEqual(session_continuity.resume_verdict(self.control, name + "2"), ("keep",))
+                    self.assertIsNone(session_continuity.abandon(self.control, name + "2"))
+                    self.assertIsNone(session_continuity.abandoned_of(self.control, name + "2"))
+                    self.assertEqual(session_continuity.attribution_binding(self.control, name + "2"),
+                                     {"outcome": "fresh", "reported": False, "complete": True, "probe": None})
+                    label = session_continuity.label_of(self.control, name + "2")
+                    self.assertEqual((label["outcome"], label["warning"]), ("fresh", session_continuity.NOT_RESUMED))
+                    self.assertTrue(job_observation.provider_session_text(label).startswith(
+                        "WARNING: context not resumed: the worker reported no resume outcome; its image may predate"))
+            settled = session_continuity.settled_of(self.control, "n2")
+            self.assertEqual((settled["session_id"], settled["usage_state"], settled["cost_state"]),
+                             (OTHER, "measured", "measured"))
+            # Its completed fresh conversation is the next attempt's source.
+            following = self.attempt("n3", worker="worker-n", ended=False)
+            decided = self.decide(self.control, delivery=following, phase="review", names=["n1", "n2"], home_root=self.homes)
+            self.assertTrue(decided["reason"].startswith(session_continuity.TRANSCRIPT_UNPROVED), decided)
+            # Review r1: neither an unanswered start nor a probe start answered by a turn line is a
+            # fresh turn -- and neither is called a restart.
+            for name, events in (("nd", [self.start("turn"), self.turn(OTHER), self.start("repair")]),
+                                 ("np", [self.start("probe"), self.turn(OTHER)])):
+                self.resuming(name, events)
+                self.assertEqual(session_continuity.resume_verdict(self.control, name + "2"),
+                                 ("discard", session_continuity.UNREPORTED), name)
+
+    def test_a_resume_that_left_only_its_start_is_labelled_and_its_successor_is_fresh(self):
         """The stopgap (owner ruling on review r4 findings 4 and 5; Job 05T
-        builds the reconciliation): a resumed attempt whose worker, container
-        or manager stopped mid-turn is labelled, and the next attempt is
-        fresh. Design K adds no special case for it."""
+        builds the reconciliation): a resumed attempt whose ledger ends at its
+        start is labelled, and the next attempt is fresh. Design K adds no
+        special case for it. Job 0AE: the ledger proves no restart, so the
+        label says only what it proves."""
         with self.captured():
             self.resuming("r", [self.start("probe")])       # dispatched; no outcome was ever written
-            self.assertEqual(session_continuity.resume_verdict(self.control, "r2"), ("discard", "interrupted by restart"))
+            self.assertEqual(session_continuity.resume_verdict(self.control, "r2"),
+                             ("discard", "the worker reported no resume outcome"))
             self.assertEqual(session_continuity.label_of(self.control, "r2")["outcome"], "discarded")
             following = self.attempt("r3", worker="worker-r", ended=False)
             decided = self.decide(self.control, delivery=following, phase="implementation",
                                                 names=["r1", "r2"], home_root=self.homes)
-            self.assertEqual((decided["mode"], decided["reason"]), ("fresh", "resume discarded: interrupted by restart"))
+            self.assertEqual((decided["mode"], decided["reason"]), ("fresh", "resume discarded: the worker reported no resume outcome"))
             # A LIVE resume (its runtime not gone) owes nothing yet.
             self.resuming("v", [self.start("probe")])
             self.done.discard("v2")
@@ -3507,17 +3560,18 @@ class ManagerRecords(TestCase):
             self.done.discard("s2")
             self.assertEqual(session_continuity.label_of(self.control, "s2")["outcome"], "requested")
             self.assertIsNone(session_continuity.settle(self.control, "s2"), "a running attempt does not settle")
-            # A crash after the resumed turn reported its session but before
-            # the worker settled its outcome is never displayed as resumed.
+            # A resumed turn that reported its session but whose worker
+            # settled no outcome is never displayed as resumed -- nor as a
+            # restart, which nothing proves (Job 0AE).
             self.ledger("s2", [self.start("probe"), probe()])
             self.done.add("s2")
             settled = session_continuity.settle(self.control, "s2")
             self.assertEqual((settled["outcome"], settled["reason"], settled["session_id"]),
-                             ("discarded", "interrupted by restart", None))
+                             ("discarded", session_continuity.UNREPORTED, None))
             self.assertEqual((settled["usage_state"], settled["cost_state"], settled["elapsed_state"]),
                              ("incomplete", "incomplete", "incomplete"))
             self.assertEqual(session_continuity.resume_verdict(self.control, "s2"),
-                             ("discard", "interrupted by restart"))
+                             ("discard", session_continuity.UNREPORTED))
             # A proved resume.
             self.resuming("r", [self.start("probe"), probe(), self.outcome("resumed", SESSION)])
             settled = session_continuity.settle(self.control, "r2")

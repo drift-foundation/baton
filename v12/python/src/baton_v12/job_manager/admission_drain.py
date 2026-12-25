@@ -346,7 +346,7 @@ def run_states(store, job_ids, operations=None):
     an executing stage whose takeover is allowed
     and whose observed runtime has not ceased) or execution is still owed (a
     stage not ended, not `projection.held` and not failed). Anything else
-    (READY FOR INTEGRATION, an owner hold, an identical-resubmission hold, an
+    (INTEGRATE, an owner hold, an identical-resubmission hold, an
     offer that lapsed before claim) is neither: the owner completes it.
 
     `operations` observes the manager (`observer(control)`); without one only
@@ -1022,7 +1022,7 @@ def worker_safety(store, control, worker_id, *, entries=None, locks=None, select
         # 03T: the status read's bounded entry instants for each live
         # allocation's attempt (`attempts.execution_entry_instants`).
         allocations = [dict(item, **entries.get(item["assignment_id"],
-                                                {"execution_runtime_since": None, "running_since": None}))
+                                                {"execution_runtime_since": None, "running_since": None, "exited_since": None}))
                        for item in allocations]
     # 03T: the last recorded release anchors "idle for" in read-only viewers;
     # absence stays absent rather than becoming a wall-clock guess.

@@ -63,20 +63,32 @@ class WaitStates(scheduling.PoolCase, tui.Case):
         tui.read(session)
         while session.state.job_id != job_id:
             session.key("down")
-        index = self.selected_line(session, columns=180)
+        # 0AF (owner 2026-12-24): the row says only its status words; the reason is the indented sub-row under it.
+        index, under = tui.Case.selected_rows(self, session, 180)
         self.assertIn(headline, index)
-        self.assertIn(reason, index)
+        self.assertNotIn(reason, index)
+        self.assertIn(reason, under)
         # The reason must also fit the ordinary index width.
-        self.assertIn(reason, self.selected_line(session, columns=100))
+        self.assertIn(reason, tui.Case.selected_rows(self, session, 100)[1])
         session.key("open")
         detail_text = self.text(session, rows=160, columns=220)
         for word in detail:
             self.assertIn(word, detail_text)
         snapshot = job_viewer.Snapshot(published, received_at=0)
         text = "\n".join(job_viewer.render_list(snapshot, now=0, wall_now=tui.EPOCH))
-        job_line = next(line for line in text.splitlines() if line.startswith("JOB ") and job_id in line)
-        self.assertIn(headline, job_line)
-        self.assertIn(reason, job_line)
+        listed = text.splitlines()
+        # The Job's own row: its ID is a whole token of the row's first field (an ID like `B` is in every "JOB " prefix).
+        at, = [index for index, line in enumerate(listed) if line.startswith("JOB ")
+               and job_id in [token.strip("()") for token in line.split("|")[0].split()[1:]]]
+        self.assertIn(headline, listed[at])
+        # 0AF/0AO (model and view): the JOB line carries the status words; the reason is said under it, before "Run
+        # age"; and through the next JOB row or the end, no line saying it is an identical repeat (indentation aside).
+        age = next(index for index in range(at + 1, len(listed)) if listed[index].startswith("  Run age "))
+        end = next((index for index in range(at + 1, len(listed)) if listed[index].startswith("JOB ")), len(listed))
+        self.assertNotIn(reason, listed[at])
+        self.assertTrue(any(reason in line for line in listed[at + 1:age]), listed[at:age])
+        said = [line.strip() for line in listed[at + 1:end] if reason in line]
+        self.assertEqual(len(said), len(set(said)), said)
         for word in detail:
             self.assertIn(word, text)
         self.assertEqual(published, before)
@@ -772,11 +784,12 @@ class BoundWorkerWait(scheduling.PoolCase, tui.Case):
         # The list row's words leave out the reservation time (owner round 4: it is in Details and `job status`).
         row_words = self.line("busy with Run A, phase implementation")
         self.assertEqual(job_observation.index_reason(view), row_words)
-        published = self.surfaces(doc, "B", "WAITING", "WAITING", [line, "WAITING; for its bound worker"])
-        # The TUI list row says those words whole, wrapped rather than cut, at a wide and an ordinary width.
+        published = self.surfaces(doc, "B", "WAITING", row_words, [line, "WAITING; for its bound worker"])
+        # The TUI list row says those words whole on its sub-row (0AF), at a wide and an ordinary width.
         for columns in (220, 100):
             block, joined = self.row(published, "B", columns)
-            self.assertIn("WAITING · " + row_words, joined, block)
+            self.assertTrue(block[0].rstrip().endswith(" WAITING"), block)
+            self.assertEqual(block[1].strip(), row_words, block)
             self.assertNotIn("reserved at", joined)
         # `job status` and `job decisions` say the same words from the same document.
         from tools import work_show

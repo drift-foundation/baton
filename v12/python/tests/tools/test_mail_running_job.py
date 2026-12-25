@@ -105,6 +105,31 @@ class MailInTheInbox(Posting, fixture.HandoffCase):
                                                                     "note without a record"])
         self.assertIn("mail.message", confined.INSTRUCTIONS)
 
+    def test_the_mail_published_to_an_attempt_and_handled_by_it_is_read_by_name(self):
+        """09W: the per-message delivery the TUI's Messages tab shows -- published into an attempt's exchange during
+        its turn (`published_to`, the inbox delivery records) and handled by its catch-up (`handled_by`) -- is read
+        from the same evidence `unhandled` settles by, each message by its own inbox entry."""
+        question = message("p1", "Which page size?")
+        self.record_mail(self.authority, WORK_A, question)
+        self.owner_post(self.authority, WORK_A, "Owner ruling: 50", "ruling-p1")
+        page = worker_inbox.read(self.jobs, self.authority, "job-a")
+        publications = mail_delivery.mail_publications(self.jobs, "job-a")
+        self.assertEqual([row["message_id"] for _, row, _ in publications], [question["message_id"]], "mail only, once")
+        self.assertEqual(mail_delivery.published_to(self.jobs, "job-a", "turn-1", publications), [])
+        worker_inbox.published(self.jobs, "job-a", "turn-1", page)
+        self.assertEqual(mail_delivery.published_to(self.jobs, "job-a", "turn-1", publications), [question["message_id"]])
+        self.assertEqual(mail_delivery.published_to(self.jobs, "job-a", "turn-2", publications), [])
+        # Review r2: the phase-start page is frozen before the launch, not published during the turn -- a refused
+        # launch never read it (what a launch carried is `launch_delivered`).
+        worker_inbox.phase_start(self.jobs, self.authority, "job-a", "turn-3")
+        self.assertEqual(mail_delivery.published_to(self.jobs, "job-a", "turn-3", publications), [])
+        self.assertEqual(mail_delivery.handled_by(self.control, "turn-1", publications), [], "no catch-up retained")
+        with mock.patch.object(mail_delivery, "_handled", return_value={publications[0][0]}):
+            self.assertEqual(mail_delivery.handled_by(self.control, "turn-1", publications), [question["message_id"]])
+        with mock.patch.object(mail_delivery, "_handled", return_value={publications[0][0] + 1}):
+            self.assertEqual(mail_delivery.handled_by(self.control, "turn-1", publications), [], "another entry names nothing")
+        self.assertEqual(mail_delivery.handled_by(self.control, "turn-1", []), [])
+
     def test_the_conversation_is_independent_of_an_owner_start_page_and_a_crowded_inbox(self):
         from baton_v12.job_manager import owner_phase_start
         # A CROWDED INBOX: 130 earlier owner posts already published, so the first page of 128 holds none of the mail.
@@ -595,6 +620,14 @@ class LaunchDelivery(Posting, composed_fixture.HandoffJobCase):
         [mails] = seen
         self.assertEqual([one["origin"]["message_id"] for one in mails][-1], _id("e2e-2"))
         self.assertIn("Mid-turn: also log the totals.", mails[-1]["body"])
+        # 09W: the recorded exchange (the TUI's Messages tags) says the attempt got the early mail at launch and the
+        # late one published during its turn.
+        from baton_v12.job_manager import run_progress
+        [attempt] = [one for stage in run_progress.exchange(held.job, held.control, "job-a")["stages"]
+                     for one in stage["attempts"] if one["attempt_id"] == held.attempt_id]
+        self.assertEqual(attempt["delivered"], [early["message_id"]])
+        self.assertIn(_id("e2e-2"), attempt["published"])
+        self.assertIsInstance(attempt["handled"], list)
 
     def test_a_held_stage_gets_the_mail_at_its_next_launch(self):
         held = self.yielded()
@@ -657,7 +690,7 @@ class LaunchDelivery(Posting, composed_fixture.HandoffJobCase):
 class ReadyHold(Posting, traversal.ComposedOneJobCase):
     """Plan 3.3 end to end: an accepted Run with an unhandled message is not READY; `mail settle` clears it. The
     composed one-Job fixture with its Job's own implementation and review only (no managed integration stage), so
-    an accepted Run reads READY FOR INTEGRATION."""
+    an accepted Run reads INTEGRATE."""
 
     REPORT = traversal.TheComposedJobTraversesReviewAndAcceptance.REPORT
     reviewed = traversal.TheComposedJobTraversesReviewAndAcceptance.reviewed

@@ -569,7 +569,10 @@ def cmd_refresh(context, args, stream, now, refresher=None, opener=None, clock=N
     options = SimpleNamespace(**{f"{provider}_{what}": None for provider in broker_accounts.PROVIDERS
                                  for what in ("endpoint", "client_id")})
     with contextlib.redirect_stdout(stream):
-        return broker_accounts.cmd_refresh(accounts, options, now, refresher, opener, clock)
+        # Job 0A9: refreshed for the ceiling a Run created now takes (`pool_apply.provider_turn_in_force`).
+        from tools import pool_apply, user_credentials
+        ceiling = user_credentials.RunCeiling.fixed(pool_apply.provider_turn_in_force(context.destination))
+        return broker_accounts.cmd_refresh(accounts, options, now, refresher, opener, clock, ceiling=ceiling)
 
 
 def cmd_login(context, args, stream, now):

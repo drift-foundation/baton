@@ -27,6 +27,14 @@ line, custody or verdict, and prints the receipt as one JSON line. An identical
 retry prints the same receipt; a different commit or candidate for a Job that
 already has one is refused, as is a candidate that is not the Job's accepted,
 retained and importable candidate, or a commit whose tree is not that candidate's.
+
+0A8 (Drift 00K, 2026-12-24): a successful record-integration then closes the Job
+satisfying on that recorded integration and archives it -- the one `job finish J`
+closure, in the same command. stdout stays the receipt alone (byte-identical on
+replay); the closure is said on stderr, and a replay answers the closed Job.
+When the closure cannot be composed (a Run still not terminal, or any refusal)
+the integration stays recorded and stderr names `job finish J` as the exact
+next step, after the refusal's own exits.
 """
 from tools import command_errors
 from baton_v12.exits import attach, exit as _exit
@@ -58,7 +66,7 @@ def _missing_candidate(refusal, args):
     return said
 
 
-def main(argv, *, clock=None, stream=None):
+def main(argv, *, clock=None, stream=None, job=None):
     from tools.job_manager import _utc_clock
     from tools.manual_job import _owner_actor
 
@@ -101,4 +109,16 @@ def main(argv, *, clock=None, stream=None):
             answer = job_integration.decline(store, args.job, candidate=args.candidate, reason=args.reason, actor=actor,
                                              operations=_ReadOnly(control), control=control)
     print(json.dumps(answer, sort_keys=True), file=stream or sys.stdout)
+    if args.command == "record-integration":
+        # 0A8 (Drift 00K): the recorded integration closes the Job and archives it -- THE `job finish` closure, once the
+        # stores above are closed. The receipt above stays the byte-identical replay; the closure is said on stderr, and
+        # when it cannot be composed the record stands and `job finish J` is the next step.
+        from tools import job_finish
+        done = job_finish.after_integration(args.instance, args.job, answer.get("operation_id"), clock, job=job)
+        if "reason" in done:
+            command_errors.diagnostic("recorded; Job " + str(done["job"] or "<J>") + (" is closed but not archived: " if done["closed"]
+                                      else " is not closed yet: ") + done["reason"], file=sys.stderr)
+        else:
+            command_errors.diagnostic(job_finish._human(done), file=sys.stderr)
+        command_errors.print_exits(attach(command_errors.CommandRefusal(""), done["exits"]))
     return 0

@@ -80,18 +80,25 @@ class WarmReads:
             self._drop(path)
 
 
-def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None, job_ids=None, warm=None):
+def read_status(job_store, *, authority_uuid, incarnation, clock, control_store=None, observation_factory=None, authority_store=None, instance_id=None, job_ids=None, warm=None,
+                mailbox=None):
     """Load each owner's records once, release its boundary, then derive views.
 
     04B: `warm` (`WarmReads`) keeps proven-version memos across reads.
+    092 M4: `mailbox`, a callable answering this instance's mailbox (`tools/mail_command.mailbox_state`), or None.
     """
-    if warm is None:
-        return _read(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock, control_store=control_store,
-                     observation_factory=observation_factory, authority_store=authority_store, instance_id=instance_id, job_ids=job_ids, warm=None)
     document = _read(job_store, authority_uuid=authority_uuid, incarnation=incarnation, clock=clock, control_store=control_store,
                      observation_factory=observation_factory, authority_store=authority_store, instance_id=instance_id, job_ids=job_ids, warm=warm)
-    # Only after a COMPLETE read: what it did not use is dropped (bounded).
-    warm.sweep()
+    if job_ids is None:
+        # 092 M4: THE instance `mail` member, composed ONCE here over every Job before any filter; every surface
+        # (status text and JSON, the TUI, a replayed snapshot) reads it and none computes mail counts itself. A read
+        # scoped to some Runs (`job_ids`) is no instance status, so it carries none.
+        from .work_views import mail_member
+        if (member := mail_member(document, mailbox() if mailbox is not None else None)) is not None:
+            document['mail'] = member
+    if warm is not None:
+        # Only after a COMPLETE read: what it did not use is dropped (bounded).
+        warm.sweep()
     return document
 
 

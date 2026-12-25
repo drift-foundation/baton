@@ -639,7 +639,7 @@ class NativeIntegrationProof(JobManagerCase):
         import contextlib
         import io
         import json
-        from tools import job_integration_command, manual_job
+        from tools import job_finish, job_integration_command, manual_job
         from baton_v12.worker_manager import ControlStore
         # Dirty index and worktree must be irrelevant and byte-identical afterwards.
         (self.target / "stable").write_bytes(b"staged unrelated data")
@@ -653,7 +653,11 @@ class NativeIntegrationProof(JobManagerCase):
         with mock.patch.object(job_integration_command.instance, "read", return_value=selector), \
                 mock.patch.object(job_integration_command.instance, "verify"), \
                 mock.patch.object(manual_job, "_owner_actor", return_value=ACTOR), \
+                mock.patch.object(job_finish, "after_integration", side_effect=[dict(job="J", closed=True, archived=True, result="finished", exits=[]),
+                                                                                   dict(job="J", closed=True, archived=True, result="already finished and archived", exits=[])]), \
                 mock.patch.object(ControlStore, "open_readonly", side_effect=lambda *a, **kw: contextlib.nullcontext(None)):
+            # 0A8: the Job closure after the record is SIMULATED here (no instance), answering differently each time;
+            # stdout stays the byte-identical receipt (DESIGN REV-9). tests.tools.test_terminal_job_archive runs it for real.
             first, replay = io.StringIO(), io.StringIO()
             job_integration_command.main(argv, clock=self.clock, stream=first)
             # A retry replays without asking the adapter to reconstruct evidence.

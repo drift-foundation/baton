@@ -68,6 +68,12 @@ BROKER_FORMATS = (CLAUDE_FORMAT, CODEX_FORMAT)
 # derivative handed out now outlives the provider bound with room to spare.
 MIN_REFRESH_MARGIN_SECONDS = 1800
 
+
+def required_seconds(min_validity_seconds):
+    """Job 0A9: THE ONE THRESHOLD a delivered access token must outlive -- the minimum validity plus the margin. The
+    broker refreshes below it, refuses a freshly refreshed token still below it, and `account refresh` uses it."""
+    return min_validity_seconds + MIN_REFRESH_MARGIN_SECONDS
+
 # Codex refreshes on its own once `last_refresh` is older than eight days
 # (codex-rs login: TOKEN_REFRESH_INTERVAL). A derivative must never reach that
 # age while a worker holds it, or the worker would try to refresh.
@@ -118,6 +124,17 @@ class LoginInUse(BrokerRefusal):
 def holder_said(lease):
     """'attempt A' of one lease (never its path: no refusal names one), or 'an unattributed delivery'."""
     return f"attempt {lease['attempt']}" if lease.get("attempt") else "an unattributed delivery"
+
+
+class TooShort(BrokerRefusal):
+    """Job 0A9: a freshly refreshed access token that still does not outlive `required_seconds` of the delivery's
+    minimum validity. `lifetime` is the seconds the refreshed token lives, `needed` that threshold; nothing is
+    delivered."""
+
+    def __init__(self, lifetime, needed):
+        self.lifetime, self.needed = lifetime, needed
+        super().__init__(f"the freshly refreshed access token lives {lifetime} seconds, less than the {needed} seconds "
+                         f"this delivery needs; nothing was delivered")
 
 
 class RefreshUncertain(BrokerRefusal):
@@ -692,7 +709,8 @@ def _derived(place, dir_fd, root_fd, *, format, min_validity_seconds, refresher,
         leases = _live(_read_leases(place, dir_fd=dir_fd), now)
         # THE ONE DECISION (owner ruling 2026-12-24): a refresh is due, and the live holders other than this one that
         # it would revoke. `peek` (`in_use`) answers it; a delivery acts on it.
-        due = shape.remaining(document, now) < min_validity_seconds + MIN_REFRESH_MARGIN_SECONDS
+        needed = required_seconds(min_validity_seconds)
+        due = shape.remaining(document, now) < needed
         blocking = [one for name, one in sorted(leases.items()) if name != key] if due else []
         if peek:
             return blocking
@@ -737,8 +755,8 @@ def _derived(place, dir_fd, root_fd, *, format, min_validity_seconds, refresher,
             now = clock()
             document = shape.rotated(document, answer, now)
             _write_source(place, document, dir_fd=dir_fd)
-            if shape.remaining(document, now) < min_validity_seconds:
-                _refuse("the refreshed access token does not outlive the minimum worker validity")
+            if shape.remaining(document, now) < needed:
+                raise TooShort(int(shape.remaining(document, now)), needed)
         derivative = shape.derivative(document)
         if key is not None:
             # THE LEASE IS RECORDED BEFORE THE DERIVATIVE LEAVES THIS LOCK, so no later refresh can miss it.

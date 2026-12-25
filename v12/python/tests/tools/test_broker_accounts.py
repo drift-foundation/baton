@@ -311,6 +311,39 @@ class BrokerAccountsTest(unittest.TestCase):
         self.assertEqual(len(refresher.calls), 1)
         self.assertIn("nothing changed", text)
 
+    def test_a_14400_second_refresh_leaves_the_login_outliving_it_with_the_margin(self):
+        """Job 0A9 (owner rule, round 4), the refresh path: the ceiling is a required parameter of `cmd_refresh`; an
+        access token with 12000 seconds left is fresh for this build's 7200-second default and refreshed for 14400."""
+        source = self.account("claude-team", claude_doc(T0 + 12000))
+        refresher = FakeRefresher()
+        code, text = self.run_tool("refresh", refresher=refresher)
+        self.assertEqual((code, refresher.calls), (0, []), text)
+        self.assertIn("refreshing for a 7200-second provider turn", text)
+        self.assertIn("[claude-team] fresh: unchanged", text)
+        code, text = self.run_tool("refresh", "--provider-turn-seconds", "14400", refresher=refresher)
+        self.assertEqual((code, len(refresher.calls)), (0, 1), text)
+        self.assertIn("[claude-team] refreshed", text)
+        expires = json.loads(source.read_text())["claudeAiOauth"]["expiresAt"] / 1000
+        self.assertGreaterEqual(expires - T0, credential_broker.required_seconds(14400))
+
+    def test_a_ceiling_of_zero_or_less_is_refused_with_the_exact_retry(self):
+        """Job 0A9 (round 5): a ceiling is a positive number of seconds. Zero or less refreshes nothing and prints
+        the same request -- root, verb, accounts and options -- stating the 7200-second floor."""
+        self.account("claude-team", claude_doc(T0 + 100))
+        refresher = FakeRefresher()
+        for stated in ("0", "-5"):
+            code, text = self.run_tool("refresh", "claude-team", "--claude-endpoint", "https://fixture.invalid/t",
+                                       "--provider-turn-seconds", stated, refresher=refresher)
+            self.assertEqual((code, refresher.calls), (2, []), text)
+            self.assertIn("--provider-turn-seconds " + stated + " is no provider-turn ceiling", text)
+            fix = shlex.split(text.split("fix: `", 1)[1].split("`", 1)[0])
+            self.assertEqual(fix[1:], [str(Path(broker_accounts.__file__).resolve()), "--root", str(self.root.resolve()),
+                                       "refresh", "claude-team", "--claude-endpoint", "https://fixture.invalid/t",
+                                       "--provider-turn-seconds", str(broker_accounts.MIN_WORKER_VALIDITY_SECONDS)])
+        code, text = self.run_tool(*fix[2:], refresher=refresher)
+        self.assertEqual((code, len(refresher.calls)), (0, 1), text)
+        self.assertIn("refreshing for a 7200-second provider turn", text)
+
     def test_stale_codex_last_refresh_is_refreshed(self):
         source = self.account("codex-old", codex_doc(T0 + 864000, T0 - 8 * 86400))
         refresher = FakeRefresher()
@@ -562,7 +595,8 @@ class BrokerAccountsTest(unittest.TestCase):
         def one():
             results.append(broker_accounts.cmd_refresh(
                 broker_accounts.accounts_at(self.root, []), mock.Mock(claude_endpoint=None, claude_client_id=None),
-                T0, refresher=refresher, clock=clock))
+                T0, refresher=refresher, clock=clock,
+                ceiling=__import__("tools.user_credentials", fromlist=["RunCeiling"]).RunCeiling.fixed(7200)))
         with contextlib.redirect_stdout(io.StringIO()):
             threads = [threading.Thread(target=one) for _ in range(2)]
             for thread in threads:

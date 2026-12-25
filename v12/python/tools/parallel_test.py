@@ -397,6 +397,10 @@ PARALLEL_MODULES = ("tests.tools.test_failure_cause",
                     # stores, exchange and workload; scripted provider, recording engine). PARALLEL for
                     # `test_native_handoffs`' reason: one temporary root per case, no daemon or shared name.
                     "tests.tools.test_mail_running_job",
+                    # 092 M6 (Job 0AA): mail between two installed fixture instances (their own stores, the real
+                    # `mail` and `job export|load` commands), and to a serving receiver over the same composed
+                    # fixtures. PARALLEL as above: temporary roots and HOME per case, no daemon or shared name.
+                    "tests.tools.test_mail_two_instances",
     # W110935: the integration worker's additive provider wrapper. PARALLEL:
     # every case owns one temporary root, the process seam is a recording
     # callable and no provider, credential, engine or network is reached.

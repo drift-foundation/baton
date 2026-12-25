@@ -108,8 +108,14 @@ def _claude_resume_valid(raw, resume, requested, phase, ledger):
         return False
     if requested is None:
         return resume is None or resume["outcome"] == "not-attempted"
-    if resume is None or not _ledger_shape(ledger):
+    if not _ledger_shape(ledger):
         return False
+    if resume is None:
+        # Job 0AE: a worker that made no resume claim and wrote no outcome line ran the fresh vector when the
+        # host read its ledger as `fresh` (`reported` False): bound exactly as a not-attempted claim.
+        if ledger["outcome"] != "fresh" or ledger.get("reported") is not False:
+            return False
+        resume = {"outcome": "not-attempted"}
     if raw is None:
         return True
     try:

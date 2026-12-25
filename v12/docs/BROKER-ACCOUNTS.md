@@ -79,8 +79,9 @@ accounts, `account list` runs `status` for every account in the root, and
   token is refreshed at delivery, so its age and expiry are not shown. No
   CLI is launched and nothing is refreshed.
 - `refresh`: refreshes only accounts whose access token would not outlive the
-  broker's delivery threshold (`MIN_WORKER_VALIDITY_SECONDS` +
-  `MIN_REFRESH_MARGIN_SECONDS`), through `credential_broker.access_only` itself:
+  broker's delivery threshold, max(7200, `--provider-turn-seconds`) + 1800
+  (default: the 7200-second floor; a ceiling of 0 or less is refused with the
+  retry; `account refresh` uses the instance's), through `credential_broker.access_only` itself:
   same lock, in-flight marker and atomic 0600 write-back. Fresh accounts are not
   touched. Accounts needing login are skipped. Endpoints and client ids default
   to the values verified from the installed CLIs; override with
@@ -316,9 +317,31 @@ What the contract covers:
   refresh token is durable; a marker that survives its lock holder means a grant
   may have been spent, and every delivery refuses until a new login.
   `<source>.broker-relogin` records a definite `invalid_grant`.
-- **Refresh semantics.** Refresh only when the access token would not outlive
-  `MIN_WORKER_VALIDITY_SECONDS` (7200) + `MIN_REFRESH_MARGIN_SECONDS` (1800), or
-  a Codex `last_refresh` is near eight days old; store the rotated refresh token
+- **Refresh semantics.** Every credential delivery is handed the delivering
+  Run's provider-turn ceiling as a required parameter
+  (`user_credentials.RunCeiling`), read in one place, its Job owner's
+  `submission.boundary_seconds(jobs, run, "provider_turn")`: its
+  `--provider-turn-seconds`, else its control profile's, else the instance
+  default set by `pool set-provider-turn`, else this build's default. That holds
+  for the pooled delivery (`account_identities.Delivery`) and its admission
+  gate's in-use read, the bootstrap worker's direct provider, the integration
+  worker and `account refresh` (which refreshes for the ceiling a Run created now
+  takes). A delivery with no ceiling refuses before launch; there is no default.
+  Its minimum validity is max(`MIN_WORKER_VALIDITY_SECONDS` (7200), the ceiling)
+  (`user_credentials.delivery_validity_seconds`), and one formula,
+  `user_credentials.required_validity_seconds` (that +
+  `MIN_REFRESH_MARGIN_SECONDS`, 1800, via `credential_broker.required_seconds`),
+  decides both when to refresh and whether a refreshed token may be
+  delivered. Refresh only when the access token would not outlive the
+  threshold, or a Codex `last_refresh` is near eight days old. When even the
+  freshly refreshed token does not outlive it, the delivery is refused before
+  launch, naming the Run's ceiling and the token's lifetime, with its commands
+  as data: cancel the Run, create the Job that supersedes it, schedule that Job
+  with `--provider-turn-seconds` at most the longest ceiling the token outlives
+  by the same formula (`user_credentials.longest_turn`), and finish the old Job naming it (a replacement Run keeps the ceiling, and
+  `job schedule` starts only a Job with no Run); when no ceiling fits (the
+  token lives less than the floor plus the margin, 9000 seconds), cancel and
+  `account refresh`, never a smaller ceiling. Store the rotated refresh token
   before anything else in the answer is validated; deliver to workers only the
   access-only derivative (Claude without `refreshToken`; Codex with
   `refresh_token` empty). Nothing outside the broker holds a refresh token.

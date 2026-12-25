@@ -70,7 +70,7 @@ and `J`/`R` are a Job's display ID and a Run's UUID.
    required; there is no default) as shown in
    [INSTALL.md](INSTALL.md#register-the-project-and-create-the-first-run), and follow it
    with `baton-v12-stack job status J --instance I` and the TUI. The TUI's Job headline
-   carries the review verdict: READY FOR INTEGRATION (or
+   carries the review verdict: INTEGRATE (or
    `ALL PHASES COMPLETE · REVIEW ACCEPTED`) once review accepts the candidate. Then
    record the integration and archive the Job
    ([Finish and archive](docs/effective_baton/finish-and-archive.md)).

@@ -62,6 +62,7 @@ import sys
 import uuid
 
 from tools import cli_renames, command_errors
+from baton_v12.status_words import INTEGRATE
 from baton_v12.exits import attach, exit as _exit
 
 VERBS = ("finish", "archive", "restore", "decisions", "candidate", "end-host-run", "complete-run")
@@ -168,7 +169,23 @@ def _clock():
 
 
 def _human(answer):
-    """One line per Job (plus a note per skipped repository)."""
+    """One line per Job (plus a note per skipped repository), and (0AK) the steps that release waiting dependents."""
+    text = _headline(answer)
+    if answer.get("releases"):
+        # 0AK: a satisfied-elsewhere finish does not satisfy a prerequisite; the steps that release them are named.
+        waiting = answer["waiting_dependents"]
+        text += ("\nnote: " + ", ".join(waiting) + " still wait" + ("s" if len(waiting) == 1 else "") + " on " + answer["job"]
+                 + ": only an integration or `job mark-done` satisfies a prerequisite. Release " + ("it" if len(waiting) == 1 else "them")
+                 + " with: " + "; ".join(command_errors.named(one["command"], one.get("fill") or ()) for one in answer["releases"]))
+    if answer.get("dependents_unread"):
+        # Review r2 (EDGE): a release that could not be worked out is said, never silently left out.
+        listed = answer["dependents_exit"]
+        text += ("\nnote: the Jobs waiting on " + answer["job"] + " could not be read (" + answer["dependents_unread"] + "); list them "
+                 "with " + command_errors.named(listed["command"], listed.get("fill") or ()))
+    return text
+
+
+def _headline(answer):
     job, result = answer["job"], answer["result"]
     if result.startswith("already"):
         return job + ": " + result
@@ -555,7 +572,7 @@ def host_commits(selector, host_runs, clock):
 
 def run_state(selector, run_id, clock):
     """`(verdict or None, why)` for one scheduled Run: its accepted, importable candidate (the rule
-    status shows as READY FOR INTEGRATION). 07H: whether the Run is live, terminal or disposed of is
+    status shows as INTEGRATE). 07H: whether the Run is live, terminal or disposed of is
     `admission_drain.run_states`' answer (`job_command.run_states`), never read here."""
     from baton_v12.contracts import ContractRefusal
     from baton_v12.job_manager import JobStore, job_integration
@@ -654,7 +671,7 @@ def finish(pin, rest, *, authority, selector, clock=None):
         if unfinished:
             job_command.refuse_unfinished(pin, place, unfinished, "finished")
         if hidden:
-            return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
+            return _said(pin, dict(answer, request_id_generated=False, result="already finished and archived", archived=True), authority, selector, clock, args)
         answer.update(outcome="closed: " + str(work.get("outcome") or "closed"), result="already closed")
     else:
         from baton_v12.job_manager import job_archive
@@ -669,7 +686,7 @@ def finish(pin, rest, *, authority, selector, clock=None):
             answer.update(_close_integrated(pin, job, args, authority, selector, request, clock, integrated))
         elif outcome is not None:
             if hidden:
-                return _say(dict(answer, request_id_generated=False, result="already finished and archived", archived=True), as_json=args.json)
+                return _said(pin, dict(answer, request_id_generated=False, result="already finished and archived", archived=True), authority, selector, clock, args)
             # 08A (PushCoin D52): `job mark-done` finished it; this finish archives it, and says so. A rerun on the
             # archived Job answers "already finished and archived".
             answer.update(outcome=outcome, result="already finished; archived")
@@ -679,7 +696,123 @@ def finish(pin, rest, *, authority, selector, clock=None):
     answer["archived"] = True
     if "result" not in answer:
         answer["result"] = "finished"
+    return _said(pin, answer, authority, selector, clock, args)
+
+
+def _said(pin, answer, authority, selector, clock, args):
+    """0AK: print a finish's answer -- a first finish or its archived replay (review r1: a lost first reply) -- with
+    the Jobs that still wait on it and the steps that release them (`_waiting_dependents`)."""
+    try:
+        answer.update(_waiting_dependents(pin, answer["job"], authority, selector, clock))
+    except Exception as failure:                     # noqa: BLE001 -- the finish is done; the unread fact is said
+        from baton_v12.job_manager import job_words
+        answer["dependents_unread"] = type(failure).__name__ + ": " + str(failure)
+        answer["dependents_exit"] = job_words.word_exit("Dependents", ["job", "dependents", answer["job"], "--instance", selector["path"]],
+                                                        "lists the Jobs waiting on this one")
     return _say(answer, as_json=args.json)
+
+
+def _waiting_dependents(pin, job, authority, selector, clock):
+    """0AK (owner 2026-12-25): the Jobs that still wait on J after this finish, and the step that releases them.
+    A finish closing J satisfied-elsewhere (`--commit`, `--message`) leaves its dependents waiting: only an
+    integration receipt or `job mark-done` satisfies a prerequisite (`successful_done.receipt_of`). Each dependent is
+    asked through the one readiness read (`work_dependencies.evaluate`); nothing here decides what satisfies it.
+    Review r1: the steps are the command table's (`job_archive.STEPS`, rendered by `command_line.filled`) --
+    `job mark-done J --run R` for J's last stage Run; a Job with host Runs only cannot be marked DONE, so each waiting
+    dependent's edge removal (`job prerequisite remove D --edge E`) is named instead."""
+    from baton_v12 import command_line
+    from baton_v12.job_manager import JobStore, job_archive, work_dependencies
+    from tools import job_command
+    edges = [edge for edge in authority.dependents(pin.work_id)["edges"] if not edge.get("removal")]
+    if not edges:
+        return {}
+    with JobStore.open_readonly(selector["job_store"], authority_uuid=selector["authority_uuid"],
+                                incarnation="job-finish-reader", clock=clock) as jobs:
+        waiting = [edge for edge in edges
+                   if any(one["edge_id"] == edge["edge_id"] and one["done"] is None
+                          for one in work_dependencies.evaluate(jobs, authority, edge["work_id"])["prerequisites"])]
+    if not waiting:
+        return {}
+    shown = list(dict.fromkeys(authority.work_display_id(edge["work_id"]) or edge["work_id"] for edge in waiting))
+    # Review r2: the Job's SELECTED Run (`job_runs`), the one whose DONE satisfies its dependents -- never a superseded one.
+    selected = authority.job_runs(pin.work_id)["selected_job_id"]
+    if selected is not None and selected in job_command.runs_of(pin, selector, clock=clock)["stage"]:
+        steps = [("mark_done", dict(job=job, run=selected), "Release its dependents",
+                  "record Job " + job + " successfully DONE, which satisfies the prerequisite of " + ", ".join(shown))]
+    else:
+        steps = [("release_edge", dict(job=authority.work_display_id(edge["work_id"]) or edge["work_id"], edge=edge["edge_id"]),
+                  "Remove the prerequisite", "Job " + job + " has no Run `job mark-done` can mark DONE; this removes "
+                  + (authority.work_display_id(edge["work_id"]) or edge["work_id"]) + "'s wait on it") for edge in waiting]
+    from baton_v12.job_manager import job_words
+    return dict(waiting_dependents=shown, releases=[
+        job_words.word_exit(label, command_line.filled(job_archive.STEPS[name], instance=selector["path"], reason="<reason>", **operands), text)
+        for name, operands, label, text in steps])
+
+
+def after_integration(place, run, operation, clock, job=None):
+    """0A8 (Drift 00K): what a successful `job record-integration` of Run `run` does next -- THE finish of Job `job`
+    (the Job the router resolved; else the Run's owning Job): closed satisfying on that recorded integration, then
+    archived, under a request id derived (`_derived`) from the integration receipt's `operation`. A Job already closed
+    is only answered, never archived again (a replay after `job restore J` keeps it visible and names `job archive J`).
+    A Run still not terminal (`job_command._require_terminal_runs`) or any other refusal leaves the record standing and
+    names `job finish J` as the exact next step after the refusal's own exits. The answer is `{job, closed, archived,
+    result or reason, exits}`: `closed`/`archived` are read back from the stores (None when unreadable), never assumed."""
+    from tools import instance, item_selector, job_command
+    from baton_v12.exits import exits_of
+    place = instance.selector_path(place)
+    job = job or cli_renames._job_of_run(["--instance", place], run)
+    if job is None:
+        again = _exit("Finish", command_errors.installed_argv(["job", "finish", "<J>", "--instance", place]),
+                      "close the Job on its recorded integration and archive it", ["<J>"])
+        return dict(job=None, closed=False, archived=False, exits=[again],
+                    reason="the Job that owns Run " + run + " could not be resolved; name it")
+    again = _exit("Finish", command_errors.installed_argv(["job", "finish", job, "--instance", place]),
+                  "close the Job on its recorded integration and archive it")
+
+    def refused(error):
+        if not command_errors._expected(error):
+            raise error
+        return dict(reason=getattr(error, "message", None) or str(error), exits=exits_of(error) + [again])
+
+    def state(pin, selector):
+        """(closed, archived) as the stores hold them now."""
+        opened, _ = job_command._opened(["--instance", place])
+        with opened as authority:
+            closed = authority.project_work(pin.work_id)["status"] == "closed"
+        return closed, _archived(selector, pin.work_id, clock)
+
+    pin = selector = None
+    try:
+        opened, selector = job_command._opened(["--instance", place])
+        with opened as authority:
+            pin = item_selector.job(authority, job)
+        before = state(pin, selector)
+        if before[0]:
+            answer = dict(result="already finished and archived" if before[1] else "already closed", exits=[])
+        else:
+            with job_command._opened(["--instance", place])[0] as authority:
+                job_command._require_terminal_runs(pin, selector, "closed")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    finish(pin, ["--instance", place, "--request-id", _derived(str(operation), "record-integration"), "--json"],
+                           authority=authority, selector=selector, clock=clock)
+            answer = dict(json.loads(out.getvalue()), exits=[])
+    except Exception as error:
+        answer = refused(error)
+    if pin is None:
+        return dict(answer, job=job, closed=False, archived=False)
+    try:
+        closed, archived = state(pin, selector)
+    except Exception as error:  # review r2 #4: an unreadable state keeps the refusal and its `job finish J` exit
+        unread = refused(error)
+        return dict(answer, job=job, closed=None, archived=None, reason=answer.get("reason") or "closure state unreadable: " + unread["reason"],
+                    exits=answer["exits"] if "reason" in answer else unread["exits"])
+    if closed and not archived and "reason" not in answer:
+        # A closed Job left visible (`job restore J`): said and offered as a command, never archived again here.
+        answer["result"] = "already closed; not archived (restored)"
+        answer["exits"] = [_exit("Archive", command_errors.installed_argv(["job", "archive", job, "--instance", place]),
+                                 "hide the closed Job and its Runs again")]
+    return dict(answer, job=job, closed=closed, archived=archived)
 
 
 def _finish_open(pin, job, runs, unfinished, resumed, args, authority, selector, request, clock, answer):
@@ -973,13 +1106,13 @@ def decisions(pin, rest, *, authority, selector, clock=None):
                                  + cli_renames.spelled(["job", "finish", job]) + "` archives the Job")
             elif verdict is not None:
                 answer["owner_action"] = disposition_command.INTEGRATION_DUE
-                answer["due"] = ("Run " + run + " has accepted candidate " + verdict["head_object"] + " (status: READY FOR "
-                                 "INTEGRATION); write its diff with `" + cli_renames.spelled(["job", "candidate", job, "--diff", "<file>"])
+                answer["due"] = ("Run " + run + " has accepted candidate " + verdict["head_object"] + " (status: "
+                                 + INTEGRATE + "); write its diff with `" + cli_renames.spelled(["job", "candidate", job, "--diff", "<file>"])
                                  + "`, commit it on main (one commit for this Job; your own edits go in a separate commit), record it with `"
                                  + cli_renames.spelled(["job", "record-integration", job, "--candidate", verdict["head_object"],
                                                         "--commit", "<commit>", "--repository", "<repository>"])
-                                 + "` (add `--reference refs/heads/main` when main moved past the candidate's base), then `"
-                                 + cli_renames.spelled(["job", "finish", job]) + "` archives the Job")
+                                 + "` (add `--reference refs/heads/main` when main moved past the candidate's base), which closes "
+                                 "and archives the Job (0A8)")
     print(json.dumps(answer, indent=2, sort_keys=True))
     return 0
 
@@ -1082,7 +1215,7 @@ def _write_new(directory, name, data):
 def candidate(pin, rest, *, authority, selector, clock=None):
     """`job candidate J --diff FILE`: the accepted candidate's exact bytes (07A).
 
-    Read-only. The candidate is the one status shows READY FOR INTEGRATION
+    Read-only. The candidate is the one status shows INTEGRATE
     (`run_state`); its line repository is the one its retained checkpoint
     record names (`review_cycles.integration_checkpoint` / `line_of`), opened
     only as 06O opens it -- never a directory search -- and read only through
@@ -1151,7 +1284,7 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
     instance = ["--instance", selector["path"]]
     again = [cli_renames.COMMAND, "job", "candidate", job, *instance, "--diff", "FILE"]
     status = ("Wait", [cli_renames.COMMAND, "job", "status", job, *instance],
-              "shows READY FOR INTEGRATION once the review accepts a candidate; rerun this command then")
+              "shows " + INTEGRATE + " once the review accepts a candidate; rerun this command then")
     runs = job_command.runs_of(pin, selector, clock=clock)
     run = pin.selected_run or (runs["stage"][0] if len(runs["stage"]) == 1 else None)
     if run is None or run not in runs["stage"]:
@@ -1177,7 +1310,7 @@ def _candidate(pin, selector, args, directory, held_directory, clock):
                                  _replace_exits(job, run, instance))
     if verdict is None:
         raise _candidate_refusal("Job " + job + "'s Run " + run + " has no accepted candidate yet (" + why + "); wait until `"
-                                 + cli_renames.spelled(["job", "status", job]) + "` shows READY FOR INTEGRATION", [status])
+                                 + cli_renames.spelled(["job", "status", job]) + "` shows " + INTEGRATE, [status])
     head, base = verdict["head_object"], verdict["base_object"]
     with ControlStore.open_readonly(selector["control_store"], incarnation="job-candidate-reader", clock=clock) as control:
         try:

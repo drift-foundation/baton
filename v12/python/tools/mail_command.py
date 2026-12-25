@@ -10,7 +10,7 @@ or a new parked Job titled with the subject and labelled `mail` and `later`), pu
 names the registered teams and this team's sent messages; `show` prints one of them.
 
 `settle` (M3) records the owner's statement that a received message a Run did not handle needs no worker, so it
-no longer holds that Run before READY FOR INTEGRATION (`job_manager/mail_delivery.py`).
+no longer holds that Run before INTEGRATE (`job_manager/mail_delivery.py`).
 
 `receive` (M2) records every message waiting in this team's `new/` on its conversation Job, as the serving manager
 does between two sweeps (`tools/mail_intake.py`). Nothing here reads another team's mailbox beyond checking that its
@@ -30,7 +30,8 @@ VERBS = {
     "send": "Send one message to another team, recorded on its conversation Job.",
     "receive": "Record the messages waiting for this team on their conversation Jobs (the serving manager does it too).",
     "list": "List the registered teams and the messages this team sent.",
-    "show": "Print one message this team sent, with whether its publication is confirmed.",
+    "show": "Print one message this team sent, with whether its publication is confirmed; or, with --job J, the Job's whole "
+            "mail conversation.",
     "settle": "Settle a received message a Run did not handle, with your statement, so it no longer holds the Run.",
 }
 VERB = "mail send"
@@ -77,7 +78,9 @@ def parser():
             one.add_argument("--closes", action="store_true", help="this message closes the thread")
             command_errors.request_id(one, required=True)
         if verb == "show":
-            one.add_argument("message", metavar="MSG", help="the message id")
+            one.add_argument("message", metavar="MSG", nargs="?", help="the id of a message this team sent")
+            one.add_argument("--job", metavar="J", help="instead: the Job's whole mail conversation, thread by thread, with "
+                                                        "what is for us, what waits for the other team and what is closed")
         if verb == "settle":
             one.add_argument("message", metavar="MSG", help="the received message's id")
             one.add_argument("--job", required=True, metavar="J", help="the conversation Job holding the message")
@@ -197,6 +200,28 @@ def owner_notice(document, config):
         return ("taken over: the registry entry of team " + config["team"] + " names the instance " + entry["instance"]
                 + ", which ran `mail setup` for it")
     return None
+
+
+def mailbox_state(destination):
+    """092 M4: instance `destination`'s mailbox as the shared status read composes its `mail` member
+    (`work_views.mail_member`): None when mail is not set up; `{team, waiting_intake, bad, unconfirmed}` while this
+    instance owns its team's mail (`owner_notice`); else `{team?, unavailable}` saying why it was not read."""
+    from baton_v12 import mail
+    from tools import instance
+    team = {}
+    try:
+        config = configured(destination)
+        if config is None:
+            return None
+        team = {"team": config["team"]}
+        notice = owner_notice(instance.read(instance.layout(destination)["instance"]), config)
+        if notice is not None:
+            return dict(team, unavailable="mailbox not read here: " + notice)
+        return dict(team, waiting_intake=len(mail.entries(config["mailbox"], mail.NEW)),
+                    bad=len(mail.entries(config["mailbox"], mail.BAD)),
+                    unconfirmed=len(mail.entries(config["mailbox"], mail.OUTGOING)))
+    except (mail.MailRefusal, instance.InstanceRefusal, OSError, ValueError) as failure:
+        return dict(team, unavailable="mailbox unreadable: " + str(failure))
 
 
 def owning_instance(document):
@@ -834,6 +859,12 @@ def cmd_show(args, stream, clock):
     from tools import instance
     selector = args.instance or instance.own_selector()
     document = instance.read(instance.selector_path(selector))
+    if (args.message is None) == (args.job is None):
+        raise _refusal("show names one message (MSG) or one Job (--job J), not " + ("both" if args.job else "neither") + ".",
+                       _step("list", ["mail", "list", "--instance", _shown(selector)], "list the messages sent"),
+                       _step("job", ["mail", "show", "--instance", _shown(selector), "--job", "<job>"], "show a Job's conversation"))
+    if args.job is not None:
+        return _show_job(args, selector, stream)
     config = _configured(selector, document)
     if not mail.is_uuid(args.message):
         raise _refusal(repr(args.message) + " is not a message id (a lowercase UUIDv4); list them.",
@@ -845,6 +876,24 @@ def cmd_show(args, stream, clock):
     return command_errors.say({"message_id": args.message, "state": mail.SENDER_STATE[directory],
                                "file": os.path.join(config["mailbox"], directory, mail.message_file(args.message)),
                                "envelope": mail.parse_envelope(payload, _team_name)}, stream=stream, ensure_ascii=False)
+
+
+def _show_job(args, selector, stream):
+    """092 M4: `mail show --job J`: the Job's whole mail conversation (`mail.threads` over its discussion, the
+    Authority's own read-only reader), each message whole with its record. A read: nothing is changed."""
+    from baton_v12 import mail
+    from baton_v12.authority import Refusal
+    from tools import instance, job_command
+    opened, _ = job_command._opened(["--instance", instance.selector_path(selector)])
+    with opened as authority:
+        try:
+            work_id = authority.resolve_work(args.job)
+        except Refusal as failure:
+            raise _refusal(str(failure) + ".", _step("job", ["mail", "show", "--instance", _shown(selector), "--job", "<job>"],
+                                                     "name the conversation Job")) from None
+        held = mail.threads(authority.work_discussion(work_id), owed=mail.owes(authority.project_work(work_id)))
+        shown = authority.work_display_id(work_id) or work_id
+    return command_errors.say({"job": shown, "work_id": work_id, "threads": held}, stream=stream, ensure_ascii=False)
 
 
 # -- settle (092 M3) ------------------------------------------------------------------------------------------
@@ -862,7 +911,7 @@ def cmd_settle(args, stream, clock):
     """`mail settle MSG --job J --reason TEXT` (plan 3.3): the owner's statement that a received message needs no
     worker, recorded as a post in the message's own `mail-<thread>` thread (`mail.settle_text`) and as that one
     message's settlement in the Job store for every Run of the Job (`mail_delivery.settle`), where the hold before
-    READY FOR INTEGRATION reads it (`mail_delivery.unhandled`). Nothing else is published or settled. One request id,
+    INTEGRATE reads it (`mail_delivery.unhandled`). Nothing else is published or settled. One request id,
     one complete request; a rerun replays."""
     from uuid import UUID
     from baton_v12 import command_line, mail

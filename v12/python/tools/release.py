@@ -564,7 +564,13 @@ def _worker_images(clone, commit, work, log, *, run=_run, images=True):
             for one in sorted(state.glob("*.log")) if state.is_dir() else ():
                 with open(log, "a") as writing:
                     writing.write(one.read_text(errors="replace"))
-    return context, {"schema": worker_image_install.SCHEMA, "context_sha256": identity, "providers": providers}
+    # 0AD: and the context's own file pins, so the installed runtime judges what each worker image carries
+    # (`installed_worker.runtime_pins`, `pool check`) without the context the release unpacked beside it.
+    from tools import installed_worker
+    return context, {"schema": worker_image_install.SCHEMA, "context_sha256": identity, "providers": providers,
+                     "context_files": manifest["files"],
+                     "context_layouts": {provider: installed_worker.layout(context, provider)
+                                         for provider in manifest["providers"]}}
 
 
 def _identity(command, run=_run):
@@ -1235,8 +1241,8 @@ def _by_hand(place, unpack, distro, context, build, rows, spoken_old, spoken_new
     return " ".join("(" + str(n) + ") " + line for n, line in enumerate(lines, 1))
 
 
-def _worker_plan(document, place, target, distro, coming, recorded, *, base, stream, run, retry, spoken):
-    """04X: the `--worker-images` plan this deploy passes, or None when no worker's adapter changes.
+def _worker_plan(document, place, target, distro, coming, recorded, *, base, stream, run, retry, spoken, read_image=None):
+    """04X: the `--worker-images` plan this deploy passes, or None when no worker's adapter or worker code changes.
 
     Before anything stops, the target build's own `provider_policy` (the one its
     worker-context installs into images) is asked, by the same probe that
@@ -1244,7 +1250,9 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     realizes for each installed provider worker's stored selection. When any
     differs from the stored one, the target runtime builds its release's worker
     images (`pool install-images`) and every provider worker moves from its
-    current pin to them at its same CLI build. A resumed upgrade passes the
+    current pin to them at its same CLI build. 0AD: so does a worker whose
+    image's Baton files are not the target's worker-context (a stale image,
+    `installed_worker.stale`, read by `read_image`). A resumed upgrade passes the
     selection its intent recorded, unchanged.
     """
     from tools import adapter_policy_upgrade as policy, pool
@@ -1314,11 +1322,31 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
         answers[operand] = done.stdout.strip()
         return answers[operand]
     changed = policy.changed_adapters(deployment, realize)
-    if not changed:
-        print("adapters unchanged for every worker under " + target["label"], file=stream)
+    # 0AD (field defect 2026-12-24): AND WHAT EACH IMAGE CARRIES. A release changed worker code its images COPY with
+    # every adapter unchanged, and the instances kept the previous release's images under the new host. Each worker image's Baton
+    # files are judged against the target's worker-context (`installed_worker.stale`: release and team images
+    # alike, by their files); a stale one is replaced exactly as a changed adapter is.
+    from tools import installed_worker, worker_image_upgrade
+    try:
+        stale = installed_worker.stale(deployment, context, read=read_image)
+    except installed_worker.Unreadable as failure:
+        raise ReleaseRefusal(
+            "a worker image cannot be read to compare its worker code with " + target["label"] + "'s ("
+            + str(failure)[:300] + "); nothing was stopped. Restore that image, or switch its worker to a current "
+            "one (pool upgrade-image), then " + retry) from failure
+    moved = changed + [row["worker_id"] for row in stale if row["worker_id"] not in changed]
+    if not moved:
+        print("adapters unchanged for every worker under " + target["label"]
+              + "; every worker image carries its worker code", file=stream)
         return None
-    print("adapters change under " + target["label"] + " for " + ", ".join(changed)
-          + "; building its worker images", file=stream)
+    if changed:
+        print("adapters change under " + target["label"] + " for " + ", ".join(changed), file=stream)
+    if stale:
+        print("stale worker images under " + target["label"] + ": " + worker_image_upgrade.stale_named(stale),
+              file=stream)
+    print("building " + target["label"] + "'s worker images for " + ", ".join(moved) + "; every provider worker ("
+          + ", ".join(w["worker_id"] for w in workers) + ") moves to them, a worker on a team image too (rebuild "
+          "that image on the new reference and switch back with pool upgrade-image)", file=stream)
     identity = worker_image_context.digest(context / "CONTEXT.json")
     state = state / identity[:16]
     install = [str(Path(distro) / COMMAND), "pool", worker_image_install.VERB, "--request-id", "<new-uuid>",
@@ -1336,14 +1364,13 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
         selected = policy.plan(deployment, record, context)
     except (worker_image_install.InstallRefusal, policy.UpgradeRefusal) as failure:
         raise ReleaseRefusal(
-            "building " + target["label"] + "'s worker images for " + ", ".join(changed) + " failed (" + str(failure)
+            "building " + target["label"] + "'s worker images for " + ", ".join(moved) + " failed (" + str(failure)
             + "); nothing was stopped. Its build logs are " + str(state) + "/<provider>.log. Retry with "
             + retry + ", or upgrade by hand: " + by_hand([shown], rows(
                 lambda provider: "<" + provider + " digest in " + str(state / worker_image_install.RECORD) + ">")))
     # BEFORE ANY STOP, the same per-image qualification `prepare` makes after
     # it: a missing (pruned) image, another installed tree, another CLI build
     # or another in-image adapter refuses here, with the stack still serving.
-    from tools import installed_worker
     try:
         policy.qualify_plan(deployment, selected, {w["worker_id"]: realize(policy.probe_operand(w)) for w in workers})
     except (policy.UpgradeRefusal, pool.PoolRefusal, installed_worker.Unreadable, OSError, ValueError) as failure:
@@ -1359,8 +1386,9 @@ def _worker_plan(document, place, target, distro, coming, recorded, *, base, str
     return plan_place
 
 
-def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
-    """Replace one instance's runtime with a release or staged build."""
+def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None, read_image=None):
+    """Replace one instance's runtime with a release or staged build. `read_image` reads one worker image's Baton
+    files (`installed_worker.installed` from the engine by default)."""
     # 061 round 7 (owner 2026-12-17): EVERY COMMAND BELOW IS THE RECIPE'S FIXED FORM, its words left to fill in.
     # Nothing the operator typed is put back into one, so there is no retry to get wrong.
     place = Path(select_instance(chosen_instance, environ, verb="deploy").place)
@@ -1465,7 +1493,7 @@ def deploy(chosen_instance, chosen, *, base, stream, run=_run, environ=None):
         # 04X: BEFORE ANYTHING STOPS, a changed worker adapter selects the
         # release's own worker images, passed to upgrade-runtime as its plan.
         plan = _worker_plan(document, place, target, distro, coming, recorded, base=base, stream=stream, run=run,
-                            retry=retry, spoken=spoken)
+                            retry=retry, spoken=spoken, read_image=read_image)
         images = ["--worker-images", str(plan)] if plan is not None else []
         steps = ((() if resuming else (("stop", spoken(document["identity"], [old_command, "stop", *common])),))
                  + (("upgrade-runtime", spoken(coming, [str(distro / COMMAND), "upgrade-runtime", *common,

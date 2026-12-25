@@ -117,6 +117,79 @@ def backlog(document):
                  or (work.get('status') == 'open' and work.get('work_id') not in with_runs))]
 
 
+def mail_of(work):
+    """092 M4: a Job's published mail `{total, new, waiting}` (`mail.summary`), or None when it has none."""
+    held = work.get('mail') if isinstance(work, dict) else None
+    return held if isinstance(held, dict) and isinstance(held.get('total'), int) and held['total'] > 0 else None
+
+
+def mail_cell(held):
+    """092 M4 (owner 2026-12-23): THE MAIL cell of a Job, `total/new` (e.g. 3/1); blank without mail."""
+    return '%d/%d' % (held['total'], held.get('new') or 0) if held else ''
+
+
+def mail_words(held):
+    """092 M4: a Job's mail in words: "3 messages, 1 new for us, 1 waiting for the other team"."""
+    total, new, waiting = held['total'], held.get('new') or 0, held.get('waiting') or 0
+    return ('%d message%s' % (total, '' if total == 1 else 's') + (', %d new for us' % new if new else '')
+            + (', %d waiting for the other team' % waiting if waiting else ''))
+
+
+def for_us(document):
+    """092 M4: the Jobs (work ids) with new mail for us -- incoming messages no outgoing one answers yet."""
+    return {work.get('work_id') for work in document.get('works') or () if (mail_of(work) or {}).get('new')}
+
+
+def works_by_id(document):
+    """THE lookup of a status document's Jobs by Work id: {work_id: Job}."""
+    return {work.get('work_id'): work for work in (document or {}).get('works') or () if isinstance(work, dict)}
+
+
+def mail_member(document, mailbox=None):
+    """092 M4: THE instance `mail` member of a status document, composed once by the shared status read
+    (`reading.read_status`) before any filter: `{team, waiting_intake, bad, unconfirmed, for_us, jobs, waiting,
+    held_unhandled}` -- `for_us` the new messages, `jobs` the Jobs holding them, `waiting` ours no other team has
+    answered yet, `held_unhandled` the Runs held before READY by mail they never handled, beside this instance's
+    `mailbox` (`tools/mail_command.mailbox_state`: None when mail is not set up, else its `team` and entry counts).
+    When either cannot be read -- the mailbox (`unavailable` in it) or the Jobs (no Job snapshot) -- the member is
+    `{team?, unavailable}` with the reason and NO count: nothing is shown that was not read. None when there is no
+    mailbox, no Job has mail and no Run is held."""
+    held = sum(1 for run in document.get('jobs') or () if isinstance(run, dict) and (run.get('mail') or {}).get('unhandled'))
+    team = {'team': mailbox['team']} if mailbox and mailbox.get('team') else {}
+    if mailbox and mailbox.get('unavailable'):
+        return dict(team, unavailable=mailbox['unavailable'])
+    if (document.get('work_read') or {}).get('state') != 'available':
+        return dict(team, unavailable='Job mail unknown: ' + availability(document)) if mailbox or held else None
+    rows = [mail_of(work) for work in document.get('works') or ()]
+    rows = [one for one in rows if one]
+    if not rows and not held and not mailbox:
+        return None
+    return dict(mailbox or {}, for_us=sum(one.get('new') or 0 for one in rows), jobs=sum(1 for one in rows if one.get('new')),
+                waiting=sum(one.get('waiting') or 0 for one in rows), held_unhandled=held)
+
+
+def mail_unknown(document):
+    """092 M4: why a status document cannot say which Jobs have new mail for us -- its instance `mail` member says
+    `unavailable`, or it has no Job snapshot -- or None. An empty "for us" list then says this, never "no new mail"."""
+    member = document.get('mail')
+    if isinstance(member, dict) and member.get('unavailable'):
+        return str(member['unavailable'])
+    if (document.get('work_read') or {}).get('state') != 'available':
+        return availability(document)
+    return None
+
+
+def select_for_us(document):
+    """092 M4: `status --for-us`: only the Jobs with new mail for us (`for_us`), with their Runs, whatever else is chosen."""
+    from .job_archive import run_work
+    wanted = for_us(document)
+    result = dict(document, mail_filter='for-us', jobs=[job for job in document.get('jobs') or [] if run_work(job) in wanted])
+    for member in ('works', 'job_rows'):
+        if member in document:
+            result[member] = [row for row in document[member] if isinstance(row, dict) and row.get('work_id') in wanted]
+    return result
+
+
 def availability(document):
     envelope = document.get('work_read') or {}
     if envelope.get('state') != 'available':
@@ -160,6 +233,8 @@ def view(document, work):
                'Status: ' + str(work.get('status')), 'Phase: ' + str(work.get('phase')),
                'Association: ' + str(work.get('project_binding')), 'Nomination: ' + str(work.get('nomination')),
                'Run: ' + str(work.get('job_id') or 'none'), 'Gate: ' + str(work.get('gate'))]
+    if mail_of(work):
+        details.append('Mail: ' + mail_words(mail_of(work)))
     if elsewhere:
         details += ["Outcome: satisfied-elsewhere", "Delivery evidence: " + str(work.get("delivery_evidence")),
                     "Rationale: " + str(work.get("rationale"))]

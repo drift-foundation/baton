@@ -23,8 +23,51 @@ def rereviewing(custody, candidate):
 
 
 def recovering(custody, candidate):
-    """An adopting candidate that is not a re-review: review adoption of a verification-failed producer."""
+    """An adopting candidate that is not a re-review: review adoption of a verification-failed producer, or the
+    owner's hand-in of a writer that never published (`handing_in`)."""
     return adopting(candidate) and not rereviewing(custody, candidate)
+
+
+def handing_in(custody, candidate):
+    """0A7 (Drift 00J, owner 2026-12-24): an adopting candidate whose producer NEVER PUBLISHED and was never released
+    -- a writer that timed out: its provider failure sealed `unable` (or it sealed nothing) and its writer is either
+    still the `writing` line's active one or was revoked by the one never-released-writer freeze
+    (`review_cycles.freeze_unreleased_recovered_checkpoint`, its committed RECOVER_WRITER_KIND act). A completed
+    producer is a re-review (`rereviewing`); a released verification-failed one is recovered through its release
+    (`recover_failed_input`), never here. The owner's review Start publishes the freeze at the candidate head and
+    binds the owner verification as the review's input. Durable facts only, so a replayed Start answers the same
+    before, during and after the freeze."""
+    from ..worker_manager import attempts, review_cycles
+    if type(candidate) is not dict or type(candidate.get('attempt_id')) is not str or not candidate['attempt_id']:
+        return False
+    if not recovering(custody, candidate) or attempts.attempt_runtime_of(custody, candidate['attempt_id']) is None:
+        return False
+    writer = review_cycles.writer_for_attempt(custody, attempt_id=candidate['attempt_id'],
+                                              generation=attempts.assignment_of(custody, candidate['attempt_id'])['generation'])
+    if writer is None:
+        return False
+    if writer['state'] == 'active':
+        return review_cycles.line_of(custody, writer['line_id'])['state'] == 'writing'
+    return custody.operation_record(review_cycles.RECOVER_WRITER_KIND + ':' + writer['writer_id']) is not None
+
+
+def handed_in(custody, candidate):
+    """The custody a hand-in's adoption binds (`owner_phase_start.admit`, `review_response.files_for`): the line's
+    current checkpoint, frozen by CANDIDATE's never-released writer under its recovery fence at the exact base and
+    head, or a refusal."""
+    from ..worker_manager import attempts, review_cycles
+    writer = review_cycles.writer_for_attempt(custody, attempt_id=candidate['attempt_id'],
+                                              generation=attempts.assignment_of(custody, candidate['attempt_id'])['generation'])
+    current = None if writer is None else review_cycles.line_of(custody, writer['line_id'])['current_checkpoint_id']
+    checkpoint = None if current is None else review_cycles.checkpoint_of(custody, current)
+    if (checkpoint is None or checkpoint['writer_id'] != writer['writer_id'] or checkpoint['state'] != 'frozen'
+            or (checkpoint['fence'] or {}).get('intent', {}).get('kind') != review_cycles.RECOVERY_FENCE_KIND
+            or any(checkpoint['evidence'][key] != candidate[key] for key in ('base', 'head'))):
+        refuse('the hand-in has no frozen checkpoint of its producer at the selected candidate')
+    return dict(kind='hand-in', line_id=checkpoint['line_id'], checkpoint_id=checkpoint['checkpoint_id'],
+                producer=dict(writer_id=writer['writer_id'], runtime_attempt_id=writer['runtime_attempt_id'],
+                              generation=writer['assignment_generation'], based_checkpoint_id=writer['based_checkpoint_id']),
+                evidence=checkpoint['evidence'])
 
 
 def verification(candidate, materials, *, actor):

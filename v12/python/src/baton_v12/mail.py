@@ -375,10 +375,20 @@ def reserved(thread):
         return False
 
 
-def turn(rows):
+def owes(work):
+    """092 M4: whether a Job (its projected Work record) owes its mail, `turn`'s `owed`: every Job but a closed one,
+    whose thread continues on a new Job holding a copy of its history."""
+    return not (isinstance(work, dict) and work.get("status") == "closed")
+
+
+def turn(rows, owed=True):
     """THE TURN STATE of one thread (plan 2.3), derived on read from its records in publication order:
     `for_us` the incoming messages no later outgoing record answers, `waiting` the outgoing ones no incoming record
-    answers, `closed` when the last record closes the thread, `reopened_by` the message after the last closing one."""
+    answers, `closed` when the last record closes the thread, `reopened_by` the message after the last closing one.
+    092 M4, THE ONE OUTSTANDING POLICY: on a Job that does not owe its mail (`owed` False: a closed Job, whose thread
+    continues on a new Job holding a copy of its history) nothing is for us or waiting; every view reads it here."""
+    if not owed:
+        return dict(turn(rows), for_us=[], waiting=[])
     side = {row["message_id"]: row["dir"] for row in rows}
     answered = {one for row in rows for one in row["in_reply_to"] if side.get(one, row["dir"]) != row["dir"]}
     shut = [number for number, row in enumerate(rows) if row["closes"]]
@@ -411,6 +421,43 @@ def records(discussion):
         if one is not None:
             held.setdefault(post["thread"], []).append(one)
     return held
+
+
+def counts(discussion, owed=True):
+    """092 M4 (owner 2026-12-23): THE COUNT of one Work's conversation, over its discussion (`records`; a post's
+    line 1 is enough): `total` every mail post of its `mail-*` threads, in and out; `new` the incoming messages no
+    later outgoing one answers ("for us", `turn`) and `waiting` the outgoing ones no incoming one answers, as message
+    ids in publication order. The Jobs list's MAIL column, the TUI's Messages tab and `status` all read this; `owed`
+    as `turn` says (False for a closed Job)."""
+    threads = records(discussion if isinstance(discussion, dict) else {"posts": []}).values()
+    turns = [turn(rows, owed) for rows in threads]
+    return dict(total=sum(len(rows) for rows in threads), new=[one for held in turns for one in held["for_us"]],
+                waiting=[one for held in turns for one in held["waiting"]])
+
+
+def summary(discussion, owed=True):
+    """092 M4: a Work's published mail member `{total, new, waiting}` (numbers, `counts`), or None without mail."""
+    held = counts(discussion, owed)
+    return dict(total=held["total"], new=len(held["new"]), waiting=len(held["waiting"])) if held["total"] else None
+
+
+def threads(discussion, parts_of=None, owed=True):
+    """092 M4: THE CONVERSATION of one Work's discussion, thread by thread in first-post order: `{thread_id, team,
+    closed, reopened_by, for_us, waiting, messages: [{record, header, body}]}` (`turn`, `post_parts`). `mail show
+    --job` prints it and the TUI's Messages tab tags each message from it. `parts_of(post)` reads one post's parts
+    (default `post_parts`; a caller that already split its posts passes its own); `owed` as `turn` says."""
+    held = {}
+    for post in (discussion or {}).get("posts") or () if isinstance(discussion, dict) else ():
+        parts = parts_of(post) if parts_of is not None else post_parts(post.get("thread"), post.get("body"))
+        if parts is not None:
+            held.setdefault(post["thread"], []).append(parts)
+    result = []
+    for name, rows in held.items():
+        state = turn([one[0] for one in rows], owed)
+        result.append(dict(thread_id=name[len(THREAD_PREFIX):], team=rows[-1][0]["team"], closed=state["closed"],
+                           reopened_by=state["reopened_by"], for_us=state["for_us"], waiting=state["waiting"],
+                           messages=[dict(record=record, header=header, body=body) for record, header, body in rows]))
+    return result
 
 
 # -- the registry and the instance configuration ------------------------------------------------------------------

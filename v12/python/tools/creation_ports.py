@@ -1265,6 +1265,45 @@ class ProjectAdmission:
             raise ContractRefusal("refused", "precondition", "nomination commit is unavailable or is not a commit in registered project source")
         return dict(project_uuid=self.project_uuid, source=self.source, revision=commit)
 
+    def ready_source(self, store, binding, work_id):
+        """0AK (owner 2026-12-25): `job schedule J --source-base ready` -- the project's CURRENT declared base, taken
+        once Work WORK_ID's prerequisites are met: the readiness read every gate uses (`work_dependencies.evaluate`),
+        the declared base `instance repository update` declares (`source_binding`) and the commit check every
+        nomination passes (`nomination_source`). Anything short of that is a `creation.SourceBaseHeld` naming its fix."""
+        from baton_v12.job_manager import work_dependencies
+        from baton_v12.job_manager.creation import SourceBaseHeld
+        from tools import command_errors, instance
+        selector = str(instance.layout(self.instance_id)["instance"])
+        shown = self.authority.work_display_id(work_id) or work_id
+        ready = work_dependencies.evaluate(store, self.authority, work_id)
+        if not ready["ready"]:
+            raise SourceBaseHeld(
+                "Job " + shown + " waits on its prerequisites (" + ready["reason"] + "); its first Run takes the "
+                "project's declared base when they are met", [exits.exit(
+                    "See its prerequisites", command_errors.installed_argv(["job", "prerequisites", shown, "--instance", selector]),
+                    "lists each prerequisite and whether it is met")])
+        update = ["instance", "repository", "update", "--instance", selector]
+        try:
+            revision = binding.source_binding(self.project_uuid, self.source)["revision"]
+        except BindingRefusal as exc:
+            raise SourceBaseHeld(
+                "Job " + shown + "'s prerequisites are met but this instance declares no base to take (" + str(exc) + ")",
+                [exits.exit("Declare a base", command_errors.installed_argv(update),
+                            "fetches the project's HEAD and makes it the declared base the Run takes")]) from exc
+        try:
+            return self.nomination_source(revision)
+        except ContractRefusal as exc:
+            # Review r1 (EDGE): never the same commit again -- the recorded source lacks it, so `--commit` with it
+            # refuses; declare one the source holds (its HEAD, or a named commit) instead.
+            named = update[:3] + ["--commit", "<commit>"] + update[3:]
+            raise SourceBaseHeld(
+                "Job " + shown + "'s prerequisites are met but the declared base " + revision + " cannot be taken ("
+                + str(exc) + "); declare a base the project source holds",
+                [exits.exit("Declare its HEAD", command_errors.installed_argv(update),
+                            "fetches the project's HEAD and makes it the declared base the Run takes"),
+                 exits.exit("Declare a commit", command_errors.installed_argv(named),
+                            "fetches that commit and makes it the declared base", ["<commit>"])]) from exc
+
     def validate_capture(self, capture):
         if capture.get("authority_uuid") != self.authority.authority_uuid:
             raise ContractRefusal("refused", "precondition", "start-work requires a Job captured in this instance's Authority")

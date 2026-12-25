@@ -263,5 +263,127 @@ class AnythingElseDoesNot(Fixture):
         self.assertIn("QUALIFIED impl-codex", stream.getvalue())
 
 
+class AStaleImageIsNamedByItsFiles(Fixture):
+    """0AD (field defect 2026-12-24): a release changed worker code its images COPY with every adapter unchanged, and
+    the upgrade kept the previous release's images. `stale` is the one judgement of what an image carries against a release's
+    worker code -- a v12 tree, a worker-context directory or the pins a runtime carries -- by `compare`, for a
+    release image and a team image alike. The images are the scripted engine's (no Docker)."""
+
+    TEAM = "sha256:" + "7" * 64
+
+    def read(self, image):
+        self.read_images.append(image)
+        return installed_worker.installed(str(self.docker), image)
+
+    def setUp(self):
+        super().setUp()
+        self.read_images = []
+
+    def stale(self, source=V12):
+        (self.engine / "images.json").write_text(json.dumps(self.images))
+        return installed_worker.stale(self.deployment, source, read=self.read)
+
+    def pins(self):
+        """The `context_files` a runtime's worker-images record carries (CONTEXT.json's: path -> hex digest)."""
+        import hashlib
+        files = {path.relative_to(V12).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                 for root in installed_worker.SOURCES for path in sorted((V12 / root).rglob("*"))
+                 if path.is_file() and "__pycache__" not in path.parts}
+        distro = self.root / "distro"
+        distro.mkdir()
+        from tools import worker_image_install
+        (distro / worker_image_install.RECORD).write_text(json.dumps(
+            {"schema": worker_image_install.SCHEMA, "context_sha256": "a" * 64, "providers": {},
+             "context_files": files, "context_layouts": {provider: installed_worker.layout(V12, provider)
+                                                         for provider in ("claude", "codex")}}))
+        return installed_worker.runtime_pins(distro)
+
+    def test_images_carrying_this_trees_worker_code_are_not_stale(self):
+        self.assertEqual(self.stale(), [])
+        self.assertEqual(self.stale(self.pins()), [])
+        # A runtime that carries no pins (before 0AD, a development build) has nothing to compare with.
+        self.assertIsNone(installed_worker.runtime_pins(self.root / "no-runtime"))
+
+    def test_one_older_worker_file_makes_the_image_stale_and_names_it(self):
+        with open(self.tree(REVIEW) / "claude_agent.py", "ab") as older:
+            older.write(b"# the previous release\n")
+        expected = [{"worker_id": "review-claude", "provider": "claude", "image": REVIEW,
+                     "problems": ["claude_agent.py differs from worker/claude_agent.py"]}]
+        self.assertEqual(self.stale(), expected)
+        self.assertEqual(self.stale(self.pins()), expected)
+
+    def test_a_worker_file_the_image_lacks_makes_it_stale(self):
+        # Review r1 item 2: an image missing a file its recipe installs (here the worker inbox) is stale, judged
+        # by the recipe's COPY lines (`layout`) against a tree and a runtime's pins alike.
+        os.unlink(self.tree(REVIEW) / "worker_inbox.py")
+        expected = [{"worker_id": "review-claude", "provider": "claude", "image": REVIEW, "problems": [
+            "worker_inbox.py is not installed at /opt/baton (the source has worker/worker_inbox.py)"]}]
+        self.assertEqual(self.stale(), expected)
+        self.assertEqual(self.stale(self.pins()), expected)
+        self.assertEqual(installed_worker.layout(V12, "claude")["provider_policy/__init__.py"],
+                         "python/src/baton_v12/provider_policy/__init__.py")
+        self.assertIn("codex_entry.py", installed_worker.layout(V12, "codex"))
+        self.assertNotIn("codex_entry.py", installed_worker.layout(V12, "claude"))
+
+    def test_an_unreadable_image_does_not_hide_the_others_when_asked_to_keep_going(self):
+        del self.images[IMPL]
+        with open(self.tree(REVIEW) / "claude_agent.py", "ab") as older:
+            older.write(b"# the previous release\n")
+        unreadable = []
+        (self.engine / "images.json").write_text(json.dumps(self.images))
+        found = installed_worker.stale(self.deployment, V12, read=self.read, unreadable=unreadable)
+        self.assertEqual([row["worker_id"] for row in found], ["review-claude"])
+        self.assertEqual([(one["worker_id"], one["image"]) for one in unreadable], [("impl-codex", IMPL)])
+        self.assertIn("No such image", unreadable[0]["reason"])
+
+    def test_a_file_copied_to_another_place_is_hashed_from_its_recipe_source(self):
+        # Review r2 (EDGE): a file the recipe copies to a subdirectory of another name is its recipe's source file,
+        # never "unmatched" because no SOURCES root holds that installed path.
+        source = self.root / "source"
+        (source / "worker").mkdir(parents=True)
+        for name in ("dogfood_entry.py", "claude_agent.py", "helper.py"):
+            (source / "worker" / name).write_bytes(b"this release's " + name.encode() + b"\n")
+        (source / "worker" / "Dockerfile.claude").write_text(
+            "COPY worker/dogfood_entry.py /opt/baton/dogfood_entry.py\nCOPY worker/claude_agent.py /opt/baton/\n"
+            "COPY worker/helper.py /opt/baton/lib/tools/helper.py\n")
+        files = {name: (source / "worker" / name).read_bytes() for name in ("dogfood_entry.py", "claude_agent.py")}
+        files["lib/tools/helper.py"] = b"the previous release's helper\n"
+        judged = installed_worker.compare(source, {"Config": {"Entrypoint": ["python3", "/opt/baton/dogfood_entry.py"]}},
+                                          files, "claude")
+        self.assertEqual(judged["problems"], ["lib/tools/helper.py differs from worker/helper.py"])
+        self.assertEqual(judged["unmatched"], [])
+
+    def test_a_team_image_is_judged_by_its_files_never_its_name(self):
+        # A team image is a toolchain layer on a release image, /opt/baton left alone: its Baton files are its
+        # base's. On an older base it is stale; rebuilt on the current base it is not. Its name plays no part.
+        team = self.root / "team"
+        shutil.copytree(self.tree(REVIEW), team)
+        self.images[self.TEAM] = {"tree": str(team), "entrypoint": self.images[REVIEW]["entrypoint"]}
+        worker = copy.deepcopy(self.deployment["workers"][1])
+        worker["worker_id"] = "team-claude"
+        worker["deployment"]["provider_contract"]["runtime_profile"].update(
+            image_digest=self.TEAM, image_reference="acme-claude:toolchain")
+        self.deployment["workers"].append(worker)
+        self.assertEqual(self.stale(), [])
+        with open(team / "worker_inbox.py", "ab") as older:
+            older.write(b"# the previous release\n")
+        self.assertEqual(self.stale(), [{"worker_id": "team-claude", "provider": "claude", "image": self.TEAM,
+                                         "problems": ["worker_inbox.py differs from worker/worker_inbox.py"]}])
+
+    def test_each_image_is_read_once_and_a_worker_without_a_provider_is_not_judged(self):
+        twin = copy.deepcopy(self.deployment["workers"][1])
+        twin["worker_id"] = "review-claude-2"
+        self.deployment["workers"] += [twin, {"worker_id": "verifier", "deployment": {"network": "n"}}]
+        self.assertEqual(self.stale(), [])
+        self.assertEqual(self.read_images, [IMPL, REVIEW])
+        self.assertEqual(installed_worker.stale({"workers": [{"worker_id": "verifier", "deployment": {}}]}, V12,
+                                                read=self.read), [])
+
+    def test_an_image_that_cannot_be_read_is_unreadable(self):
+        del self.images[REVIEW]
+        with self.assertRaises(installed_worker.Unreadable):
+            self.stale()
+
+
 if __name__ == "__main__":
     unittest.main()

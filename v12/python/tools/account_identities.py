@@ -66,6 +66,7 @@ import shlex
 from pathlib import Path
 
 from tools import command_errors
+from baton_v12 import exits as exit_data
 
 
 def _registry(place, cache):
@@ -283,11 +284,12 @@ def of_deployment(deployment, *, worker_id, selector=None, cache=None, pooled=Tr
     return dict(accounts=sorted(accounts), unresolved=unresolved, **({"logins": sorted(logins)} if logins else {}))
 
 
-def in_use(pairs, *, selector=None, key=(), holder=None):
+def in_use(pairs, *, ceiling, selector=None, key=(), holder=None):
     """Owner ruling 2026-12-24: the broker's answer for the first broker login of `pairs` (`of_deployment`'s) that a
     delivery into `holder` (the asking attempt's credential root, whose own lease never blocks it) could not take
     now -- a refresh is due and another holder's lease is live -- as `{said, holders, fix}`
-    (`fix` the `account add` of another login, `account_command.next_login`), or None when every login is free."""
+    (`fix` the `account add` of another login, `account_command.next_login`), or None when every login is free.
+    Job 0A9: asked for the delivering Run's `ceiling` (`user_credentials.RunCeiling`), exactly as its delivery is."""
     from tools import account_command, credential_broker, user_credentials
     for pair, one in sorted(pairs.items(), key=str):
         if one.get("format") not in credential_broker.BROKER_FORMATS or tuple(one["target"])[:1] != ("broker",):
@@ -297,7 +299,7 @@ def in_use(pairs, *, selector=None, key=(), holder=None):
                                                    named=f"{pair[0]}:{pair[1]}")
         holders = credential_broker.in_use(one["path"], format=one["format"], token_endpoint=one["token_endpoint"],
                                            client_id=one["client_id"], root=one["broker_root"], holder=holder, proved=proved,
-                                           min_validity_seconds=user_credentials.MIN_WORKER_VALIDITY_SECONDS)
+                                           min_validity_seconds=user_credentials.delivery_validity_seconds(ceiling))
         if holders:
             account = one["target"][1]
             name = account_command.next_login(account, credential_broker.root_of_source(one["path"]))
@@ -445,14 +447,22 @@ def gate(jobs, deployment, *, worker_id, role, pooled=False, bind_role=True):
     role, worker or accounts differ from the attempt's journalled selection
     (journalling the diagnostic and its remedy), and answers the selection."""
     from baton_v12.job_manager import account_pause, worker_lock
+    from tools import user_credentials
 
-    def admit(attempt_id, *, job_id=None, stage_id=None, failure_key=None, seen=None, holder=None):
+    def admit(attempt_id, *, job_id=None, stage_id=None, failure_key=None, seen=None, holder=None, ceiling=None):
         selector, pairs = worker_lock.selector_of(jobs), {}
         held = of_deployment(deployment, worker_id=worker_id, selector=selector, pooled=pooled, pairs=pairs)
         # Round 6: the binding of THIS read, pair by pair. The gate journals it with a selection it decides
         # now, and holds this pass to the one an earlier pass journalled.
         bound = {pair: one["target"] for pair, one in pairs.items()}
-        busy = in_use(pairs, selector=selector, key=("login-in-use", attempt_id), holder=holder)
+        # Job 0A9: asked for the Run's own provider-turn ceiling, the delivery's (`ceiling`) when it delivers, else
+        # the Run's as its Job owner reads it -- the Run named by the caller, else the attempt's journalled
+        # selection, else its pool reservation.
+        if ceiling is None:
+            run = job_id or (account_pause.admission_of(jobs, attempt_id) or account_pause._reserved(jobs, attempt_id)
+                             or {}).get("job_id")
+            ceiling = user_credentials.RunCeiling.of_run(jobs, run)
+        busy = in_use(pairs, ceiling=ceiling, selector=selector, key=("login-in-use", attempt_id), holder=holder)
         decided = account_pause.admit_unpooled(jobs, attempt_id=attempt_id, role=role, worker_id=worker_id,
                                                accounts=held["accounts"], unresolved=held["unresolved"], selector=selector,
                                                job_id=job_id, stage_id=stage_id, failure_key=failure_key, bind_role=bind_role,
@@ -464,6 +474,45 @@ def gate(jobs, deployment, *, worker_id, role, pooled=False, bind_role=True):
         return decided
 
     return admit
+
+
+def too_short_exits(jobs, run, short):
+    """Job 0A9 (review r2, D): THE RECOVERY of Run `run`, whose provider-turn ceiling no token the provider issues
+    outlives (`user_credentials.TooShortForTurn`). A Run keeps its ceiling (a replacement inherits it) and `job schedule`
+    starts only a Job with no Run, so: cancel exactly this Run, create the Job that supersedes it, schedule that Job
+    with a ceiling the token outlives, then finish this one naming it (`job_words.successor_exits`, D46). When no
+    ceiling fits (`user_credentials.longest_turn`: the token lives less than the floor plus the margin) only the cancel and `account refresh` (which
+    refreshes every registered login due for the ceiling a new Run takes) remain."""
+    from baton_v12.job_manager import account_pause, job_words, templates, worker_lock
+    from tools import user_credentials
+    selector = worker_lock.selector_of(jobs)
+    job = None if selector is None else account_pause.job_of_run(jobs, run)
+    if job is None:
+        return [exit_data.exit("cancel", None, "cancel this Run (" + (worker_lock.NO_SELECTOR if selector is None else
+                                "this store names no Job for it") + ")")]
+    cancel = job_words.word_exit("cancel", job_words.cancel_run(job, run, selector, reason="its provider-turn ceiling "
+                                 "outlives every token the provider issues"), "cancel this Run with this command")
+    if short.longest_turn is None:
+        shortest = user_credentials.required_validity_seconds(user_credentials.RunCeiling.fixed(0))
+        return [cancel, job_words.word_exit("refresh", ["account", "refresh", "--instance", selector, "--request-id",
+                                                        "<new-uuid>"],
+                                            "no provider-turn ceiling fits: the provider's freshly refreshed token lives "
+                                            + str(short.lifetime) + " seconds, less than the " + str(shortest) +
+                                            " seconds even the shortest ceiling needs (max(floor, ceiling) + margin); "
+                                            "refresh the instance's logins, then check that the provider issues longer "
+                                            "tokens")]
+    supersede, finish = job_words.successor_exits(job, selector)
+    schedule = job_words.word_exit("schedule", [*templates.schedule_words("<new-job>", selector),
+                                                "--provider-turn-seconds", str(short.longest_turn)],
+                                   "then schedule the new Job with a provider-turn ceiling its token outlives (at most "
+                                   + str(short.longest_turn) + " seconds); a replacement Run of this Job would keep "
+                                   "this ceiling")
+    return [cancel, supersede, schedule, finish]
+
+
+def too_short_refusal(jobs, run, short):
+    """The refusal of a delivery to Run `run` that no token outlives: what `short` says, and `too_short_exits`."""
+    return exit_data.refusal("refused", "precondition", str(short), too_short_exits(jobs, run, short))
 
 
 class _Bound:
@@ -492,8 +541,10 @@ class _Bound:
     falls back to this pass's read. P2: the hold journals its exits
     structured (`exits`), each command its own member."""
 
-    def __init__(self, inner, *, store, attempt_id, selection, bound, deployment, worker_id, role, pooled):
+    def __init__(self, inner, *, store, attempt_id, selection, bound, deployment, worker_id, role, pooled, ceiling):
         from baton_v12.job_manager import account_pause
+        # Job 0A9: the Run's provider-turn ceiling every read of this delivery must outlive (`RunCeiling`).
+        self._ceiling = ceiling
 
         self._inner, self._store, self._attempt_id, self._selection = inner, store, attempt_id, selection
         self._deployment, self._worker_id, self._role, self._pooled = deployment, worker_id, role, pooled
@@ -578,10 +629,13 @@ class _Bound:
         if isinstance(self._inner, user_credentials.UserCredentialSources):
             # The registry reader itself holds the source it is about to read to the journalled selection.
             try:
-                return self._inner.resolve(provider, reference, canonical=self._canonical, **given)
+                return self._inner.resolve(provider, reference, ceiling=self._ceiling, canonical=self._canonical, **given)
             except user_credentials.LoginInUse as busy:
                 # Owner ruling 2026-12-24: the broker refused to refresh a login another live holder uses: a wait.
                 raise self._in_use(busy) from None
+            except user_credentials.TooShortForTurn as short:
+                # Job 0A9: the Run's ceiling outlives any token the provider issues; its exits, as data.
+                raise too_short_refusal(self._store, self._selection.get("job_id"), short) from None
             except user_credentials.SelectionChanged as changed:
                 # The selection changed between the gate and this read. An ordinary hold, never an ending. (A pair
                 # the selection ITSELF binds as unresolved, and that still resolves to nothing, did not change: the
@@ -623,12 +677,14 @@ class Delivery:
             raise AttributeError(name)
         return getattr(self._inner, name)
 
-    def for_attempt(self, attempt_id, holder=None):
+    def for_attempt(self, attempt_id, holder=None, *, ceiling):
         """`holder`: the credential root this attempt delivers into (owner, 2026-12-24: its own surviving lease
-        never blocks its retry)."""
+        never blocks its retry). `ceiling` (Job 0A9, required): the Run's provider-turn ceiling
+        (`user_credentials.RunCeiling`) the gate's in-use read and every read of the delivery must outlive."""
         seen = {}
-        selection = self._gate(attempt_id, seen=seen, holder=holder)
-        return _Bound(self._inner, store=self._jobs, attempt_id=attempt_id, selection=selection, bound=seen["bound"], **self._given)
+        selection = self._gate(attempt_id, seen=seen, holder=holder, ceiling=ceiling)
+        return _Bound(self._inner, store=self._jobs, attempt_id=attempt_id, selection=selection, bound=seen["bound"],
+                      ceiling=ceiling, **self._given)
 
 
 def delivery(provider, jobs, deployment, *, worker_id, role, pooled):

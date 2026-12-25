@@ -245,11 +245,17 @@ class Authority:
         self = load(self)
         def read():
             from . import progress
+            from .. import mail
             latest = progress.latest_by_work(self._core)  # 05N: one read, latest only
+            # 092 M4: each Job's mail `{total, new, waiting}` (`mail.summary`), only on a Job that has mail.
+            posts = _mail_posts(self._core)
+            held = {work_id: mail.summary(dict(posts=rows), owed=mail.owes(self.project_work(work_id)))
+                    for work_id, rows in posts.items()}
             return dict(authority_uuid=self.authority_uuid, observed_at=self._core._now(), works=[
                 dict(self.project_work(work_id), capture=self.work_capture(work_id),
                      nomination=self.work_selection(work_id), prerequisites=self.prerequisites(work_id),
-                     run_selection=self._current_runs(work_id), progress=latest.get(work_id))
+                     run_selection=self._current_runs(work_id), progress=latest.get(work_id),
+                     **({'mail': held[work_id]} if held.get(work_id) else {}))
                 for work_id in self.works_with_labels()])
         return self._core._store.read_snapshot(read)
 
@@ -697,3 +703,21 @@ class Authority:
     def __exit__(self, kind, value, traceback):
         self.dispose()
         return False
+
+
+def _mail_posts(core):
+    """092 M4: {work_id: [{thread, body}, ...]} of every post in a `mail-*` thread, in publication order, for
+    `work_snapshot`'s per-Job `mail`. READ-ONLY, through `read_rows`, so a detached status snapshot answers it
+    (`read_snapshot` keeps line 1 of each post, the record `mail.counts` reads). A store an earlier producer wrote
+    has no such table and answers {}."""
+    from ..records import Records, read_rows
+    db = core._store._db
+    if isinstance(db, Records):
+        if 'work_discussion' not in db.tables:
+            return {}
+    elif core._store.get("SELECT name FROM sqlite_master WHERE type='table' AND name='work_discussion'") is None:
+        return {}
+    held = {}
+    for row in read_rows(db, 'work_discussion', columns=('work_id', 'thread', 'body'), glob=(('thread', 'mail-*'),), order=('seq',)):
+        held.setdefault(row['work_id'], []).append(dict(thread=row['thread'], body=row['body']))
+    return held

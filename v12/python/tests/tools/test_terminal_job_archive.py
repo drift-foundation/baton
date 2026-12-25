@@ -386,7 +386,7 @@ class RefusalCommandsParse(unittest.TestCase):
     MODULES = ('baton_v12.job_manager.job_archive', 'baton_v12.authority.job_archive')
     NAMED = MODULES + ('baton_v12.job_manager.host_phases',)
     SAMPLE = dict(job='0AB', run='20000000-0000-4000-8000-000000000009', attempt='30000000-0000-4000-8000-000000000001', outcome='cancelled',
-                  phase='review', instance='/missing/i.json')
+                  phase='review', instance='/missing/i.json', edge='40000000-0000-4000-8000-000000000002')
 
     def parses(self, command):
         import contextlib, shlex
@@ -884,6 +884,11 @@ def _keys(value):
     return []
 
 
+def command_errors_named(step):
+    from tools import command_errors
+    return command_errors.named(step["command"], step.get("fill") or ())
+
+
 class JobFinish(JobArchiveCase):
     """059 (owner ruling 2026-12-16): `job finish J`, `job archive J` and
     `job restore J` take only the Job ID; reruns answer "already ..." (exit 0)
@@ -946,6 +951,90 @@ class JobFinish(JobArchiveCase):
         self.assert_archived()
         again = self.finish()
         self.assertEqual(again["result"], "already finished and archived")
+
+    def dependent(self):
+        """0AK: Work A (captures[0]) requires the finished Job B (captures[1])."""
+        out = io.StringIO()
+        self.assertEqual(prerequisite_command.main(["prerequisite", "add", "--work", self.captures[0]["work_id"], "--requires",
+                                                    self.captures[1]["work_id"], "--request-id", str(uuid4()), "--instance", self.selector],
+                                                   stream=out), 0)
+        return json.loads(out.getvalue())
+
+    def released(self):
+        out = io.StringIO()
+        self.assertEqual(prerequisite_command.main(["prerequisites", "--work", self.captures[0]["work_id"], "--instance", self.selector], stream=out), 0)
+        return json.loads(out.getvalue())["ready"]
+
+    def run_release(self, step):
+        """Run a named release exactly as printed, its one template word filled."""
+        words = [self.display(1) + " delivered on main" if word == "<reason>" else word for word in step["command"][1:]]
+        code, out, err = self.stack(*words)
+        self.assertEqual(code, 0, err)
+
+    def test_0ak_a_satisfied_elsewhere_finish_names_mark_done_for_its_waiting_dependents(self):
+        """0AK (review r1 2/D): `job finish J --commit` does not satisfy J's dependents; its output names the
+        command-table `job mark-done J --run R` (with a request id), which runs as printed and releases them."""
+        from unittest import mock
+        from tools import instance, job_finish
+        self.grant()
+        self.dependent()
+        self.start()
+        with mock.patch.object(instance, "own_selector", return_value=self.selector):
+            self.assertEqual(self.stack("job", "cancel", self.display(1), "--reason", "fix landed elsewhere")[0], 0)
+        answer = self.finish("--commit", self.land("The fix landed by hand"))
+        self.assertEqual(answer["outcome"], "satisfied-elsewhere")
+        self.assertEqual(answer["waiting_dependents"], [self.display(0)])
+        [step] = answer["releases"]
+        self.assertEqual(step["command"][1:8], ["job", "mark-done", self.display(1), "--run", self.job, "--instance", self.selector])
+        self.assertEqual((step["command"][8], step["command"][10:], step["fill"]), ("--request-id", ["--reason", "<reason>"], ["<reason>"]))
+        said = job_finish._human(answer)
+        self.assertIn("note: " + self.display(0) + " still waits on " + self.display(1) + ": only an integration or `job mark-done`", said)
+        self.assertIn(command_errors_named(step), said)
+        # A lost first reply: the archived replay says it too.
+        again = self.finish()
+        self.assertEqual((again["result"], again["waiting_dependents"]), ("already finished and archived", [self.display(0)]))
+        self.assertFalse(self.released())
+        self.run_release(step)
+        self.assertTrue(self.released())
+        self.assertNotIn("releases", self.finish())
+
+    def test_0ak_a_host_only_job_names_the_edge_removal(self):
+        """0AK (review r1 2): a Job with host Runs only has no Run `job mark-done` can mark; the dependent's edge removal
+        is named instead, and runs as printed."""
+        self.grant()
+        edge = self.dependent()
+        # Review r2 (2): the dependent is already scheduled, waiting on this Job (`--source-base ready`).
+        waiting = self.start(work=self.captures[0]["work_id"], job_id=str(uuid4()), request_file=str(Path(self.root, "a-lane.json")),
+                             source_commit=None, source_base="ready")
+        self.assertEqual(waiting["state"], "waiting")
+        self.host_run()
+        answer = self.finish("--commit", self.land("Unnamed host fix"))
+        [step] = answer["releases"]
+        self.assertEqual(step["command"][1:8], ["job", "prerequisite", "remove", self.display(0), "--edge", edge["edge_id"], "--instance"])
+        self.assertEqual(step["command"][9], "--request-id")
+        self.run_release(step)
+        self.assertTrue(self.released())
+
+    def test_0ak_an_unread_dependents_list_is_said_with_its_command(self):
+        """0AK (review r2 EDGE): a release that could not be worked out is said in the human line, never only in JSON."""
+        from unittest import mock
+        from tools import job_finish
+        self.grant()
+        self.dependent()
+        self.host_run()
+        with mock.patch.object(job_finish, "_waiting_dependents", side_effect=OSError("gone")):
+            answer = self.finish("--commit", self.land("Unnamed host fix"))
+        self.assertEqual(answer["dependents_unread"], "OSError: gone")
+        said = job_finish._human(answer)
+        self.assertIn("could not be read (OSError: gone); list them with `", said)
+        self.assertIn(" job dependents " + self.display(1) + " --instance " + self.selector + "`", said)
+
+    def test_0ak_a_finish_without_dependents_names_no_release(self):
+        self.grant()
+        self.host_run()
+        answer = self.finish("--commit", self.land("Unnamed host fix"))
+        self.assertNotIn("releases", answer)
+        self.assertNotIn("dependents_unread", answer)
 
     def test_a_host_fix_finishes_from_a_main_commit_naming_the_job(self):
         self.grant()
@@ -1034,7 +1123,7 @@ class JobFinish(JobArchiveCase):
         steps = ["`baton-v12-stack job candidate " + self.display(1) + " --diff '<file>'`", "one commit for this Job",
                  "`baton-v12-stack job record-integration " + self.display(1) + " --candidate " + head
                  + " --commit '<commit>' --repository '<repository>'`", "`--reference refs/heads/main`",
-                 "`baton-v12-stack job finish " + self.display(1) + "` archives the Job"]
+                 "which closes and archives the Job"]
         at = [due.index(one) for one in steps]
         self.assertEqual(at, sorted(at), due)
         self.grant()
@@ -1049,11 +1138,23 @@ class JobFinish(JobArchiveCase):
 
     # -- 093 (PushCoin D57, owner 2026-12-22): record-integration then finish ends CLOSED and archived ------------------
 
-    def record_integration(self, head, landed):
-        code, out, err = self.stack("job", "record-integration", self.display(1), "--instance", self.selector, "--candidate", head,
-                                    "--commit", landed, "--repository", str(self.source), "--reference",
-                                    "refs/heads/" + self.git(self.source, "symbolic-ref", "--short", "HEAD"))
+    def record_integration(self, head, landed, closing=True):
+        """`job record-integration J`: (stdout, stderr). stdout is the integration receipt alone; 0A8's closure is said
+        on stderr. `closing=False` is an earlier release's record, which left the Job open (SIMULATED: the closure step
+        does nothing)."""
+        import contextlib
+        from unittest import mock
+        from tools import job_finish
+        kept = contextlib.nullcontext() if closing else mock.patch.object(
+            job_finish, "after_integration", side_effect=lambda *a, **kw: dict(job=self.display(1), closed=False, archived=False,
+                                                                                 reason="an earlier release", exits=[]))
+        with kept:
+            code, out, err = self.stack("job", "record-integration", self.display(1), "--instance", self.selector, "--candidate", head,
+                                        "--commit", landed, "--repository", str(self.source), "--reference",
+                                        "refs/heads/" + self.git(self.source, "symbolic-ref", "--short", "HEAD"))
         self.assertEqual(code, 0, err)
+        json.loads(out)  # one JSON line: the receipt
+        return out, err
 
     def assert_closed_on(self, landed, head, archived=True):
         """Closed SATISFYING on the recorded integration (its receipt the acceptance), and archived, in the Authority,
@@ -1076,7 +1177,9 @@ class JobFinish(JobArchiveCase):
         self.assertEqual((row["status"], row["archived"]), ("closed", archived))
         self.assertEqual({one["archived"] for one in document["job_rows"] if one["work_id"] == work["work_id"]}, {archived})
 
-    def test_093_record_integration_then_finish_ends_closed_and_archived_and_a_rerun_says_already(self):
+    def test_0a8_record_integration_closes_and_archives_the_job_and_a_replay_answers_the_closed_job(self):
+        """0A8 (Drift 00K): a successful record-integration closes the Job satisfying on that recorded integration and
+        archives it -- the one `job finish` closure -- in the same command; a replay answers the closed Job."""
         head, landed = self.candidate("Integrate (" + self.display(1) + ")")
         self.grant()
         # Review r1 #1: `job close --integration-run R` closes satisfying only on a RECORDED integration: before one,
@@ -1091,19 +1194,107 @@ class JobFinish(JobArchiveCase):
         self.assertEqual(code, 2, err)
         self.assertIn("--integration-run closes --outcome satisfying on the Run's recorded integration alone, not with --proposal", err)
         self.assertEqual(self.closure()["status"], "open")
-        self.record_integration(head, landed)
+        # The router's own Job resolution is the one closed: the Run-to-Job reader is never needed (review r1 #4).
+        from unittest import mock
+        from tools import cli_renames
+        with mock.patch.object(cli_renames, "_job_of_run", return_value=None):
+            out, err = self.record_integration(head, landed)
+        self.assertEqual(err.strip(), self.display(1) + ": finished: integrated at " + landed[:8] + " (accepted candidate), archived")
+        self.assertEqual(json.loads(out)["job_id"], self.job)
+        self.assert_closed_on(landed, head)
+        self.assert_archived()
+        # A replay prints the byte-identical receipt and answers the closed, archived Job.
+        again, err = self.record_integration(head, landed)
+        self.assertEqual(again, out)
+        self.assertEqual(err.strip(), self.display(1) + ": already finished and archived")
+        self.assertEqual(self.finish()["result"], "already finished and archived")
+        self.assert_closed_on(landed, head)
+        # Review r1 EDGE: restored, then replayed -- the archive receipt replays but the Job stays visible: said so.
+        self.assertEqual(self.cmd("restore", "--request-id", str(uuid4()))[0], 0)
+        again, err = self.record_integration(head, landed)
+        self.assertEqual(again, out)
+        self.assert_restored_replay(err)
+        self.assert_closed_on(landed, head, archived=False)
+
+    def assert_restored_replay(self, err):
+        """A replay on a closed, restored Job answers it and offers `job archive J` as a command with its instance,
+        never archiving it again (review r2 EDGEs)."""
+        lines = err.strip().splitlines()
+        self.assertEqual(lines[0], self.display(1) + ": already closed; not archived (restored)")
+        self.assertTrue(lines[-1].endswith("baton-v12-stack job archive " + self.display(1) + " --instance " + self.selector), lines)
+        store, _ = self.rows()
+        self.assertFalse(job_archive.states(store)[self.captures[1]["work_id"]]["archived"])
+
+    def test_0a8_record_integration_with_a_run_not_terminal_records_and_names_its_exit_and_job_finish(self):
+        """0A8: another Run of the Job is still live (SIMULATED at the one unfinished-Run reader) -- nothing is closed or
+        archived; the answer names that Run's exit and `job finish J`."""
+        from unittest import mock
+        from tools import job_command
+        head, landed = self.candidate("Integrate (" + self.display(1) + ")")
+        self.grant()
+        with mock.patch.object(job_command, "unfinished_runs", return_value=[("run-other", True)]), \
+                mock.patch.object(job_command, "require_cleaned"):
+            out, err = self.record_integration(head, landed)
+        receipt = out
+        self.assertIn("recorded; Job " + self.display(1) + " is not closed yet: Job " + self.display(1)
+                      + " cannot be closed while a Run is not terminal: Run run-other is live", err)
+        commands = [line for line in err.splitlines() if "baton-v12-stack " in line and not line.startswith("recorded")]
+        self.assertEqual([line[line.index("baton-v12-stack "):].split()[:2] for line in commands],
+                         [["baton-v12-stack", "job"]] * 2)
+        self.assertIn("job cancel " + self.display(1) + " --run run-other", commands[0])
+        self.assertTrue(commands[-1].endswith("baton-v12-stack job finish " + self.display(1) + " --instance " + self.selector), commands)
+        self.assertEqual(json.loads(out)["job_id"], self.job)  # the integration receipt itself stays recorded
         self.assertEqual(self.closure()["status"], "open")
-        # Review r1 concern: an integrated Job not yet archived exports as it is (open), never closed by the export.
-        place = os.path.join(self.root, "export-open-093.json")
+        store, _ = self.rows()
+        self.assertFalse(job_archive.states(store).get(self.captures[1]["work_id"], {}).get("archived"))
+        # An integrated Job not yet closed exports as it is (open), never closed by the export (093 review r1).
+        place = os.path.join(self.root, "export-open-0a8.json")
         self.assertEqual(self.stack("job", "export", "--instance", self.selector, "--output", place)[0], 0)
         [carried] = [one for one in json.loads(Path(place).read_text())["jobs"] if one["job_id"] == self.captures[1]["work_id"]]
         self.assertEqual((carried["state"], carried.get("archived_at")), ("open", None))
-        code, out, err = self.cmd("finish")
+        # Once that Run is terminal (the simulation lifted), the printed `job finish J` closes and archives, as printed.
+        [(argv, code, out, err)] = RunCompletion.replay(self, err, "job finish")
         self.assertEqual((code, out), (0, self.display(1) + ": finished: integrated at " + landed[:8] + " (accepted candidate), archived\n"), err)
         self.assert_closed_on(landed, head)
         self.assert_archived()
-        answer = self.finish()
-        self.assertEqual((answer["result"], answer["archived"]), ("already finished and archived", True))
+        # Review r2 EDGE: that standalone finish used its own archive request id; restored, then a record-integration
+        # replay answers the closed Job and never archives it again.
+        self.assertEqual(self.cmd("restore", "--request-id", str(uuid4()))[0], 0)
+        out, err = self.record_integration(head, landed)
+        self.assertEqual(out, receipt)
+        self.assert_restored_replay(err)
+
+    def test_0a8_an_unreadable_closure_state_keeps_the_job_finish_exit(self):
+        """Review r2 #4: the closure refused AND its state readback fails (SIMULATED OSError at the archive reader): the
+        record stands and stderr still names `job finish J`."""
+        from unittest import mock
+        from tools import job_command, job_finish
+        head, landed = self.candidate("Integrate (" + self.display(1) + ")")
+        self.grant()
+        with mock.patch.object(job_command, "unfinished_runs", return_value=[("run-other", True)]), \
+                mock.patch.object(job_command, "require_cleaned"), \
+                mock.patch.object(job_finish, "_archived", side_effect=OSError("store unreadable")):
+            out, err = self.record_integration(head, landed)
+        self.assertEqual(json.loads(out)["job_id"], self.job)
+        self.assertIn("recorded; Job " + self.display(1) + " is not closed yet: store unreadable", err)
+        self.assertTrue(err.strip().splitlines()[-1].endswith("baton-v12-stack job finish " + self.display(1) + " --instance " + self.selector), err)
+        self.assertEqual(self.closure()["status"], "open")
+
+    def test_0a8_an_archive_refused_after_the_closure_says_closed_not_archived(self):
+        """Review r1/r2 C-a: the close succeeds, the archive refuses (SIMULATED at the one archive step): stderr says the
+        Job is closed but not archived, and names `job finish J`, which then archives it."""
+        from unittest import mock
+        from tools import command_errors, job_finish
+        head, landed = self.candidate("Integrate (" + self.display(1) + ")")
+        self.grant()
+        with mock.patch.object(job_finish, "_visibility", side_effect=command_errors.CommandRefusal("archive refused")):
+            out, err = self.record_integration(head, landed)
+        self.assertIn("recorded; Job " + self.display(1) + " is closed but not archived: archive refused", err)
+        self.assertEqual(self.closure()["status"], "closed")
+        [(argv, code, out, said)] = RunCompletion.replay(self, err, "job finish")
+        self.assertEqual(code, 0, said)
+        self.assert_closed_on(landed, head)
+        self.assert_archived()
 
     def test_093_an_acceptance_line_of_no_known_schema_is_prose(self):
         """Review r2 EDGE: a (loaded) rationale whose acceptance line names no known schema -- a list, say -- is prose,
@@ -1117,7 +1308,7 @@ class JobFinish(JobArchiveCase):
         """Review r2 K: the owner retry a close-grant refusal prints keeps --integration-run, and runs as printed."""
         head, landed = self.candidate("Integrate (" + self.display(1) + ")")
         self.grant()
-        self.record_integration(head, landed)
+        self.record_integration(head, landed, closing=False)
         code, out, err = self.cmd("close", "--participant", "baton.nobody", "--request-id", str(uuid4()), "--outcome", "satisfying",
                                   "--integration-run", self.job, "--rationale", "Integrated as " + landed)
         self.assertEqual((code, out), (2, ""), err)
@@ -1138,7 +1329,7 @@ class JobFinish(JobArchiveCase):
         from tests.tools.test_job_export import ExportAndLoad
         head, landed = self.candidate("Integrate (" + self.display(1) + ")")
         self.grant()
-        self.record_integration(head, landed)
+        self.record_integration(head, landed, closing=False)
         code, out, err = self.cmd("archive", "--request-id", str(uuid4()))
         self.assertEqual(code, 0, err)
         self.assertEqual(self.closure()["status"], "open")
@@ -1202,7 +1393,7 @@ class JobFinish(JobArchiveCase):
         at = [err.index(one) for one in (cancel, confirm, replace)]
         self.assertEqual(at, sorted(at), err)
         self.assertRegex(err, re.escape(replace) + r"[0-9a-f-]{36} --reason REASON")
-        self.assertNotIn("READY FOR INTEGRATION", err)
+        self.assertNotRegex(err, r"\bINTEGRATE\b")
 
     def test_candidate_writes_exactly_gits_default_binary_diff_even_for_a_rename_new_file_mode_0600(self):
         import hashlib
@@ -1253,8 +1444,9 @@ class JobFinish(JobArchiveCase):
 
     def test_candidate_without_an_accepted_candidate_refuses_naming_what_to_wait_for(self):
         self.start()
-        err = self.candidate_refused(self.out_dir() / "none.diff", "has no accepted candidate yet", "READY FOR INTEGRATION",
+        err = self.candidate_refused(self.out_dir() / "none.diff", "has no accepted candidate yet", "shows INTEGRATE",
                                      "baton-v12-stack job status " + self.display(1) + " --instance " + self.selector)
+        self.assertRegex(err, r"\bINTEGRATE\b")  # 0AM review r1: the word itself, never NOT INTEGRATED's substring
         self.assertNotIn("replace-run", err)
 
     # 08W (D55): a Run at its correction HOLD, and the read-only draft export.
@@ -1581,7 +1773,7 @@ class JobFinish(JobArchiveCase):
             code, out, err = self.stack("job", "status", self.display(1), "--instance", self.selector)
         self.assertEqual(code, 0, err)
         runs = json.loads(out)["runs"]
-        self.assertEqual([(one["run"], one["headline"]) for one in runs], [(self.job, "READY FOR INTEGRATION")])
+        self.assertEqual([(one["run"], one["headline"]) for one in runs], [(self.job, "INTEGRATE")])
         self.assertIn("`baton-v12-stack job candidate " + self.display(1) + " --diff <file>`", runs[0]["reason"])
 
     def test_an_accepted_candidate_not_found_on_main_refuses_naming_commit(self):
@@ -2109,11 +2301,11 @@ class RunCompletion(JobArchiveCase):
         self.assertEqual(self.closure()["status"], "open")
         [(argv, code, out, err)] = self.replay(err, text=self.MESSAGE)
         self.assertEqual((argv[:2], code), (["job", "complete-run"], 0), err)
-        # A4: after completion `job decisions` never says READY FOR INTEGRATION; the Job's closure is due.
+        # A4: after completion `job decisions` never says INTEGRATE; the Job's closure is due.
         code, out, err = self.cmd("decisions")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["owner_action"], "closure-due")
-        self.assertNotIn("READY FOR INTEGRATION", out)
+        self.assertNotRegex(out, r"\bINTEGRATE\b")
         code, out, err = self.cmd("finish", "--json")
         self.assertEqual(code, 0, err)
         answer = json.loads(out)
@@ -2374,7 +2566,7 @@ class RunCompletion(JobArchiveCase):
         self.assertEqual(decided["owner_action"], "closure-due")
         self.assertEqual((decided["run"]["terminal"], decided["run"]["disposition"], decided["run"]["accepted_candidate"]),
                          (True, "cancelled", None))
-        self.assertNotIn("READY FOR INTEGRATION", out)
+        self.assertNotRegex(out, r"\bINTEGRATE\b")
         self.assertNotIn("job candidate", out)
 
     def test_the_two_predicates_over_the_real_store(self):
@@ -2395,7 +2587,7 @@ class RunCompletion(JobArchiveCase):
         self.assertEqual(states(), (False, True, "completed"))
 
     def test_a_ready_for_integration_run_is_neither_live_nor_terminal(self):
-        """SIMULATED, read model only: the stage states a READY FOR INTEGRATION Run reads (every phase
+        """SIMULATED, read model only: the stage states an INTEGRATE Run reads (every phase
         `completed`, nothing executing, no disposition) are given to `run_states` in place of the projection;
         only the classification is under test. The real flows are the owner hold and completion above."""
         from unittest import mock

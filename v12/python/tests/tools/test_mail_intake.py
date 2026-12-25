@@ -22,6 +22,49 @@ from tools import instance, job_capture_command, mail_command, mail_intake, proj
 from tests.tools import test_mail_send
 
 
+def mail_jobs(store):
+    """The Jobs labelled `mail` in the Authority store STORE."""
+    with Authority.open_readonly(store) as authority:
+        return sorted(authority.works_with_labels(all_of=("mail",)))
+
+
+def posts(store, work, thread_id):
+    """The posts of thread `mail-<THREAD_ID>` on WORK, in order."""
+    with Authority.open_readonly(store) as authority:
+        return authority.work_discussion(work, mail.thread_name(thread_id))["posts"]
+
+
+def rows(store, work, thread_id):
+    """Line 1 (the record) of each of those posts."""
+    return [mail.post_record(mail.thread_name(thread_id), one["body"]) for one in posts(store, work, thread_id)]
+
+
+def publisher_reads(settings, requests, out):
+    """092 M4: THE publisher's warm reader of the instance SETTINGS name (`job_manager status --serve-reads`, with the
+    argv the stack builds, `stack._status_command`), answering REQUESTS (an iterable of `read <path>` lines) into OUT.
+    The publisher child's environment (`stack.child_environment`) names the configuration its observer reads. Its
+    exit code."""
+    from tools import job_manager, stack
+    argv = stack._status_command(settings)
+    argv = argv[argv.index("--store"):] + ["--serve-reads"]
+    with mock.patch("sys.stdin", requests), mock.patch.dict(os.environ, {stack.CONFIG_ENV: settings[stack.CONFIG_ENV]}):
+        return job_manager.main(argv, stream=out)
+
+
+def published_session(case, settings, place):
+    """THE publisher-to-TUI path of the instance SETTINGS name: one publisher read (`publisher_reads`) written to PLACE,
+    and the TUI over that published file with the instance's own discussion reader (`job_status.source`, as the stack
+    builds it for the TUI), its first refresh completed. (published document, `job_tui.Session`)."""
+    import time
+    from tests.tools import test_job_tui
+    from tools import job_status, job_tui
+    out = io.StringIO()
+    case.assertEqual((publisher_reads(settings, iter(["read " + place + "\n"]), out), out.getvalue()), (0, "done\n"))
+    session = job_tui.Session(job_status.source(settings, published=place, publisher=lambda: True), clock=time.monotonic, wall=time.time)
+    test_job_tui.read(session)
+    return json.loads(Path(place).read_text()), session
+
+
 class IntakeCase(test_mail_send.MailCase):
     def setUp(self):
         super().setUp()
@@ -41,22 +84,16 @@ class IntakeCase(test_mail_send.MailCase):
         return document
 
     def receive(self, selector=None):
-        out = io.StringIO()
-        code = mail_command.main(["receive", "--instance", selector or self.selector], stream=out,
-                                 clock=lambda: "2026-12-23T12:00:00.000Z")
-        self.assertEqual(code, 0)
-        return out.getvalue()
+        return test_mail_send.run_mail(selector or self.selector, "receive", at="2026-12-23T12:00:00.000Z")
 
     def mail_jobs(self, store=None):
-        with Authority.open_readonly(store or self.owned["authority_store"]) as authority:
-            return sorted(authority.works_with_labels(all_of=("mail",)))
+        return mail_jobs(store or self.owned["authority_store"])
 
     def posts(self, work, thread_id, store=None):
-        with Authority.open_readonly(store or self.owned["authority_store"]) as authority:
-            return authority.work_discussion(work, mail.thread_name(thread_id))["posts"]
+        return posts(store or self.owned["authority_store"], work, thread_id)
 
     def rows(self, work, thread_id, store=None):
-        return [mail.post_record(mail.thread_name(thread_id), one["body"]) for one in self.posts(work, thread_id, store)]
+        return rows(store or self.owned["authority_store"], work, thread_id)
 
     def local_job(self, title="Export v3"):
         with Authority.open(self.owned["authority_store"]) as authority:
@@ -199,6 +236,203 @@ class Routing(IntakeCase):
         self.assertEqual((state["for_us"], state["waiting"], state["closed"]), ([ids[4]], [reply["message_id"]], False))
         self.assertEqual(self.mail_jobs(), [work])
 
+    def snapshot_mail(self):
+        """09W: each Job's `mail` member as the status snapshot publishes it (`Authority.work_snapshot`)."""
+        with Authority.open_readonly(self.owned["authority_store"]) as authority:
+            return {one["work_id"]: one.get("mail") for one in authority.work_snapshot()["works"]}
+
+    def test_the_status_snapshot_counts_every_jobs_mail_total_and_new(self):
+        """09W (owner 2026-12-23): the Jobs list's MAIL total/new, read from the detached status snapshot: total every
+        mail post of the Job (in and out), new the incoming ones no reply of ours answers; a Job without mail has none.
+        Owner posts, in any thread, never count, and only line 1 of each post is copied into the snapshot."""
+        first = self.arrive(subject="Five questions", body="Q1\n" + "x" * 4000)
+        questions = [first] + [self.arrive(subject="Five questions", body="Q" + str(number), thread=first["thread_id"],
+                                           at="2026-12-23T11:00:0" + str(number) + ".000Z") for number in range(2, 4)]
+        self.receive()
+        (work,) = self.mail_jobs()
+        local, _ = self.local_job()
+        with Authority.open(self.owned["authority_store"]) as authority:
+            authority.open_work_thread(self.owner, work=work, thread="notes", operation_id=str(uuid4()))
+            authority.post_work_discussion(self.owner, work=work, thread="notes", body="an owner note", operation_id=str(uuid4()))
+        self.assertEqual(self.snapshot_mail()[work], dict(total=3, new=3, waiting=0))
+        self.assertIsNone(self.snapshot_mail()[local])
+        ids = [one["message_id"] for one in questions]
+        self.send("--body", "Answers to 1-2", "--job", work, "--reply-to", ids[0], "--reply-to", ids[1])
+        self.assertEqual(self.snapshot_mail()[work], dict(total=4, new=1, waiting=1))
+        with Authority.open_readonly(self.owned["authority_store"]) as authority:
+            from baton_v12.authority import read_snapshot
+            rows = read_snapshot.load(authority)._core._store._db.tables["work_discussion"]
+        self.assertEqual({row["thread"] for row in rows}, {mail.thread_name(first["thread_id"])})
+        self.assertTrue(all("\n" not in row["body"] and mail.post_record(row["thread"], row["body"]) for row in rows))
+        # Review r1: a closed Job owes nothing -- its thread continues on another Job with a copy of its history,
+        # so only that Job counts what is new and waiting (each message once).
+        self.close(work)
+        self.assertEqual(self.snapshot_mail()[work], dict(total=4, new=0, waiting=0))
+
+    def shared_read(self):
+        """092 M4: THE shared live status read of this instance (`job_status.read`, what the publisher, `status` and
+        the TUI read), which composes the one instance `mail` member."""
+        from tools import job_status
+        return job_status.read(instance.settings(instance.read(self.selector)))
+
+    def status_text(self, **options):
+        """09W: `status` over this instance's shared live read."""
+        from tools import stack
+        out = io.StringIO()
+        self.assertEqual(stack.status(self.state, stream=out, environ={}, reader=self.shared_read, **options), 0)
+        return out.getvalue()
+
+    def test_status_says_the_mail_and_for_us_lists_only_the_jobs_with_new_mail(self):
+        """09W (owner 2026-12-23): one `mail` line by the counts -- new mail for us in how many Jobs, ours
+        waiting for other teams, this mailbox's waiting intake -- each Job's mail under it, and `status --for-us`
+        lists only the Jobs with new mail, whatever else they are."""
+        alpha = self.arrive(subject="Alpha", body="Q1")
+        second = self.arrive(subject="Alpha", body="Q2", thread=alpha["thread_id"], at="2026-12-23T11:00:01.000Z")
+        beta = self.arrive(subject="Beta", body="Q3")
+        self.receive()
+        (beta_job,) = self.where(beta)
+        self.send("--body", "Answer 3", "--job", beta_job, "--reply-to", beta["message_id"])
+        self.local_job("No mail here")
+        self.arrive(subject="Gamma", body="not yet recorded")
+        said = self.status_text()
+        self.assertIn("mail       team ours; 2 for us in 1 Job; 1 waiting for other teams; 1 waiting intake\n", said)
+        self.assertIn("  Mail: 2 messages, 2 new for us\n", said)
+        self.assertIn("  Mail: 2 messages, 1 waiting for the other team\n", said)
+        for name in ("Alpha", "Beta", "No mail here"):
+            self.assertIn(name, said)
+        only = self.status_text(for_us=True)
+        self.assertIn("Alpha", only)
+        self.assertNotIn("Beta", only)
+        self.assertNotIn("No mail here", only)
+        # Review r3 C-b: the member is composed once by the shared read, before any filter; `--json` and every filter
+        # carry it unchanged.
+        member = dict(team="ours", for_us=2, jobs=1, waiting=1, held_unhandled=0, waiting_intake=1, bad=0, unconfirmed=0)
+        self.assertEqual(self.shared_read()["mail"], member)
+        for options in (dict(), dict(for_us=True), dict(archive="all")):
+            with self.subTest(options=options):
+                self.assertEqual(json.loads(self.status_text(as_json=True, **options))["mail"], member)
+        self.assertEqual(len(json.loads(self.status_text(as_json=True, for_us=True))["works"]), 1)
+        # Review r1 C-c, r3: an instance that does not own its team's mail now never reads the mailbox, and says so
+        # with no count.
+        with mock.patch.object(mail_command, "owner_notice", return_value="retired: the team moved"), \
+                mock.patch.object(mail, "entries", side_effect=AssertionError("read")):
+            self.assertIn("mail       team ours; mailbox not read here: retired: the team moved\n", self.status_text())
+        # Review r1: no Job with new mail under --for-us says so, never "idle".
+        self.send("--body", "Answers 1-2", "--job", self.where(alpha)[0], "--reply-to", alpha["message_id"],
+                  "--reply-to", second["message_id"])
+        none = self.status_text(for_us=True)
+        self.assertIn("  No Jobs with new mail for us (status without --for-us lists every Job)\n", none)
+        self.assertNotIn("idle", none)
+        # Review r2: with no Job snapshot, --for-us says the mail is unknown, never "no new mail".
+        from tools import stack
+        out = io.StringIO()
+        document = dict(jobs=[], works=[], mail_filter="for-us", work_read=dict(state="unavailable", reason="Authority unreadable"))
+        stack._print_job_outcomes(dict(state="fresh", canonical=True, document=document), out)
+        self.assertIn("  Mail unknown: Backlog unavailable: Authority unreadable", out.getvalue())
+        self.assertNotIn("No Jobs with new mail", out.getvalue())
+
+    def test_one_pending_intake_and_no_jobs_reads_the_same_on_every_surface(self):
+        """Review r3 C-b acceptance: configured mail, one pending intake, zero Jobs -- the shared read, `status --json`,
+        `status` and the TUI header all read the one member (waiting_intake=1)."""
+        from tools import job_tui
+        self.arrive(subject="Pending", body="not yet received")
+        read = self.shared_read()
+        self.assertEqual(read["mail"], dict(team="ours", waiting_intake=1, bad=0, unconfirmed=0, for_us=0, jobs=0, waiting=0,
+                                            held_unhandled=0))
+        self.assertEqual(json.loads(self.status_text(as_json=True))["mail"], read["mail"])
+        self.assertIn("mail       team ours; 0 for us in 0 Jobs; 0 waiting for other teams; 1 waiting intake\n", self.status_text())
+        self.assertEqual(job_tui.mail_words(json.loads(json.dumps(read))), "1 waiting intake")
+
+    def test_the_publishers_reads_carry_the_same_member_and_a_new_intake_shows_next(self):
+        """Review r4 C-b: the publisher's warm reader (`job_manager status --serve-reads`, run with the argv the stack
+        builds) reads as direct status does -- its instance's mailbox too -- so the TUI behind it carries the same
+        member; and a mailbox-only change moves the publisher's mark (`stack.mail_mark`), so it is read again."""
+        from tools import stack
+        self.arrive(subject="Pending", body="not yet received")
+        settings = instance.settings(instance.read(self.selector))
+        self.assertIn("--deployment", stack._status_command(settings))
+        place = Path(self.state) / "published.json"
+        marks = [stack.mail_mark(stack._configuration(settings[stack.CONFIG_ENV]))]
+        documents, out = [], io.StringIO()
+
+        def requests():
+            yield "read " + str(place) + "\n"
+            self.assertEqual(out.getvalue(), "done\n")
+            documents.append(json.loads(place.read_text()))
+            self.arrive(subject="Second", body="also pending", at="2026-12-23T11:05:00.000Z")
+            marks.append(stack.mail_mark(stack._configuration(settings[stack.CONFIG_ENV])))
+            yield "read " + str(place) + "\n"
+            documents.append(json.loads(place.read_text()))
+
+        self.assertEqual(publisher_reads(settings, requests(), out), 0)
+        self.assertEqual(out.getvalue(), "done\ndone\n")
+        self.assertEqual(documents[0]["mail"], dict(self.shared_read()["mail"], waiting_intake=1))
+        self.assertEqual(documents[1]["mail"], self.shared_read()["mail"])
+        self.assertEqual(documents[1]["mail"]["waiting_intake"], 2)
+        self.assertNotEqual(marks[0], marks[1], "a mailbox-only change moves the publisher's mark")
+        gate = stack.PublisherGate()
+        self.addCleanup(gate.close)
+        self.assertEqual(gate.marks([], mail=marks[1]), (0, (("mail", None, marks[1]),)))
+        with mock.patch.object(gate, "marks", side_effect=lambda paths, mail=None: mail):
+            self.assertEqual(stack._gate_marks(gate, settings), marks[1], "every publisher cycle marks the mailbox")
+
+    def test_an_unreadable_mailbox_or_job_snapshot_shows_no_count_anywhere(self):
+        """Review r3 EDGEs: when the mailbox (a configuration refusal) or the Jobs (Authority unavailable) cannot be
+        read, the member says `unavailable` with why and carries no count: `status`, `--json` and a TUI replay."""
+        from baton_v12.job_manager import work_views
+        from tools import job_tui
+        self.arrive(subject="Pending", body="not yet received")
+        counts = {"for_us", "jobs", "waiting", "held_unhandled", "waiting_intake", "bad", "unconfirmed"}
+        with mock.patch.object(mail, "configured", side_effect=mail.MailRefusal("mail.json is not a mail configuration")):
+            member = self.shared_read()["mail"]
+            said = self.status_text()
+            exported = json.loads(self.status_text(as_json=True))["mail"]
+            only = self.status_text(for_us=True)
+        self.assertIn("  Mail unknown: mailbox unreadable: mail.json is not a mail configuration", only)
+        self.assertNotIn("No Jobs with new mail", only)
+        self.assertEqual(member, dict(unavailable="mailbox unreadable: mail.json is not a mail configuration"))
+        self.assertEqual(exported, member)
+        self.assertIn("mail       mailbox unreadable: mail.json is not a mail configuration\n", said)
+        self.assertEqual(job_tui.mail_words(dict(mail=member)), "mail unknown")
+        mailbox = dict(team="ours", waiting_intake=1, bad=0, unconfirmed=0)
+        blind = work_views.mail_member(dict(jobs=[], works=[], work_read=dict(state="unavailable", reason="Authority unreadable")),
+                                       mailbox)
+        self.assertEqual(blind, dict(team="ours", unavailable="Job mail unknown: Backlog unavailable: Authority unreadable"))
+        self.assertFalse(counts & set(blind))
+        out = io.StringIO()
+        from tools import stack
+        stack._print_mail(blind, out)
+        self.assertNotIn(" for us", out.getvalue())
+        self.assertEqual(job_tui.mail_words(dict(mail=blind)), "mail unknown")
+        # No mail anywhere and no mailbox: no member, no line.
+        self.assertIsNone(work_views.mail_member(dict(works=[], jobs=[], work_read=dict(state="available"))))
+
+    def test_mail_show_job_prints_the_whole_conversation_thread_by_thread(self):
+        """Review r1 item 2: `mail show --job J` -- the Job's mail through the Authority's discussion reader
+        (`mail.threads`): each thread, its team, what is for us, what waits for the other team, closed or not, and each
+        message whole. One message or one Job, never both or neither."""
+        first = self.arrive(subject="Alpha", body="Q1")
+        self.receive()
+        (work,) = self.where(first)
+        self.send("--body", "A1", "--job", work, "--reply-to", first["message_id"])
+        later = self.arrive(body="Q2", thread=first["thread_id"], closes=True, at="2026-12-23T11:30:00.000Z")
+        self.receive()
+        shown = json.loads(self.run_mail("show", "--job", work))
+        self.assertEqual(shown["work_id"], work)
+        (thread,) = shown["threads"]
+        self.assertEqual((thread["thread_id"], thread["team"], thread["closed"], thread["for_us"], len(thread["waiting"])),
+                         (first["thread_id"], "other", True, [later["message_id"]], 1))
+        self.assertEqual([one["record"]["dir"] for one in thread["messages"]], ["in", "out", "in"])
+        self.assertEqual(thread["messages"][0]["body"], "Q1")
+        # Review r2: one outstanding policy -- a closed Job owes nothing (`mail.owes`), here as in every view.
+        self.close(work)
+        (thread,) = json.loads(self.run_mail("show", "--job", work))["threads"]
+        self.assertEqual((thread["for_us"], thread["waiting"], len(thread["messages"])), ([], [], 3))
+        for argv in (("show",), ("show", first["message_id"], "--job", work)):
+            with self.subTest(argv=argv):
+                refused = self.refused(*argv)
+                self.assertIn("names one message (MSG) or one Job (--job J)", str(refused))
+
 
 class Recording(IntakeCase):
     FAULTS = (("Authority.capture_work", "new"), ("Authority.open_work_thread", "new"),
@@ -286,37 +520,28 @@ class Recording(IntakeCase):
         moved = instance.layout(self.state)["instance"]
         self.stack("job", "load", "--instance", moved, "--input", exported, "--project", self.creation_project,
                    "--request-id", str(uuid4()))
-        out = io.StringIO()
-        self.assertEqual(mail_command.main(["setup", "--instance", moved, "--team", "ours", "--project",
-                                            self.creation_project], stream=out, clock=lambda: "x"), 0)
+        test_mail_send.run_mail(moved, "setup", "--team", "ours", "--project", self.creation_project, at="x")
         # Review r2 EDGE 4 (M1): the interrupted send, rerun on the new instance (no binding there), publishes the
         # kept bytes and records nothing twice.
-        out = io.StringIO()
-        self.assertEqual(mail_command.main(["send", "--instance", moved, "--to", "other", "--subject", "Export format",
-                                            "--body", "Before the move", "--request-id", request], stream=out,
-                                           clock=lambda: "2026-12-24T10:00:00.000Z"), 0)
+        said = test_mail_send.run_mail(moved, "send", "--to", "other", "--subject", "Export format", "--body",
+                                       "Before the move", "--request-id", request, at="2026-12-24T10:00:00.000Z")
         self.assertEqual(self.file(self.box, "new", derived(request, "mail") + ".json"), kept)
         sent = mail.parse_envelope(kept, mail_command._team_name)
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             name = mail.thread_name(sent["thread_id"])
             self.assertEqual(authority.work_of_thread(name), [sent["from"]["job"]])
             self.assertEqual(len(authority.work_discussion(sent["from"]["job"], name)["posts"]), 1)
-        self.assertTrue(out.getvalue().startswith("sent message " + derived(request, "mail")), out.getvalue())
+        self.assertTrue(said.startswith("sent message " + derived(request, "mail")), said)
         # Review 09N r1 #9 and EDGE: retried after the move WITHOUT --job and --thread, the kept copy is not this
         # command's: refused before anything is bound, so no second holder of the thread; the exact retry replays.
         def send_moved(*argv):
-            out = io.StringIO()
-            code = mail_command.main(["send", "--instance", moved, "--to", "other", "--subject", "Export format",
-                                      "--body", "On the Job", *argv, "--request-id", early], stream=out,
-                                     clock=lambda: "2026-12-24T11:00:00.000Z")
-            return code, out.getvalue()
+            return test_mail_send.run_mail(moved, "send", "--to", "other", "--subject", "Export format", "--body",
+                                           "On the Job", *argv, "--request-id", early, at="2026-12-24T11:00:00.000Z")
         with self.assertRaises(Exception) as raised:
             send_moved()
         self.assertIn("differs from it: --job (the original names Job " + work, str(raised.exception))
         self.assertIn("Nothing was bound, captured or recorded", str(raised.exception))
-        code, out = send_moved("--job", work, "--thread", recorded["thread_id"])
-        self.assertEqual(code, 0)
-        self.assertIn("recorded on Job", out)
+        self.assertIn("recorded on Job", send_moved("--job", work, "--thread", recorded["thread_id"]))
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             name = mail.thread_name(recorded["thread_id"])
             self.assertEqual(authority.work_of_thread(name), [work])

@@ -43,12 +43,23 @@ def read(settings, *, clock=None, job_ids=None, warm=None, observe=None, incarna
     factory = observe
     if factory is None and configured and control:
         factory = lambda jobs, held: stage_execution.observation_from(document, jobs, held)  # noqa: E731
+    instance_id = instance_of(document)
+    # 092 M4: the instance's mailbox, beside which the shared read composes the one `mail` member.
+    from tools import mail_command
+    mailbox = (lambda: mail_command.mailbox_state(instance_id)) if instance_id is not None else None
     return job_observation.project_jobs(read_status(settings['BATON_V12_JOB_STORE'],
         authority_uuid=settings['BATON_V12_AUTHORITY_UUID'], incarnation=incarnation,
         clock=lambda: instant,
-        authority_store=document.get("authority_store", authority_store), instance_id=str(Path(document["state_root"]).parent) if "state_root" in document else None,
-        control_store=control, observation_factory=factory, job_ids=job_ids, warm=warm),
+        authority_store=document.get("authority_store", authority_store), instance_id=instance_id,
+        control_store=control, observation_factory=factory, job_ids=job_ids, warm=warm, mailbox=mailbox),
         installed=installed_for(document), managed_integration=document.get("integration_preparation") is True)
+
+
+def instance_of(document):
+    """THE instance a deployment configuration (`BATON_V12_STAGE_EXECUTION_CONFIG`) belongs to: its state root's
+    parent, or None without one. The status read takes the instance's mailbox from it (`mail_command.mailbox_state`),
+    and the publisher's freshness mark (`stack.mail_mark`) reads the same mailbox through it."""
+    return str(Path(document["state_root"]).parent) if "state_root" in document else None
 
 
 def run_words(document, runs):

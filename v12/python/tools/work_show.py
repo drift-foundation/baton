@@ -156,6 +156,8 @@ def main(argv):
         except Exception as failure:                         # noqa: BLE001
             current, unread = [], str(getattr(failure, "message", None) or failure) or type(failure).__name__
         nomination = result["nomination"]
+        # 0AK: a `job schedule J --source-base ready` whose first Run waits to take its base (prerequisites, a base).
+        scheduled = creation_requests.scheduled_for(jobs, work) if jobs is not None else None
         if nomination is not None or current:
             if nomination is not None:
                 job_id = nomination["selection"]["job_id"]
@@ -163,7 +165,11 @@ def main(argv):
                 from baton_v12.job_manager.verification_profiles import for_job
                 result["verification_profile"] = for_job(jobs, job_id) or {"state": "legacy-unselected"}
                 created = creation.created_job_of(jobs, job_id)
-                result["admission"] = "accepted" if created is not None and created["state"] == "created" else "nominated-admission-incomplete"
+                result["admission"] = ("accepted" if created is not None and created["state"] == "created"
+                                       else "scheduled-waiting" if scheduled is not None and scheduled["job_id"] == job_id
+                                       else "nominated-admission-incomplete")
+                # 0AK: the source the Run was created from, and when it was taken.
+                result["source"] = creation.run_source(jobs, job_id)
             # 05U round 2: a ready phase that WAITS on a named cause (a paused
             # account) says so here too, with each cause's own fix command.
             # Round 3: read for the Job's CURRENT Runs, so a replacement Run's wait is shown. A current Run this
@@ -180,6 +186,11 @@ def main(argv):
         # 081 (review r1): which Run is current is unknown, so its verification is too -- never null.
         result["verification"] = dict(state="UNKNOWN", reason=result["waiting"][0]["reason"])
     result.setdefault("verification", None)
+    if scheduled is not None:
+        hold = scheduled.get("hold") or {}
+        result["scheduled"] = dict(job_id=scheduled["job_id"], request_id=scheduled["request_id"],
+                                   recorded_at=scheduled["recorded_at"], source_base=scheduled["request"]["source_base"],
+                                   reason=hold.get("message"), exits=hold.get("exits") or [])
     if nomination is None:
         result["admission"] = "not-selected"
     print(json.dumps(result, indent=2, sort_keys=True))

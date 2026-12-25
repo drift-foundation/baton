@@ -261,13 +261,13 @@ def _replay_00a():
 class CorrectionHandoffNeverReadsBlocked(unittest.TestCase):
     """08V (D54): BLOCKED always with a reason; the correction itself (verdict, supersession, admission)
     reads IN PROGRESS / QUEUED / WAITING / ADMITTED with its reason, and `status` and `job status` give
-    one word. An observed agent exit stays BLOCKED with its sentence (00E owner ruling)."""
+    one word. An observed agent exit with no recorded refusal is HANDOFF with its sentence (0AN owner ruling)."""
 
     PENDING = 'correction round 2 pending admission'
     # step: (headline, reason, open admitted attempts, progress cell)
     EXPECTED = {'review running': ('IN PROGRESS', '', 1, 'review/2/2'),
-                # 00E (owner ruling): an observed agent exit is BLOCKED, with its sentence as the reason.
-                'review exited, verdict pending': ('BLOCKED', 'job-a/review: agent exit observed; this phase has not ended', 1, 'review/2/2'),
+                # 0AN (owner 2026-12-24): an observed agent exit with no recorded refusal is HANDOFF, with its sentence.
+                'review exited, verdict pending': ('HANDOFF', 'review: agent exited; recording its hand-in', 1, 'review/2/2'),
                 'verdict recorded': ('WAITING', PENDING, 0, 'review/2/2'),
                 'superseded': ('WAITING', PENDING, 0, 'review/2/2'),
                 'correction queued': ('QUEUED', PENDING, 0, 'review/2/2'),
@@ -391,8 +391,8 @@ class HandoffNeverReadsFailed(unittest.TestCase):
     UNRECORDED = "job-a/implementation: no failure is recorded: this attempt's ending is not recorded yet (runtime quiescent)"
     EXPECTED = {'implementation running': ('IN PROGRESS', ''),
                 'implementation exited, answer not read': ('UNKNOWN', UNRECORDED),
-                # 00E (owner ruling): an observed agent exit whose ending is not recorded is BLOCKED with its sentence.
-                'implementation answered, ending pending': ('BLOCKED', 'job-a/implementation: agent exit observed; this phase has not ended'),
+                # 0AN (owner 2026-12-24): an observed agent exit whose ending is not recorded yet is HANDOFF with its sentence.
+                'implementation answered, ending pending': ('HANDOFF', 'implementation: agent exited; recording its hand-in'),
                 'implementation done, review waiting': ('QUEUED', ''),
                 'review admitted': ('ADMITTED', 'job-a/review: capacity reserved; offer not yet recorded'),
                 'review running': ('IN PROGRESS', '')}

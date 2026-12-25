@@ -47,6 +47,7 @@
   {"module": "pool", "argv": ["pool", "set-temp-space"]},
   {"module": "pool", "argv": ["pool", "set-verification"]},
   {"module": "pool", "argv": ["pool", "set-candidate-cap"]},
+  {"module": "pool", "argv": ["pool", "set-provider-turn"]},
   {"module": "pool", "argv": ["pool", "set-tier"]},
   {"module": "pool", "argv": ["pool", "set-resources"]},
   {"module": "pool", "argv": ["pool", "models"]},

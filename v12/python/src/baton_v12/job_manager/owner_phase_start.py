@@ -301,7 +301,12 @@ def admit(store, custody, authority, selection):
 
     from . import manual_direction
     adoption = None
-    if manual_direction.recovering(custody, selection['candidate']):
+    if manual_direction.handing_in(custody, selection['candidate']):
+        # 0A7: a never-published writer's hand-in; custody's Start froze its checkpoint at the candidate head.
+        retained = manual_direction.handed_in(custody, selection['candidate'])
+        adoption = dict(custody=retained, checkpoint_id=retained['checkpoint_id'],
+            verification=manual_direction.verification(selection['candidate'], selection['evidence'], actor=selection['actor']))
+    elif manual_direction.recovering(custody, selection['candidate']):
         row = custody.operation_record(implementation_recovery.REVIEW_KIND + ':' + operation)
         if row is None or row['state'] != 'committed':
             refuse('manual adoption has no validated retained custody')

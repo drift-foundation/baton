@@ -1471,6 +1471,64 @@ class RemoveAndCheck(InstalledPoolCase):
         self.assertIn("claude-1.plan line 1 is not `worker from-image image cli-build source`", said)
 
 
+    def test_0AD_check_names_each_worker_whose_image_carries_other_worker_code(self):
+        """0AD (field defect 2026-12-24): every instance ran the previous release's worker images under the new host and `pool
+        check` said ready. Each worker image's Baton files are compared with the worker code the installed runtime
+        was released with (its worker-images record's `context_files`); a stale one is NOT READY, naming the steps:
+        the release's images, a team image rebuilt on them, and that worker's `pool upgrade-image`. The images are
+        read by a labelled stand-in for the engine read (`installed_worker.installed`)."""
+        import hashlib
+        from tools import installed_worker
+        self.pair()
+        current = {one["worker_id"]: one["deployment"]["image_digest"] for one in self.configuration()["workers"]}
+        v12 = Path(installed_worker.__file__).resolve().parents[2]
+        names = ("dogfood_entry.py", "claude_agent.py")
+        shipped = Path(self.state, "distro", worker_image_install.RECORD)
+        shipped.write_text(json.dumps(dict(worker_image_install.released(self.write_images()), context_files={
+            "worker/" + name: hashlib.sha256((v12 / "worker" / name).read_bytes()).hexdigest() for name in names})))
+        stale, read = set(), []
+
+        def installed(docker, image):
+            read.append((docker, image))
+            files = {name: (v12 / "worker" / name).read_bytes() for name in names}
+            if image in stale:
+                files["claude_agent.py"] += b"# the previous release's adapter\n"
+            return {"Id": image, "Config": {"Entrypoint": ["python3", "/opt/baton/dogfood_entry.py"]}}, files
+        with mock.patch.object(installed_worker, "installed", side_effect=installed):
+            code, said = self.pool("check", "--instance", self.selector)
+            self.assertEqual(code, 0, said)
+            self.assertEqual(read, [("docker", image) for image in dict.fromkeys(current.values())])
+            stale.add(current["review-1"])
+            code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 1, said)
+        found = [line for line in said.splitlines() if line.startswith("NOT READY")]
+        self.assertEqual(len(found), 1 + (current["impl-1"] == current["review-1"]), said)
+        lines = said.splitlines()
+        at = next(n for n, one in enumerate(lines) if one.startswith("NOT READY stale worker image: worker review-1"))
+        self.assertEqual(lines[at], "NOT READY stale worker image: worker review-1's image does not carry this "
+                         "runtime's worker code (review-1 (image " + current["review-1"] + ": claude_agent.py differs "
+                         "from worker/claude_agent.py)); fix:")
+        # Review r1: the steps are exits, each command whole on its own line; the CLI build is the new image's.
+        self.assertTrue(lines[at + 1].startswith("Build: build the release's worker images"), lines[at + 1])
+        self.assertTrue(lines[at + 2].endswith(" pool install-images --request-id '<new-uuid>' --state '<new state "
+                                               "directory>' --context '<release>/worker-context'"), lines[at + 2])
+        self.assertTrue(lines[at + 3].startswith("Team image: a team image (a toolchain layer on a release image)"))
+        self.assertTrue(lines[at + 4].startswith("Switch review-1: with the instance stopped"), lines[at + 4])
+        self.assertTrue(lines[at + 5].endswith(" pool upgrade-image --instance " + shlex.quote(self.selector)
+                                               + " --worker-id review-1 --from-image " + current["review-1"]
+                                               + " --image '<image>' --cli-build '<cli-build>' --source "
+                                               "'<release>/worker-context'"), lines[at + 5])
+        self.assertIn("first replace <image> and <cli-build> and <release>/worker-context", lines[at + 5])
+        # Review r1 (EDGE): an image that cannot be read is its own finding, never hiding the others.
+        def gone(docker, image):
+            raise installed_worker.Unreadable("docker image inspect exited 1: Error: No such image: " + image)
+        with mock.patch.object(installed_worker, "installed", side_effect=gone):
+            code, said = self.pool("check", "--instance", self.selector)
+        self.assertEqual(code, 1, said)
+        self.assertIn("NOT READY worker review-1's image " + current["review-1"] + " cannot be read to compare its "
+                      "worker code (docker image inspect exited 1: Error: No such image: ", said)
+
+
 class SetVerification(InstalledPoolCase):
     """07Y (Drift P8): `pool set-verification` changes the instance's default verification for Jobs created
     afterwards; earlier Jobs keep theirs. config/pool.json names the default task document (the seed a future first
@@ -2409,6 +2467,68 @@ class TheOverlayCannotChangeAVendor(InstalledPoolCase):
         # And an openai catch-all cannot relabel the anthropic workers.
         place = self.overlay({"models": [{"pattern": "*", "vendor": "openai", "family": "any", "tier": 1, "fitted_for": []}]})
         self.refused_everywhere(place, "vendor is not overridable")
+
+
+class SetProviderTurn(InstalledPoolCase):
+    """Job 0A9 (Drift, 2026-12-24): `pool set-provider-turn SECONDS` is the instance's default provider-turn ceiling
+    (`provider_turn_seconds` in config/pool.json). A Run created afterwards without --provider-turn-seconds takes it
+    and records it as its own setting; Runs created earlier keep theirs and an explicit flag wins. No SECONDS prints
+    the setting; out of range is refused with its runnable fix."""
+
+    RELEASE = TheReleaseTemplate.RELEASE
+    release_pair = TheReleaseTemplate.release_pair
+    fixes = SetVerification.fixes
+    assert_refused = SetVerification.assert_refused
+
+    def turn(self, *seconds):
+        return self.pool("set-provider-turn", "--instance", self.selector, *[str(one) for one in seconds])
+
+    def requested(self, job_id):
+        from baton_v12.job_manager import submission
+        store, _creation = self.rows()
+        return (submission.execution_limits_of(store, job_id)["requested"] or {}).get("provider_turn_seconds")
+
+    def test_a_run_created_after_the_setting_records_it_and_earlier_runs_keep_theirs(self):
+        from baton_v12.job_manager import execution_limits
+        self.release_pair()
+        code, said = self.turn()
+        self.assertEqual(code, 0, said)
+        self.assertIn("provider-turn not set: a Run created without --provider-turn-seconds takes this build's "
+                      "default (" + str(execution_limits.boundary_default("provider_turn")) + " seconds)", said)
+        earlier = self.answered(task="earlier", template=self.RELEASE)["job_id"]
+        code, said = self.turn(14400)
+        self.assertEqual(code, 0, said)
+        self.assertIn("provider-turn 14400 seconds for every Run created from now on", said)
+        self.assertEqual(json.loads(Path(self.state, "config", pool_apply.SETTINGS).read_text())["provider_turn_seconds"],
+                         14400)
+        self.assertIn("already this instance's; unchanged", self.turn(14400)[1])
+        later = self.answered(task="later", template=self.RELEASE)["job_id"]
+        stated = self.answered(task="stated", template=self.RELEASE, provider_turn_seconds=5400)["job_id"]
+        self.assertEqual((self.requested(earlier), self.requested(later), self.requested(stated)), (None, 14400, 5400))
+
+    def test_stating_the_value_the_original_took_replays_it_and_another_value_is_refused(self):
+        """Round 5 (C-a): created with no ceiling and no instance default, then the default set to this build's; a
+        retry stating that value replays the original exactly, and a retry stating another value stays refused."""
+        from baton_v12.contracts import ContractRefusal
+        from baton_v12.job_manager import execution_limits
+        build = execution_limits.boundary_default("provider_turn")
+        self.release_pair()
+        first = self.answered(task="replayed", template=self.RELEASE)
+        self.assertEqual(self.turn(build)[0], 0)
+        again = self.answered(task="replayed", template=self.RELEASE, provider_turn_seconds=build)
+        self.assertEqual((again["job_id"], self.requested(again["job_id"])), (first["job_id"], None))
+        self.assertEqual(self.answered(task="replayed", template=self.RELEASE)["job_id"], first["job_id"])
+        refusal, _said = self.refused(ContractRefusal, task="replayed", template=self.RELEASE,
+                                      provider_turn_seconds=build - 1)
+        self.assertIn("DIFFERENT request", str(refusal))
+
+    def test_out_of_range_is_refused_with_its_fix(self):
+        from baton_v12.job_manager import execution_limits
+        high = execution_limits.MAX_SECONDS
+        said = self.assert_refused(self.turn(high + 1), "SECONDS is the provider-turn ceiling, from 1 up to " + str(high))
+        fix, = self.fixes(said)
+        self.assertEqual(fix[fix.index("pool") + 1:], ["set-provider-turn", "--instance", self.selector, str(high)])
+        self.assertNotIn("provider_turn_seconds", pool_apply.settings_of(self.state))
 
 
 class WorkerCaps(InstalledPoolCase):

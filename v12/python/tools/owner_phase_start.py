@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from baton_v12.authority import Authority, claim_signature
+from baton_v12 import contracts
 from baton_v12.contracts import digest, digest_of_bytes
 from baton_v12.job_manager import JobStore, episodes, owner_phase_start as owner, scheduler, start_withdrawal, submission
 from baton_v12.worker_manager import AuthorityPort, ControlStore, claimed_offers_for
@@ -226,29 +227,40 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             # 09V: the given inputs by the one rule a printed exit is checked against too (`owner_inputs`); the
             # approval-followed review's verification is bound to its pinned design checkpoint.
             design_input = _design_input(jobs, control, rows, stage, line) if stage['kind'] == approval_review else None
-            candidate, evidence = owner_inputs(stage_roles.job_stages(jobs, job_id), stage['kind'], candidate, evidence,
-                                               line=line, pinned=_pinned(control, design_input), actor=actor)
-            profile = stage_execution._profile_of(configuration, None)
-            if line is not None:
-                if line['state'] == 'writing' and not producing:
-                    owner.refuse('review requires a published checkpoint; resume the retained writer phase first')
-                if candidate is not None:
-                    from baton_v12.worker_manager import attempts, review_cycles
-                    original = next((one for one in live if one and one['attempt_id'] == candidate['attempt_id']), None)
-                    if original is None or profile.head_of(line['line_path']) != candidate['head']:
-                        owner.refuse('candidate does not identify the current retained producer and Git head')
-                    fixed = attempts.assignment_of(control, candidate['attempt_id'])
-                    writer = review_cycles.writer_for_attempt(control, attempt_id=candidate['attempt_id'], generation=fixed['generation'])
-                    if writer is None or writer['line_id'] != line['line_id']:
-                        owner.refuse('candidate belongs to another development line')
-            if provider is not None:
-                manual_direction.provider_workers(jobs, stage, provider)
-            if reviewing and not manual_direction.recovering(control, candidate):
-                custody.reviewable(control, line)
-            if manual_direction.adopting(candidate):
-                if not reviewing or not body or not body.strip():
-                    owner.refuse('adoption needs review and a nonblank owner reason')
-                manual_direction.verification(candidate, evidence, actor=actor)
+            # 0A7: a review Start of a still-`writing` line is a hand-in or nothing; every refusal of its inputs names
+            # the hand-in exits (`_hand_in_refusal`).
+            hand_in = line is not None and line['state'] == 'writing' and not producing
+            given = candidate
+            try:
+                candidate, evidence = owner_inputs(stage_roles.job_stages(jobs, job_id), stage['kind'], candidate, evidence,
+                                                   line=line, pinned=_pinned(control, design_input), actor=actor)
+                profile = stage_execution._profile_of(configuration, None)
+                if line is not None:
+                    if hand_in and not manual_direction.handing_in(control, candidate):
+                        _hand_in_refusal(jobs, job_id, stage['kind'], selector_path, 'review requires a published checkpoint, '
+                                         'and the line is still writing with no hand-in of its settled writer')
+                    if candidate is not None:
+                        from baton_v12.worker_manager import attempts, review_cycles
+                        original = next((one for one in live if one and one['attempt_id'] == candidate['attempt_id']), None)
+                        if original is None or profile.head_of(line['line_path']) != candidate['head']:
+                            owner.refuse('candidate does not identify the current retained producer and Git head')
+                        fixed = attempts.assignment_of(control, candidate['attempt_id'])
+                        writer = review_cycles.writer_for_attempt(control, attempt_id=candidate['attempt_id'], generation=fixed['generation'])
+                        if writer is None or writer['line_id'] != line['line_id']:
+                            owner.refuse('candidate belongs to another development line')
+                if provider is not None:
+                    manual_direction.provider_workers(jobs, stage, provider)
+                if reviewing and not manual_direction.recovering(control, candidate):
+                    custody.reviewable(control, line)
+                if manual_direction.adopting(candidate):
+                    if not reviewing or not body or not body.strip():
+                        owner.refuse('adoption needs review and a nonblank owner reason')
+                    manual_direction.verification(candidate, evidence, actor=actor)
+            except contracts.ContractRefusal as error:
+                from baton_v12 import exits
+                if hand_in and manual_direction.adopting(given) and not exits.carried(error):
+                    _hand_in_refusal(jobs, job_id, stage['kind'], selector_path, str(error), error)
+                raise
             selection = owner.request(jobs, authority, job_id, phase, operation_id=operation_id, actor=actor,
                                       body=body, candidate=candidate, evidence=evidence, provider=provider, design_input=design_input)
         try:
@@ -342,6 +354,25 @@ def _start(selector_path, *, job_id, phase, operation_id, body=None, candidate=N
             raise error
 
 
+def _hand_in_refusal(jobs, job_id, review, selector, message, cause=None):
+    """0A7 (Drift 00J): refuse a review Start of a `writing` line (no hand-in, or a hand-in whose candidate or
+    verification is wrong) with MESSAGE and its exits: hand the settled writer's exact kept head in to this review
+    with the owner's verification, or resume the writer it judges."""
+    from baton_v12 import exits
+    from baton_v12.job_manager import job_words, stage_roles
+    stages = stage_roles.job_stages(jobs, job_id)
+    _, producer = owner.producer_of(stages, review)
+    found = [job_words.word_exit('hand in', owner.start_words(stages, job_id, review, selector, body='<reason>'),
+                                 'once the writer attempt is settled, publish its kept head and review it: the '
+                                 'candidate file names the producing attempt and the exact retained head and base with '
+                                 'correction null, and the baton.owner-verification/1 document verifies that head')]
+    if producer is not None:
+        found.append(job_words.word_exit('resume the writer', owner.start_words(stages, job_id, producer['key'], selector, body='<ruling>'),
+                                         'resume the retained ' + producer['key'] + ' phase so its writer publishes'))
+    category, code = (cause.category, cause.code) if cause is not None else ('refused', 'precondition')
+    raise exits.refusal(category, code, message, found) from cause
+
+
 def _failed_input(configuration, jobs, control, authority, selection):
     from baton_v12.job_manager import failure_analysis
     from baton_v12.worker_manager import failure_cause, frozen_output_of
@@ -355,7 +386,9 @@ def _failed_input(configuration, jobs, control, authority, selection):
         if adopt:
             owner.refuse('adoption requires a review of exactly one producer')
         return None
-    prior = selection['producer'] if adopt else selection['prior'][selection['stage_id']]
+    if adopt and manual_direction.handing_in(control, selection['candidate']):
+        return None  # 0A7: custody's Start freezes the never-published writer's head (`custody.prepare`)
+    prior =selection['producer'] if adopt else selection['prior'][selection['stage_id']]
     if adopt:
         from baton_v12.worker_manager import implementation_recovery, review_cycles, attempts
         key = implementation_recovery.REVIEW_KIND + ':' + selection['operation_id']
@@ -420,9 +453,8 @@ def start(selector_path, *, job_id, phase, operation_id, body=None, candidate=No
             answer = owner.request_answer(jobs, request)
             if answer is not None:
                 if 'refusal' in answer:
-                    from baton_v12.contracts import ContractRefusal
-                    refusal = answer['refusal']
-                    raise ContractRefusal(refusal['category'], refusal['code'], refusal['message'])
+                    from baton_v12.job_manager import creation_requests
+                    raise creation_requests.answered_refusal(answer['refusal'])  # with the exits it recorded
                 return answer['receipt']
             if time.monotonic() >= until:
                 return dict(state='pending', request_id=request['request_id'], job_id=job_id,
@@ -441,7 +473,8 @@ def answer_requests(jobs, control, *, clock):
                 owner.refuse('Start request names another serving instance')
             result = _start(request['instance'], **request['operands'], clock=clock)
         except ContractRefusal as error:
-            answer = {'refusal': dict(category=error.category, code=error.code, message=str(error))}
+            from tools.job_manager import refusal_answer
+            answer = {'refusal': refusal_answer(error)}  # its exits travel as data, beside the prose
         except Exception as error:
             # Retain any committed Start intent, custody and routing. One
             # failed request must not terminate the serving manager.
@@ -470,7 +503,7 @@ def operands(argv):
     command_errors.request_id(parser, dest='operation', required=True)
     parser.add_argument('--body')
     parser.add_argument('--provider', help='eligible configured provider for this declared phase')
-    parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; with correction null a review re-reviews it, or adopts a verification-failed producer')
+    parser.add_argument('--candidate', help='JSON exact retained attempt/base/head; with correction null a review re-reviews it, adopts a verification-failed producer, or hands in a settled writer that never published (timed out)')
     parser.add_argument('--verification', help='owner-verification JSON file; retain its exact bytes and digest as evidence')
     parser.add_argument('--evidence', action='append', default=[], help='JSON path/digest reference (repeatable)')
     args = parser.parse_args(argv)
@@ -512,10 +545,13 @@ def _settle_prior(configuration, jobs, control, rows, selected):
                     and model_attribution.provider_failure(control, episode['attempt_id']) is not None
                     and model_attribution.acceptance_of(control, episode['attempt_id']) is None)
         if not non_work and (runtime is None or runtime['execution_runtime'] != 'destroyed'):
-            owner.refuse('Start requires exact prior runtime cessation; attempt '
-                         + episode['attempt_id'] + "'s runtime is "
-                         + ('not recorded' if runtime is None else repr(runtime['execution_runtime']))
-                         + ' and settling that execution is the outstanding obligation')
+            from baton_v12 import exits
+            from baton_v12.job_manager import owner_settlement
+            raise exits.refusal('refused', 'precondition', 'Start requires exact prior runtime cessation; attempt '
+                                + episode['attempt_id'] + "'s runtime is "
+                                + ('not recorded' if runtime is None else repr(runtime['execution_runtime']))
+                                + ' and settling that execution is the outstanding obligation',
+                                owner_settlement.ordinary_exits(jobs, dict(job_id=job_id, phase=row['kind'], attempt_id=episode['attempt_id'])))
         wanted.append(dict(row, **episode, non_work=non_work))
     if not wanted:
         return

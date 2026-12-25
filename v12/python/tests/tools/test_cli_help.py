@@ -1454,9 +1454,10 @@ class TheFinishPageWorksOneIntegrationSequence(unittest.TestCase):
         flat = " ".join((V12 / "docs" / "effective_baton" / "finish-and-archive.md").read_text().split())
         steps = ["job candidate 0AB --instance I --diff /tmp/0AB.diff", "git -C /srv/project write-tree",
                  "git -C /srv/project commit -m 'First change (0AB)'", "job record-integration 0AB --instance I --candidate <0AB head>",
-                 "job finish 0AB --instance I", "job candidate 0AC --instance I --diff /tmp/0AC.diff",
+                 "job candidate 0AC --instance I --diff /tmp/0AC.diff",
                  "git -C /srv/project commit -m 'Second change (0AC)'",
-                 "--repository /srv/project --reference refs/heads/main", "job finish 0AC --instance I",
+                 "--repository /srv/project --reference refs/heads/main",
+                 "Each `job record-integration` above closed its Job `satisfying` and archived it",
                  "An edit of your own (a fix-up, a rename, a merge resolution) is a separate commit after it",
                  "instance repository update --instance I", "`job integrated` and `job mark-done` are low-level"]
         at = [flat.index(one) for one in steps]
@@ -1469,7 +1470,7 @@ class TheFinishPageWorksOneIntegrationSequence(unittest.TestCase):
         purposes = {row.new: row.purpose for row in cli_renames.RENAMES if row.purpose}
         for verb in (("job", "integrated"), ("job", "mark-done")):
             self.assertTrue(purposes[verb].startswith("Low-level: "), purposes[verb])
-            self.assertIn("`job record-integration`, then `job finish`", purposes[verb])
+            self.assertIn("`job record-integration`, which closes and archives the Job", purposes[verb])
         self.assertIn("base, head, tree, author", purposes[("job", "candidate")])
 
 

@@ -448,6 +448,119 @@ class WhatIsNotIdentifiedIsNotReplaced(Fixture):
         self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.old["digest"])
 
 
+class AStaleWorkerImageNeedsReplacementImages(Fixture):
+    """0AD (field defect 2026-12-24): an upgrade without --worker-images keeps every worker image, so each must carry
+    the target's worker code. Here the target has no pins of its own (a runtime from before 0AD) and the
+    worker-context unpacked beside it is compared; the image is read by a labelled stand-in (no engine)."""
+
+    IMAGE = "sha256:" + "5" * 64
+
+    def setUp(self):
+        super().setUp()
+        context = self.source.parent / "worker-context"
+        (context / "worker").mkdir(parents=True)
+        (context / "CONTEXT.json").write_text("{}")
+        self.code = {"dogfood_entry.py": b"the entry of this release\n", "claude_agent.py": b"the adapter of this release\n"}
+        for name, data in self.code.items():
+            (context / "worker" / name).write_bytes(data)
+        contract = {"selection": {"provider": "claude", "cli_build": "2.1.0"}, "adapter": {"provider": "claude"},
+                    "runtime_profile": {"provider": "claude", "image_digest": self.IMAGE}}
+        Path(instance.read(self.places["instance"])["deployment"]).write_text(json.dumps({"workers": [
+            {"worker_id": "claude-1", "role": "implementation",
+             "deployment": {"image_digest": self.IMAGE, "provider_contract": contract}}]}))
+        self.read = []
+
+    def image(self, **files):
+        def read(image):
+            self.read.append(image)
+            return ({"Id": image, "Config": {"Entrypoint": ["python3", "/opt/baton/dogfood_entry.py"]}},
+                    dict(self.code, **files))
+        return read
+
+    def written(self, error):
+        """Review r2: the plan an exit writes, run as printed (its file placeholder named): complete JSON."""
+        import subprocess
+        from baton_v12 import exits
+        [writer] = [one["command"] for one in exits.exits_of(error) if one["label"] == "Plan"]
+        place = self.root / "written-plan.json"
+        subprocess.run([str(place) if word == "<plan.json>" else word for word in writer], check=True)
+        return json.loads(place.read_text())
+
+    def test_a_long_plan_travels_whole_whatever_the_number_of_workers(self):
+        # Review r2: ten workers and one stale image made a plan longer than a bounded prose line, so it was cut
+        # into invalid JSON. The plan's writer is an exit: its command is never cut.
+        from tools import command_errors
+        place = Path(instance.read(self.places["instance"])["deployment"])
+        document = json.loads(place.read_text())
+        other = "sha256:" + "4" * 64
+        for number in range(2, 11):
+            worker = copy.deepcopy(document["workers"][0])
+            worker["worker_id"] = "claude-%02d-with-a-long-name-for-the-plan" % number
+            worker["deployment"]["image_digest"] = other
+            worker["deployment"]["provider_contract"]["runtime_profile"]["image_digest"] = other
+            document["workers"].append(worker)
+        place.write_text(json.dumps(document))
+        stale = {self.IMAGE: {"claude_agent.py": b"the adapter of the previous release\n"}, other: {}}
+        with self.assertRaises(runtime_upgrade.UpgradeRefusal) as raised:
+            self.upgrade(image_reader=lambda image: self.image(**stale[image])(image))
+        self.assertGreater(len(json.dumps(self.written(raised.exception))), command_errors.MAX_DIAGNOSTIC)
+        plan = self.written(raised.exception)
+        self.assertEqual(len(plan["workers"]), 10)
+        self.assertEqual(plan["workers"][0], {"worker": "claude-1", "from_image": self.IMAGE, "image": "<new image ID>",
+                                              "cli_build": "<its CLI build>"})
+        self.assertEqual({row["image"] for row in plan["workers"][1:]}, {other})
+        # Printed as the CLI prints it: the writer's line holds the whole plan.
+        lines = command_errors.exit_lines(raised.exception)
+        self.assertTrue(any(json.dumps(plan, sort_keys=True) in line for line in lines))
+
+    def test_a_stale_image_is_refused_before_anything_changes_naming_the_steps(self):
+        from tools import command_errors
+        with self.assertRaises(runtime_upgrade.UpgradeRefusal) as raised:
+            self.upgrade(image_reader=self.image(**{"claude_agent.py": b"the adapter of the previous release\n"}))
+        said = "\n".join([str(raised.exception)] + command_errors.exit_lines(raised.exception))
+        self.assertUnchanged()
+        self.assertEqual(self.read, [self.IMAGE])
+        self.assertIn("stale worker images: claude-1 (image " + self.IMAGE + ": claude_agent.py differs from "
+                      "worker/claude_agent.py)", said)
+        self.assertIn("pool install-images --request-id '<new-uuid>'", said)
+        self.assertIn('{"source": "<release>/worker-context", "workers": [{"cli_build": "<its CLI build>", '
+                      '"from_image": "' + self.IMAGE + '", "image": "<new image ID>", "worker": "claude-1"}]}', said)
+        self.assertIn("instance upgrade-runtime --instance " + self.places["instance"] + " --distro "
+                      + str(self.source) + " --worker-images '<plan.json>'", said)
+
+    def test_selected_replacement_images_are_judged_against_the_target_not_their_own_source(self):
+        # Review r1 item 1: a --worker-images plan naming an old image with that image's old source qualifies against
+        # its own source; the images the prepared deployment selects are compared with the target too.
+        from tools import adapter_policy_upgrade as policy
+        old = "sha256:" + "6" * 64
+        plan = self.root / "plan.json"
+        plan.write_text(json.dumps({"source": str(self.root / "old-release" / "worker-context"), "workers": [
+            {"worker": "claude-1", "from_image": self.IMAGE, "image": old, "cli_build": "2.1.0"}]}))
+        selected = json.loads(Path(instance.read(self.places["instance"])["deployment"]).read_text())
+        selected["workers"][0]["deployment"]["provider_contract"]["runtime_profile"]["image_digest"] = old
+        selected["workers"][0]["deployment"]["image_digest"] = old
+        batch = dict(request=policy.selection(plan), before=["b"] * 2, after=[{}, selected], qualification={},
+                     previous_adapters={})
+        with mock.patch.object(policy, "prepare", return_value=batch), mock.patch.object(policy, "validate") as checked, \
+                self.assertRaises(runtime_upgrade.UpgradeRefusal) as raised:
+            self.upgrade(image_reader=self.image(**{"claude_agent.py": b"the adapter of the previous release\n"}),
+                         worker_images=plan)
+        checked.assert_not_called()
+        self.assertUnchanged()
+        self.assertEqual(self.read, [old])
+        self.assertIn("the selected replacement images: claude-1 (image " + old + ": claude_agent.py differs",
+                      str(raised.exception))
+        # Review r2: the retry's plan moves the worker from the image it runs NOW, never from the rejected one.
+        self.assertEqual(self.written(raised.exception)["workers"], [
+            {"worker": "claude-1", "from_image": self.IMAGE, "image": "<new image ID>", "cli_build": "<its CLI build>"}])
+
+    def test_an_image_carrying_the_targets_worker_code_is_kept(self):
+        code, said_out = self.upgrade(image_reader=self.image())
+        self.assertEqual(code, 0, said_out)
+        self.assertEqual(self.read, [self.IMAGE])
+        self.assertEqual(instance.manifest(self.places["distro"])["digest"], self.new["digest"])
+
+
 class AnInterruptedUpgradeIsFinishedByTheNextOne(Fixture):
 
     def test_a_crash_between_retiring_and_installing_rolls_forward(self):

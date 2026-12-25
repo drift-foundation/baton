@@ -920,10 +920,10 @@ class DecisionCommandAdmission(unittest.TestCase):
         from tools import job_status
         document = job_status.read(instance.settings(instance.read(self.case.places['instance'])))
         run = next(one for one in document['jobs'] if one['job_id'] == self.case.JOB_ID)
-        # The Run reaches its next state: both phases completed, READY FOR
-        # INTEGRATION. This fixture has no real target repository for
+        # The Run reaches its next state: both phases completed, INTEGRATE.
+        # This fixture has no real target repository for
         # `record-integration`, so the owner completes it with mark-done.
-        self.assertEqual(job_observation.job_view(document, run)['headline'], 'READY FOR INTEGRATION')
+        self.assertEqual(job_observation.job_view(document, run)['headline'], 'INTEGRATE')
         if category == 'cleanup':
             from baton_v12.job_manager import successful_done
             self.command('job mark-done ' + job_observation.run_work_id(run) + ' --instance <instance> --request-id <uuid> --reason <text>')

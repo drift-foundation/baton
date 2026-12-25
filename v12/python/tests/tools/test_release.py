@@ -25,7 +25,7 @@ _DISTRIBUTION = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_DISTRIBUTION))
 sys.path.insert(1, str(_DISTRIBUTION / "src"))
 from tools import broker_contract, instance, release, release_label, stack_command  # noqa: E402
-from tools import worker_image_context, worker_image_install  # noqa: E402
+from tools import installed_worker, worker_image_context, worker_image_install  # noqa: E402
 from tests.tools import release_fixture  # noqa: E402
 
 # 061 (review r2, R3): a printed source recipe names this checkout's v12 justfile by absolute path.
@@ -137,8 +137,12 @@ class TheBuildShipsWorkerImages(Fixture):
         identity = worker_image_context.digest(context / "CONTEXT.json")
         self.assertEqual(record["worker_context"], {"context_sha256": identity})
         shipped = worker_image_install.read(target / "distro" / worker_image_install.RECORD)
+        # 0AD: with the context's own file pins, which the installed runtime judges each worker image by.
         self.assertEqual(shipped, {"schema": worker_image_install.SCHEMA, "context_sha256": identity,
-                                   "providers": record["worker_images"]})
+                                   "providers": record["worker_images"], "context_files": manifest["files"],
+                                   "context_layouts": {provider: installed_worker.layout(context, provider)
+                                                       for provider in ("claude", "codex")}})
+        self.assertEqual(shipped["context_layouts"]["claude"]["worker_inbox.py"], "worker/worker_inbox.py")
         marker = json.loads((_DISTRIBUTION.parent / "worker" / "verifier-layout-marker.json").read_text())
         expected = {"codex": ("c", "0.178.0"), "claude": ("d", "2.1.351")}
         for provider, entry in shipped["providers"].items():

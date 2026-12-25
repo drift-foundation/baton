@@ -58,6 +58,7 @@ from baton_v12.worker_manager import (ControlStore, attempts, boundaries,
 from baton_v12.worker_manager.oci import ENGINES, EnginePort, OciAdapter, _scratch_mount
 
 from tools.user_credentials import SourceRefusal, UserCredentialSources
+from tools import user_credentials
 
 __all__ = ["CONFIG_ENV", "CONFIG_SCHEMA", "LAYOUT_CONFIG_SCHEMA",
            "factory", "operations_from",
@@ -3516,7 +3517,7 @@ class _SingleWorker:
             self.control, launched.attempt_id)
 
     def _credential(self, attempt_id, state, roots, launched=None, *,
-                    seconds=None, starting=False):
+                    seconds=None, starting=False, ceiling=None):
         given = self.given
         if not given["credential_resolution"]:
             return None, None
@@ -3525,7 +3526,7 @@ class _SingleWorker:
             # control store holds no runtime for it, whatever launch intent exists), so the journalled account
             # selection is validated now and the materialization below is bound to exactly that selection.
             # `starting` is the launch path, the only one that goes on to start a runtime over this delivery.
-            credential_provider = self._proved_provider(attempt_id) if starting else None
+            credential_provider = self._proved_provider(attempt_id, ceiling) if starting else None
             root = self.credential_home.volatile_root(attempt_id)
             if self.credential_home.read_state(attempt_id) is not None \
                     or os.path.lexists(root):
@@ -3599,7 +3600,13 @@ class _SingleWorker:
         return None, credentials.OrphanTeardown(
             attempt_id, homes=[self.credential_home])
 
-    def _proved_provider(self, attempt_id):
+    def _ceiling(self, stage):
+        """Job 0A9: the provider-turn ceiling of the Run this stage serves (`user_credentials.RunCeiling`, read through
+        its Job owner), or None when this composition resolves no Job: a brokered or dedicated delivery then refuses."""
+        reader = getattr(getattr(self, "execution_context", None), "ceiling", None)
+        return None if reader is None or stage is None or not stage.get("job_id") else reader(stage["job_id"])
+
+    def _proved_provider(self, attempt_id, ceiling):
         """Job 05U (round 4): the credential provider of THIS attempt's delivery.
 
         A provider composed with `for_attempt` (`account_identities.Delivery`)
@@ -3611,7 +3618,10 @@ class _SingleWorker:
         # Owner ruling 2026-12-24: named with the credential root it delivers into, so a lease this attempt left
         # behind (a crash between materialization and its runtime start) never blocks its own retry.
         holder = self.credential_home.volatile_root(attempt_id) if getattr(self, "credential_home", None) is not None else None
-        return self.credential_provider if bound is None else bound(attempt_id, holder=holder)
+        # Job 0A9: EVERY delivery carries the Run's ceiling, a direct (bootstrap) provider's included.
+        if bound is None:
+            return user_credentials.for_run(self.credential_provider, ceiling)
+        return bound(attempt_id, holder=holder, ceiling=ceiling)
 
     def _recovered(self, attempt_id, state, roots, launched=None, *,
                    seconds=None):
@@ -3739,7 +3749,7 @@ class _SingleWorker:
         if self.given["credential_resolution"] and attempt_runtime_of(self.control, attempt_id)["execution_runtime"] == "not-started":
             # Job 05U (round 4): asked BEFORE anything is prepared, so a held delivery prepares nothing. An
             # ordinary refusal, like a pending provider home below: the stage stays claimed and is asked again.
-            self._proved_provider(attempt_id)
+            self._proved_provider(attempt_id, self._ceiling(stage))
         try:
           try:
             return self._prepared(stage, row, attempt_id)
@@ -4150,7 +4160,7 @@ class _SingleWorker:
         delivery = None
         adapter = None
         try:
-            delivery, orphan = self._credential(attempt_id, state, roots, launched, starting=True)
+            delivery, orphan = self._credential(attempt_id, state, roots, launched, starting=True, ceiling=self._ceiling(stage))
             self.checkpoint("credential")
             # W71917: RE-PROVED IMMEDIATELY BEFORE THE START, and this is the
             # gate the ruling asks for. Everything between composition and here
@@ -6635,6 +6645,8 @@ def job_execution_reader(job_store):
             runtime_policy_digest=runtime_policy_digest)
 
     reader.for_snapshot = job_execution_reader
+    # Job 0A9: and THE RUN'S PROVIDER-TURN CEILING every credential delivery must outlive, through the same owner.
+    reader.ceiling = lambda run: user_credentials.RunCeiling.of_run(job_store, run)
     # 05J: AND THE ONE TEMP-SPACE CAPABILITY over the same owner, bound to the
     # worker's own workspace storage by the composition that uses it.
     reader.temp_space = lambda storage: _TempSpaceOwner(job_store, storage)

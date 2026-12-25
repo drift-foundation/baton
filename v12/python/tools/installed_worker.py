@@ -113,23 +113,68 @@ def _digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def _pinned(source, path):
+    """The digest of source path `path` in `source` (a directory or a runtime's pins), or None when it has none."""
+    if isinstance(source, dict):
+        return source["files"].get(path)
+    place = Path(source) / path
+    return _digest(place.read_bytes()) if place.is_file() else None
+
+
+def _origin(source, name, expected=None):
+    """(source path, digest) of installed `name` in `source` -- a v12 tree or worker-context directory, or the pins
+    a runtime carries (`runtime_pins`) -- or None when it provides none. A name the recipe's `layout` (`expected`)
+    installs is its source path there; any other is looked up under SOURCES."""
+    paths = [expected[name]] if expected and name in expected else [root + "/" + name for root in SOURCES]
+    return next(((path, _pinned(source, path)) for path in paths if _pinned(source, path) is not None), None)
+
+
+def layout(source, provider):
+    """0AD: {name under /opt/baton: source path} of every file `provider`'s recipe installs there
+    (`worker_image_context.installed_layout` of its COPY lines), or None when the source names no recipe for it.
+    A runtime's pins carry it (`context_layouts`); a worker-context names its recipe in CONTEXT.json; a v12 tree's
+    is `worker/Dockerfile.<provider>`, read through its `.dockerignore`."""
+    from tools import worker_image_context as context
+    if isinstance(source, dict):
+        return (source.get("layouts") or {}).get(provider)
+    root = Path(source)
+    try:
+        recipe = ((json.loads((root / "CONTEXT.json").read_bytes()).get("providers") or {}).get(provider) or {}).get(
+            "dockerfile") if (root / "CONTEXT.json").is_file() else "worker/Dockerfile." + provider
+    except ValueError:
+        recipe = None
+    if not recipe or not (root / recipe).is_file():
+        return None
+    text = (root / recipe).read_text()
+    names = []
+    for name in context.copy_sources(text):
+        found = root / name
+        names += ([one.relative_to(root).as_posix() for one in found.rglob("*") if one.is_file()] if found.is_dir()
+                  else [name])
+    patterns = (root / ".dockerignore").read_text() if (root / ".dockerignore").is_file() else ""
+    return context.installed_layout(names, text, INSTALLED, patterns)
+
+
 def compare(source, inspected, files, provider):
-    """Judge one image's installed tree against a v12 source tree."""
-    source = Path(source)
+    """Judge one image's installed tree against a source (`_origin`'s: a directory or a runtime's pins): every
+    measured file equal, and (0AD) every file its recipe installs there present (`layout`)."""
     measured, unmatched, problems = {}, [], []
+    expected = layout(source, provider) or {}
     for name in sorted(files):
-        origin = next((source / root / name for root in SOURCES if (source / root / name).is_file()), None)
+        origin = _origin(source, name, expected)
         if origin is None:
             unmatched.append(name)
             continue
-        wanted = origin.read_bytes()
-        measured[name] = {"installed": _digest(files[name]), "source": _digest(wanted),
-                          "source_path": str(origin.relative_to(source)), "equal": files[name] == wanted}
-        if files[name] != wanted:
-            problems.append(name + " differs from " + str(origin.relative_to(source)))
+        installed_digest = _digest(files[name])
+        measured[name] = {"installed": installed_digest, "source": origin[1], "source_path": origin[0],
+                          "equal": installed_digest == origin[1]}
+        if installed_digest != origin[1]:
+            problems.append(name + " differs from " + origin[0])
+    for name in sorted(set(expected) - set(files)):
+        problems.append(name + " is not installed at " + INSTALLED + " (the source has " + expected[name] + ")")
     required_entry, adapters = PROVIDER_LAYOUTS[provider]
     for name in adapters:
-        if name not in measured:
+        if name not in measured and name not in expected:
             problems.append(name + " is not installed at " + INSTALLED)
     entrypoint = (inspected.get("Config") or {}).get("Entrypoint")
     entry = None
@@ -153,6 +198,54 @@ def measure(deployment, source, *, docker="docker"):
         report["workers"].append(dict(compare(source, inspected, files, provider), worker_id=worker_id, provider=provider, image=image))
     report["qualified"] = all(one["qualified"] for one in report["workers"])
     return report
+
+
+def runtime_pins(distro):
+    """0AD: the worker code the runtime at `distro` was released with -- {"files": {context path: digest},
+    "layouts": {provider: `layout`}}, the `context_files` and `context_layouts` its own worker-images record
+    carries (bound by the runtime digest) -- or None when it carries none (a runtime built before 0AD, or a
+    development build)."""
+    from tools import worker_image_install
+    held = worker_image_install.read(Path(distro) / worker_image_install.RECORD) or {}
+    files = held.get("context_files")
+    if type(files) is not dict:
+        return None
+    return {"files": {name: "sha256:" + value for name, value in files.items()},
+            "layouts": held.get("context_layouts") if type(held.get("context_layouts")) is dict else {}}
+
+
+def provider_workers(deployment):
+    """The workers of a deployment document that run a provider (they carry a provider contract)."""
+    return [w for w in deployment["workers"] if w["deployment"].get("provider_contract")]
+
+
+def stale(deployment, source, *, read=None, unreadable=None):
+    """0AD: THE ONE JUDGEMENT of whether a worker image carries a release's worker code. Every provider worker of
+    `deployment` whose pinned image's Baton files (`read(image)`: `installed` from the engine by default) are not
+    `source`'s, by `compare` -- a release image and a team image (a toolchain layer on a release's image) alike,
+    judged by their files, never by a name. [{worker_id, provider, image, problems}] in deployment order; each
+    image is read once. An image that cannot be read raises Unreadable, or, given an `unreadable` list, is
+    appended to it as {worker_id, image, reason} and the others are still judged."""
+    read = read or (lambda image: installed("docker", image))
+    workers = provider_workers(deployment)
+    if not workers:
+        return []
+    held, found = {}, []
+    for worker_id, provider, image in configured({"workers": workers}):
+        if image not in held:
+            try:
+                held[image] = read(image)
+            except Unreadable as failure:
+                if unreadable is None:
+                    raise
+                held[image] = failure
+        if isinstance(held[image], Unreadable):
+            unreadable.append(dict(worker_id=worker_id, image=image, reason=str(held[image])))
+            continue
+        judged = compare(source, *held[image], provider)
+        if not judged["qualified"]:
+            found.append(dict(worker_id=worker_id, provider=provider, image=image, problems=judged["problems"]))
+    return found
 
 
 def main(argv=None, *, stream=None):

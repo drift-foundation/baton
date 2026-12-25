@@ -5,7 +5,8 @@ mailbox and a post on the Job it is about. Owner approval 2026-12-23 (Job 092, d
 earlier ruling that kept teams apart (RULINGS.md:1189). DESIGN.md, "Cross-team mail", is the normative summary.
 
 This release covers the format, the mailbox, the registry, `mail setup`, sending (slice M1), receiving (slice M2)
-and delivery to workers (slice M3, "Delivery to workers"). The status display comes later. See "What comes later".
+delivery to workers (slice M3, "Delivery to workers") and the display (slice M4, "Seeing the mail"). See "What comes
+later".
 
 ## Setting up
 
@@ -172,7 +173,78 @@ and prints itself to rerun once that is repaired. The manager says it once per r
 
 **Turn state** is derived from a thread's records (`mail.turn`): the messages for us are the incoming ones no later
 outgoing message answers (`in_reply_to`), the ones waiting are the outgoing ones not answered, and the thread is
-closed when its last message closes it. M4 shows it.
+closed when its last message closes it. M4 shows it ("Seeing the mail").
+
+## Seeing the mail
+
+Every Job's mail is counted from its records by one function (`mail.counts`): **total** is every mail post of its
+`mail-*` threads, in and out; **new** is the messages for us (incoming, no reply of ours answers them yet). The status
+snapshot copies only line 1 of each mail post, the record, so the count costs no message bodies; each Job with mail
+carries `mail = {total, new, waiting}`. A closed Job's thread continues on a new Job holding a copy of its history, so
+a closed Job keeps its total and counts nothing new or waiting: each message is counted once. Every view (status,
+the TUI list and Messages tab, `mail show --job`) reads this one rule (`mail.owes`).
+
+- **TUI Jobs list.** A `MAIL` column `total/new`, e.g. `3/1`, in the cells the team and project gave back. It is
+  blank for a Job without mail, and it blinks while new > 0 and stops once our reply answers. The header says
+  `· N for us` (the new messages of every Job) and `· N waiting intake`, or `mail unknown` when the mail could not
+  be read. Key `f` lists only the Jobs with new mail, whatever the label filter;
+  `f` again returns to the label filter's list.
+- **TUI Details.** The Messages tab tells the whole conversation, `2 Messages T/N` showing the Job's published MAIL total/new (the TUI counts no mail of its own). Each
+  mail message names its message id (what `mail send --reply-to` takes), its thread and its turn (`for us`,
+  `waiting for TEAM`, `answered`; none on a closed Job; `closes the thread`, `reopens the thread`) and each attempt it reached: `delivered to N` (at launch), `published to N` (into its exchange
+  during its turn; its phase-start page is not its turn), `handled by N` (its catch-up report). A received message the Run never handled says `not handled
+  by this Run (holds READY)`. A Job without a Run says `Mail: 3 messages, 1 new for us` in its information.
+- **`mail show --job J`.** The Job's whole mail conversation as JSON, thread by thread: the thread, the other team,
+  `for_us`, `waiting`, `closed`, `reopened_by` and every message whole with its record. A read.
+- **`status`.** One line by the counts, when there is mail or a mailbox is set up:
+
+      mail       team ours; 2 for us in 1 Job; 1 waiting for other teams; 1 waiting intake
+
+  It adds `bad` and `publication not confirmed` mailbox entries and the Runs held by mail they never handled, when
+  there are any. The instance member `mail` = `{team, waiting_intake, bad, unconfirmed, for_us, jobs, waiting,
+  held_unhandled}` is composed once, by the shared status read, over every Job before any filter; `status`,
+  `status --json`, the publisher behind the TUI and a replayed snapshot (`--snapshot`) all read that one member, and
+  no filter changes it. A mailbox change alone (a new intake) makes the publisher read again, like a store write.
+  The mailbox is read only while this instance owns its team's mail. When the mailbox or the Jobs cannot be read the
+  member is `{team?, unavailable}` with the reason and no count at all. Each Job with mail has a `Mail:` line.
+  `baton status --for-us` (and the TUI's `f`) lists only the Jobs with new mail; when the mail cannot be read it says
+  the mail is unknown, never that there is none. With none, it says `No Jobs with new mail for us`.
+
+**What each side sees.** Both teams count the same messages, each from its own records:
+
+| Step | Sender's instance | Receiver's instance |
+| --- | --- | --- |
+| Five questions sent | `5/0`; `5 waiting for other teams` | `5 waiting intake`; no Job yet |
+| Received | unchanged | `5/5` blinking; `5 for us in 1 Job` |
+| One reply answering all five | the Job still `5/0`; `1 waiting intake` | `6/0`; `1 waiting for other teams` |
+| The reply received | `6/1` blinking; `1 for us in 1 Job` | unchanged |
+
+"Waiting intake" counts every entry in the mailbox's `new/`, including one already recorded on a Job whose intake
+stopped before moving it to `done/`. The serving manager receives them, or `mail receive` does while the stack is
+stopped. A recorded message whose publication was interrupted counts as `publication not confirmed` on the sender
+until the manager publishes its copy ("The manager's other mail chores"), or the send's rerun does. A send stopped
+before recording waits for its rerun.
+
+**Published and live counts.** Each view reads its own source:
+- `status`, `status --for-us` and `status --json` read the stores live;
+- `status --snapshot` replays the last publication;
+- the TUI's Jobs list, its header and `f` read the publisher's snapshot while a publisher may be running, and
+  otherwise read live;
+- the Messages tab's count `T/N` is the Job's published mail, the same as its MAIL cell; the TUI counts no mail
+  of its own. The tab's message list reads the Job's posts live.
+
+Until the next publication a published view can differ from a live one. Right after a reply, the TUI list and the
+Messages tab's count may still show `5/5` while `status` and the tab's message list show the reply.
+
+**After a move.** The old instance no longer reads the team's mailbox:
+- its `status` line says `team T; mailbox not read here:` and why;
+- its TUI header says `mail unknown`;
+- it shows no instance-level mail count.
+
+Its Jobs keep their own counts from their records: the MAIL cell, its blinking and each Job's `Mail:` line.
+
+The new instance counts the loaded Jobs' mail at once. It shows the messages still in `new/` as waiting intake until
+it receives them.
 
 ## Delivery to workers
 
@@ -209,7 +281,7 @@ every post the Job holds is published to the Run and the Authority position is r
 cutoff, once; status, integration and a recovery compare each message's Authority position with that recorded
 cutoff and never look again. With no mail set up nothing is received, no lock is taken and nothing holds the Run;
 mail set up but unusable holds the acceptance until `mail setup` repairs it. Every message recorded before the acceptance
-committed is up to the cutoff and holds READY FOR INTEGRATION until it is settled by name: a launch of the Run
+committed is up to the cutoff and holds INTEGRATE back until it is settled by name: a launch of the Run
 delivered it (its id is in the delivered conversation), the worker's catch-up report names the inbox entry that
 carries it, or the owner settles it. Nothing else settles a message: no closing message in either direction, no
 later message, no reply, no summary. Mail recorded after the cutoff, whatever the ending's cleanup or a recovery
@@ -306,5 +378,4 @@ Rules for every mailbox:
 
 ## What comes later
 
-- **M4, display.** The status `mail` member, details, the Jobs list `MAIL` column and the "for us" filter.
 - **Later.** Transition receipts and the worker outbox.

@@ -18,4 +18,4 @@ The other commands do not do this:
 - `job schedule` starts only a Job that has never had a Run. A cancelled Job shows PARKED, but it had a Run, so `job schedule` refuses it, naming these commands.
 - `job revise` changes the text only while the Job is parked with no Run.
 
-`job finish` needs every Run of J to be terminal. A Run READY FOR INTEGRATION or held by you is completed first with `job complete-run J --run R --message <text>`; `job finish` names that command for each such Run.
+`job finish` needs every Run of J to be terminal. A Run at INTEGRATE or held by you is completed first with `job complete-run J --run R --message <text>`; `job finish` names that command for each such Run.

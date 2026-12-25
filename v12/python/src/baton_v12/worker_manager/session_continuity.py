@@ -88,9 +88,14 @@ UNJUDGED = "judgement-refused"
 ABANDON_MEMBERS = ("schema", "attempt_id", "requested", "reason", "declaration", "session_record_digest")
 # The reason every manager-made abandonment declares, and every label reads.
 DISCARDED = "resume discarded: "
-# A resume whose worker (or container) died inside the resumed turn. Stopgap
-# until Job 05T reconciles such an attempt itself.
+# A decided resume whose preparing manager is PROVED ended before the attempt started (`abandon_interrupted`).
+# Job 0AE: never read from a worker's ledger -- an unanswered invocation start proves no restart (a worker can
+# return without logging an invocation). Stopgap until Job 05T reconciles such an attempt itself.
 INTERRUPTED = "interrupted by restart"
+# Job 0AE: a decided resume whose worker completed its turn(s) and wrote no outcome line. It dispatched no resume
+# (no probe), so it ran the fresh vector: a fresh attempt whose results are kept; context reuse just did not happen.
+UNREPORTED = "the worker reported no resume outcome"
+NO_OUTCOME = UNREPORTED + "; its image may predate this runtime"
 KINDS = ("turn", "probe", "fresh", "repair", "catchup")
 STATES = ("measured", "incomplete", "unavailable")
 MAX_INVOCATIONS = 8
@@ -148,7 +153,7 @@ def _ledger(selected, attempt):
         raw = None
     if raw is None:
         return [], None, False
-    invocations, settled, complete, starts = [], None, True, 0
+    invocations, settled, complete, starts, probed = [], None, True, 0, False
     for line in raw.split(b"\n"):
         if not line.strip():
             continue
@@ -189,11 +194,28 @@ def _ledger(selected, attempt):
             # dispatched; a start no invocation line answers is an invocation
             # whose usage was never measured.
             starts += 1
+            probed = probed or event["kind"] == "probe"
         else:
             complete = False
     if starts > len(invocations):
         complete = False
+    if settled is None:
+        settled = _unreported(invocations, complete, probed)
     return invocations, settled, complete
+
+
+def _unreported(invocations, complete, probed):
+    """Job 0AE: what a ledger WITHOUT an outcome line proves, as a settled member, or None when it proves nothing.
+
+    One rule for every stage. A worker that answered every invocation it started, started no resume (no probe,
+    by its start lines or its invocation lines) and completed a turn ran the fresh vector: `fresh` with
+    NO_OUTCOME (an image older than this runtime writes no outcome line for a stage it does not resume).
+    Anything else proves neither a resume nor a restart (`_composed` discards it as UNREPORTED). `reported`
+    False marks it as the host's reading, not the worker's report."""
+    if complete and not probed and not any(one["kind"] == "probe" for one in invocations) \
+            and any(one["kind"] in ("turn", "fresh") and one["completed"] for one in invocations):
+        return {"outcome": "fresh", "requested": None, "reason": NO_OUTCOME, "reported": False}
+    return None
 
 
 def _state(states):
@@ -229,12 +251,11 @@ def _composed(selected, attempt, decision, invocations, settled, complete):
                   and all(one["completed"] and one["ok"] and one["session_id"] == requested
                           for one in invocations if one["kind"] in ("repair", "catchup")))
         if settled is None:
-            # The worker (or its container) died inside the resumed turn: no
-            # outcome line was ever written. Stopgap until Job 05T reconciles
-            # such an attempt itself: it is labelled, it ends the way any
-            # interrupted attempt ends, and whatever attempt comes next is
-            # decided fresh.
-            outcome, reason = "discarded", INTERRUPTED
+            # No outcome line and nothing proved (no ledger, an unreadable
+            # line, an unanswered start, a probe that left no outcome):
+            # never called a restart (Job 0AE). It ends the way any unproved resume ends, and
+            # whatever attempt comes next is decided fresh.
+            outcome, reason = "discarded", UNREPORTED
         elif settled["outcome"] == "resumed" and proved and settled["requested"] == requested and complete:
             outcome, reason = "resumed", None
         elif settled["outcome"] == "fresh" and not probes and complete:
@@ -817,6 +838,7 @@ def attribution_binding(control, attempt):
     invocations, settled, complete = _ledger(selected, attempt)
     probes = [one for one in invocations if one["kind"] == "probe"]
     return {"outcome": settled["outcome"] if settled is not None else None,
+            "reported": settled is None or settled.get("reported", True),
             "complete": complete,
             "probe": probes[-1] if probes else None}
 

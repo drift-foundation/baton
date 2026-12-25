@@ -66,8 +66,7 @@ def probe(root):
     return PROBE % str(root)
 
 
-def provider_workers(deployment):
-    return [w for w in deployment["workers"] if w["deployment"].get("provider_contract")]
+provider_workers = images.installed_worker.provider_workers
 
 
 def probe_operand(worker):

@@ -340,14 +340,18 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
         row = run_row(snapshot.document, job, observed)
         observed = row["observed"]
         front = (row["display"] + " ") if row["display"] else ""
+        # 0AF/0AO (owner 2026-12-24, model and view): the JOB line carries the status words; under it, exactly what
+        # the model gives -- the index reason (the TUI sub-row's text), then `run_row`'s detail. The view chooses
+        # nothing; it only prints an exactly repeated line once (`_said_once`).
+        said = set()
+        detail = [line for line in [job_observation.index_reason(observed)] + row["detail"] if line and _said_once(said, line)]
         lines.append("JOB " + front + observed["job_name"] + " | " + observed["project_name"] + " | " + observed["team_name"]
                      + "   submission " + str(job.get("submission_id") or UNKNOWN)
                      # 04N: the Run's counts are their own field BEFORE the
                      # headline, which stays the row's last field.
                      + ("   " + observed["progress"] if observed["progress"] else "")
-                     + "   " + row["words"]
-                     + (" · " + job_observation.index_reason(observed) if job_observation.index_reason(observed) else ""))
-        lines.extend("  " + line for line in row["detail"])
+                     + "   " + row["words"])
+        lines.extend("  " + line for line in detail)
         if earlier.get(job.get("job_id")):
             lines.append("  " + job_archive.earlier_line(earlier[job["job_id"]]) + " (Run detail: view --run RUN_UUID)")
         lines.append("  Run age " + job_observation.job_age(job, observed_at))
@@ -393,9 +397,16 @@ def render_list(snapshot, *, now, width=100, wall_now=None,
             if isinstance(one.get("worker_identity"), str):
                 lines.append("      " + one["worker_identity"])
 
-            if one["reason"]:
+            if one["reason"] and _said_once(said, one["reason"]):
                 lines.append("      " + one["reason"])
     return lines
+
+
+def _said_once(said, line):
+    """0AO: True the first time `line` is said for this Job (`said`, the Job's lines so far); an exact repeat only."""
+    seen = line in said
+    said.add(line)
+    return not seen
 
 
 def _banner(snapshot, now, wall_now=None, stale_seconds=None):

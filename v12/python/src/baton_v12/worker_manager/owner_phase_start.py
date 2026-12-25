@@ -189,14 +189,19 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
     phase = selection['stage_kind']
     candidate = selection['candidate']
     reviewing = _reviewing(selection)
-    if reviewing:
+    # 0A7 (Drift 00J): a review Start adopting the exact candidate of a writer that never published hands it in: the
+    # never-released-writer freeze below publishes its checkpoint, then the review opens on it. A freeze interrupted
+    # after its recovery act committed (`freezing`) resumes through the same call, which replays that act.
+    from ..job_manager.manual_direction import adopting
+    handing_in = reviewing and line is not None and line['state'] in ('writing', 'freezing') and adopting(candidate)
+    if reviewing and not handing_in:
         reviewable(store, line)
     if line is None:
         if reviewing or candidate is not None:
             refuse('the selected phase has no retained candidate')
         return store.transact(operation, kind, signature, lambda _: {'line_id': None})
-    if line['state'] == 'writing':
-        if reviewing:
+    if line['state'] == 'writing' or handing_in:
+        if reviewing and not handing_in:
             refuse('a writing line must first resume its retained writer phase')
         if candidate is None and _unstarted_writer(store, selection) is not None:
             # Work 030 (owner, pilot gate): a writer whose runtime never
@@ -232,12 +237,16 @@ def prepare(store, *, selection, profile, retention_policy_digest, recovery=None
             original = candidate['attempt_id']
         if candidate is not None:
             fixed = attempts.assignment_of(store, original)
-            if original not in [one['attempt_id'] for one in selection['prior'].values()]:
+            # A hand-in's producer is the adoption's recorded producer episode; a review Start advances only its review.
+            owned = [selection['producer']] if handing_in else selection['prior'].values()
+            if original not in [one['attempt_id'] for one in owned if one]:
                 refuse('the retained candidate belongs to another attempt')
             checkpoint = review_cycles.freeze_unreleased_recovered_checkpoint(
                 store, attempt_id=original, generation=fixed['generation'], profile=profile,
                 candidate={key: candidate[key] for key in ('base', 'head')}, retention_policy_digest=retention_policy_digest)
             line = review_cycles.line_of(store, checkpoint['line_id'])
+            if handing_in:
+                reviewable(store, line)
     checkpoint = None if line['current_checkpoint_id'] is None else review_cycles.checkpoint_of(store, line['current_checkpoint_id'])
     if candidate is not None and recovery is None:
         if checkpoint is None or any(checkpoint['evidence'][key] != candidate[key] for key in ('base', 'head')):

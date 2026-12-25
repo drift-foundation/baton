@@ -722,7 +722,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         return shlex.split(line[line.index('baton-v12-stack '):])[1:]
 
     def test_07h_field_archived_ready_run_completes_finishes_and_frees_its_worker(self):
-        """07H round 3 item 7, the field case (12 closed archived Jobs). The Run reaches READY FOR INTEGRATION
+        """07H round 3 item 7, the field case (12 closed archived Jobs). The Run reaches INTEGRATE
         through the real owners (a real accepted review verdict, recorded the way review records it). The Job is
         then closed satisfied-elsewhere and archived as the pre-07H build did: SIMULATED, that build's archive
         never asked `admission_drain.run_states` (this build refuses it, as asserted first). The candidate's
@@ -829,7 +829,7 @@ class OwnerCommentedClosure(unittest.TestCase):
         return [('Delivered on main at ' + 'b' * 40) if one == '<text>' else one for one in argv]
 
     def test_07h_repeat_archive_of_an_archived_job_with_a_non_terminal_run_refuses_then_completes(self):
-        """07H round 4 (a). The historical state of the field test (a READY FOR INTEGRATION Run through the real
+        """07H round 4 (a). The historical state of the field test (an INTEGRATE Run through the real
         owners; the Job closed, then archived by the pre-07H build: SIMULATED, its archive never asked
         `run_states`). A repeat `job archive` refuses naming the Run and printing complete-run; the printed
         command (its <text> filled) succeeds; `job archive` then answers already archived."""

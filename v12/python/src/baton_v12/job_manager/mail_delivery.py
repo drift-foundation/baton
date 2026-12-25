@@ -16,7 +16,7 @@ THREE GUARANTEES, each read from records that already exist, never from a worker
 * NO FALSE READY (`unhandled`): an incoming message recorded on the Job before the delivery verdict committed --
   at or below the Authority position the verdict records in its own transaction (`at_verdict`, `cutoff`, sampled
   under the intake lock) -- holds the Run before
-  READY FOR INTEGRATION until it is handled, and only BY NAME: delivered at a launch of the Run (`conversation.message_ids` of
+  INTEGRATE until it is handled, and only BY NAME: delivered at a launch of the Run (`conversation.message_ids` of
   what an attempt was delivered), named handled by an attempt's retained catch-up attachment
   (`attachments/inbox-catchup.json`, through the inbox entry that carries it), or settled by the owner (`mail
   settle`, `settle`). Nothing else settles anything -- no closing message, later message or reply. Status and
@@ -32,6 +32,7 @@ from .. import mail
 from ..contracts import ContractRefusal
 from ..provider_policy import conversation as _conversation
 from ..records import read_rows
+from ..status_words import INTEGRATE
 from . import main_thread
 from .store import job_signature
 
@@ -293,6 +294,46 @@ def launch_delivered(control, attempt_id):
     return _conversation.message_ids(document.get("conversation")) if type(document) is dict else []
 
 
+def mail_publications(store, job_id):
+    """092 M4: THE MAIL OF RUN `job_id`'s INBOX JOURNAL: `[(sequence, record, position)]`, each message once (its first
+    publication), in sequence order -- `record` its post record (`mail.post_record`), `position` its Authority
+    position (None when the publication recorded none). `unhandled`, `published_to` and `handled_by` read it."""
+    from .worker_inbox import PUBLICATION, MAIL
+    rows, seen = [], set()
+    for one in sorted(main_thread._records(store, PUBLICATION, job_id), key=lambda one: one["sequence"]):
+        entry = one["entry"]
+        origin = entry.get("origin") or {}
+        if entry.get("kind") == MAIL and origin.get("kind") == "mail":
+            row = mail.post_record(origin.get("thread"), entry.get("body"))
+            if row is not None and row["message_id"] not in seen:
+                seen.add(row["message_id"])
+                rows.append((one["sequence"], row, one.get("position")))
+    return rows
+
+
+def published_to(store, job_id, attempt_id, publications):
+    """092 M4: the mail message ids of `publications` (`mail_publications`) published into attempt `attempt_id`'s
+    inbox exchange during its turn (`worker_inbox.published`'s delivery records), in sequence order. Its phase-start
+    page is not its turn: that page is frozen before the launch (`worker_inbox.phase_start`) and a refused launch never
+    read it; what the launch carried is `launch_delivered`."""
+    from .worker_inbox import DELIVERY
+    sent = {number for one in main_thread._records(store, DELIVERY, job_id) if one["attempt_id"] == attempt_id
+            for number in one["sequences"]}
+    start = store.operation_record("worker-inbox.start:" + attempt_id)
+    if start is not None and start["state"] == "committed":
+        sent -= {entry["sequence"] for entry in json.loads(start["result"])["page"]["entries"]}
+    return [row["message_id"] for sequence, row, _ in publications if sequence in sent]
+
+
+def handled_by(control, attempt_id, publications):
+    """092 M4: the mail message ids of `publications` attempt `attempt_id` marked handled in its sealed catch-up
+    attachment (`_handled`), in sequence order; [] when it retained none or it cannot be read."""
+    if not publications:
+        return []
+    handled = _handled(control, attempt_id)
+    return [row["message_id"] for sequence, row, _ in publications if sequence in handled]
+
+
 def unhandled(store, control, job_id):
     """THE ONE RULE (plan 3.3): the incoming messages of Run `job_id` it never handled, as
     [{message_id, thread_id, team, sequence}] in arrival order ([] when none). The messages are those published to the
@@ -301,21 +342,13 @@ def unhandled(store, control, job_id):
     is settled only BY NAME: an attempt of the Run was delivered it at launch (`conversation.message_ids`), an
     attempt's retained catch-up attachment names the inbox entry that carries it, or the owner settled it (`settle`).
     Nothing else settles anything: no closing message, in either direction, no later message and no reply."""
-    from .worker_inbox import PUBLICATION, MAIL
     bound = cutoff(store, control, job_id)
     if bound is not None and not bound["mailbox"]:
         return []  # accepted with no mail set up: nothing could be received, so nothing holds it
     limit = None if bound is None else bound["position"]
-    published = sorted(main_thread._records(store, PUBLICATION, job_id), key=lambda one: one["sequence"])
-    rows, positions = [], {}
-    for one in published:
-        entry = one["entry"]
-        origin = entry.get("origin") or {}
-        if entry.get("kind") == MAIL and origin.get("kind") == "mail":
-            row = mail.post_record(origin.get("thread"), entry.get("body"))
-            if row is not None and all(row["message_id"] != seen["message_id"] for _, seen in rows):
-                rows.append((one["sequence"], row))
-                positions[row["message_id"]] = one.get("position")
+    publications = mail_publications(store, job_id)
+    rows = [(sequence, row) for sequence, row, _ in publications]
+    positions = {row["message_id"]: position for _, row, position in publications}
     named = {one["message_id"] for one in main_thread._records(store, SETTLED, job_id)}
     # Compared by AUTHORITY position; a publication that recorded none is counted (held rather than missed).
     waiting = [(sequence, row) for sequence, row in rows if row["dir"] == "in" and row["message_id"] not in named
@@ -328,10 +361,8 @@ def unhandled(store, control, job_id):
             named.update(launch_delivered(control, attempt))
         except (ContractRefusal, ValueError):
             continue  # an unreadable delivery delivered nothing this rule can count
-    handled = set()
     for attempt in attempts:
-        handled |= _handled(control, attempt)
-    named.update(row["message_id"] for sequence, row in rows if sequence in handled)
+        named.update(handled_by(control, attempt, publications))
     return [dict(message_id=row["message_id"], thread_id=row["thread_id"], team=row["team"], sequence=sequence)
             for sequence, row in waiting if row["message_id"] not in named]
 
@@ -405,7 +436,7 @@ def require_handled(store, control, job_id):
     from .. import exits
     work = next(iter(_works(store, job_id)), "<job>")
     raise exits.refusal("refused", "precondition", (
-        "Run " + job_id + " is held before READY FOR INTEGRATION: message " + ", ".join(one["message_id"] for one in waiting)
+        "Run " + job_id + " is held before " + INTEGRATE + ": message " + ", ".join(one["message_id"] for one in waiting)
         + " arrived during the Run and was not handled. Settle the message with your statement, or replace the Run "
         "(its first attempt is delivered the message at launch) when `job status` offers it."),
         unhandled_exits(work, [one["message_id"] for one in waiting], selector(store)))

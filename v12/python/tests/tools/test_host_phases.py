@@ -231,7 +231,8 @@ class HostPhases(unittest.TestCase):
         # which its host/impl column says; the latest note stays.
         self.assertEqual(job_observation.index_reason(hosted), 'Halfway')
         line = self.list_line(document)
-        self.assertIn('host/impl  M HOST · Halfway', line)
+        # 0AF (owner 2026-12-24): the row ends at its status word; the note is the indented sub-row under it.
+        self.assertIn('host/impl  M HOST\n      Halfway', line)
         self.assertNotIn('implementation (host)', line)
         self.assertNotIn('DECISION', line)
         self.renders(document, 'job-a', 'implementation (host)', 'Halfway')
@@ -361,12 +362,16 @@ class HostPhases(unittest.TestCase):
         self.assertEqual((status['project_binding']['state'], status['project_binding']['project_name'], status['display_name']),
                          ('bound', 'Baton-v12', 'Complete v12 setup first'))
         self.assertEqual(project_views.select(document, project)['jobs'][0]['job_id'], run)
-        line = next(one for one in self.list_line(document).splitlines() if 'HOST' in one)
+        lines = self.list_line(document).splitlines()
+        at = next(index for index, one in enumerate(lines) if 'HOST' in one)
+        line = lines[at]
         self.assertTrue(line.startswith('  ' + display + ' '), line)
         self.assertIn('Complete v12 setup first', line)
         # 09H: 098 (owner 2026-12-22) drops the row's `project | team` cell; the page header names them.
         self.assertNotIn(' | ', line)
-        self.assertIn('host/impl  M HOST · Repro captured', line)  # 05N: the phase name goes, the note stays
+        # 05N: the phase name goes, the note stays -- 0AF: on the row's sub-row, never inline.
+        self.assertTrue(line.endswith('host/impl  M HOST'), line)
+        self.assertEqual(lines[at + 1], ' ' * 6 + 'Repro captured')
         self.assertNotIn('implementation (host)', line)
         self.assertNotIn('AWAITING ASSIGNMENT', line)
         self.assertNotIn(run[:3] + ' ', line[:6])

@@ -27,6 +27,10 @@ from baton_v12.job_manager import (account_pause, admission_drain, episodes, rea
 from baton_v12.job_manager import failure_analysis
 from baton_v12.job_manager import Unobserved  # 07F: `job status`'s waits come from the read's document
 from tests.job_manager import fixtures, test_scheduling as pools
+from tools.user_credentials import RunCeiling
+
+# Job 0A9: every delivery names its Run's provider-turn ceiling (a required parameter); these cases deliver for one.
+CEILING = RunCeiling.fixed(7200)
 from tests.job_manager import test_cost_tier as tiers, test_retained_failure_analysis as analysis
 
 
@@ -727,26 +731,26 @@ class ReplayBindsIdentity(_PauseCase):
         deployment = dict(credential_sources=str(registry),
                           credential_profile={"claude": dict(provider="operator-file", reference="judge-alias")})
         gate = account_identities.gate(self.jobs, deployment, worker_id="judge-a", role="derived-result judgment")
-        admitted = gate("attempt-1", job_id="held")
+        admitted = gate("attempt-1", job_id="held", ceiling=CEILING)
         self.assertEqual((admitted["role"], admitted["worker_id"], admitted["accounts"]),
                          ("derived-result judgment", "judge-a", ["claude-team"]))
-        self.assertEqual(gate("attempt-1", job_id="held"), admitted)  # its delivery, under the admitted identity
+        self.assertEqual(gate("attempt-1", job_id="held", ceiling=CEILING), admitted)  # its delivery, under the admitted identity
         # After the admission the alias is pointed at another broker account. The worker id and the reference are
         # unchanged; the CANONICAL account is not, and the delivery is refused before it happens.
         alias_of("codex-solo")
         with self.assertRaises(ContractRefusal) as caught:
-            gate("attempt-1", job_id="held")
+            gate("attempt-1", job_id="held", ceiling=CEILING)
         self.assertIn("is refused before delivery: it was admitted at " + fixtures.NOW + " as derived-result judgment on worker "
                       "judge-a delivering broker account claude-team, and this delivery is derived-result judgment on worker "
                       "judge-a delivering broker account codex-solo.", caught.exception.message)
         # A fresh attempt is judged on the mapping as it is NOW.
         self.pause("pause-solo", "codex-solo")
         with self.assertRaises(ContractRefusal) as caught:
-            gate("attempt-2", job_id="held")
+            gate("attempt-2", job_id="held", ceiling=CEILING)
         self.assertIn("account codex-solo is paused", caught.exception.message)
         alias_of("claude-team")
-        self.assertEqual(gate("attempt-2", job_id="held")["accounts"], ["claude-team"])
-        self.assertEqual(gate("attempt-1", job_id="held"), admitted)
+        self.assertEqual(gate("attempt-2", job_id="held", ceiling=CEILING)["accounts"], ["claude-team"])
+        self.assertEqual(gate("attempt-1", job_id="held", ceiling=CEILING), admitted)
 
 
     def test_a_selection_that_bound_an_unresolved_mapping_is_decided_once_when_it_resolves(self):
@@ -905,7 +909,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.pause("pause-solo", "codex-solo", reason="weekly limit")
         stage = self.reserved()
         attempt = stage["attempt_id"]
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "bearer")
         self.assertEqual(self.delivered, [("operator-file", "team-alias")])
         # A pooled selection is its reservation's (role, worker, accounts, instant). Round 6: the first pass that
         # validates it journals it ONCE, with the binding of that read: each pair to its exact target.
@@ -921,7 +925,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertNotIn("impl-a", account_pause.applying(self.jobs))  # no journal snapshot can see the alias move
         for _ in range(3):  # asked on every sweep; said once
             with self.assertRaises(account_pause.Held) as caught:
-                provider.for_attempt(attempt)
+                provider.for_attempt(attempt, ceiling=CEILING)
         self.assertFalse(caught.exception.durable)
         self.assertIn("is refused before delivery: it was admitted at " + fixtures.NOW + " as implementation stage on worker impl-a "
                       "delivering broker account claude-team, and this delivery is pool worker on worker impl-a delivering broker "
@@ -966,7 +970,7 @@ class ProvenPerDelivery(_DeliveryCase):
                          [record["exits"][-2]["command"], record["exits"][-1]["command"]])
         # RESTORED: the next ask clears the diagnostic BEFORE it delivers, and the attempt continues.
         self.alias_of("claude-team")
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "bearer")
         self.assertEqual(len(self.delivered), 2)
         self.assertEqual([one.get("cause") for one in account_pause._records(self.jobs, account_pause.WAIT_KIND)], ["identity", "cleared"])
         self.assertFalse(account_pause.undelivered(self.jobs, attempt))
@@ -976,10 +980,10 @@ class ProvenPerDelivery(_DeliveryCase):
         # It recurs: said again, as a new record, and cleared again.
         self.alias_of("codex-solo")
         with self.assertRaises(account_pause.Held):
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual(len(account_pause.held_attempts(self.jobs)), 1)
         self.alias_of("claude-team")
-        provider.for_attempt(attempt)
+        provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual([one.get("cause") for one in account_pause._records(self.jobs, account_pause.WAIT_KIND)],
                          ["identity", "cleared", "identity", "cleared"])
 
@@ -997,7 +1001,7 @@ class ProvenPerDelivery(_DeliveryCase):
         provider = self.composed(self.reader())
         stage = self.reserved()
         attempt = stage["attempt_id"]
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual(account_pause._records(self.jobs, account_pause.WAIT_KIND), [])
         self.alias_of("codex-solo")  # moved after the gate answered
         for resolve in (bound, bound.resolve_file):
@@ -1039,12 +1043,12 @@ class ProvenPerDelivery(_DeliveryCase):
                                                  "end): each exit is printed for this cause"), cause["detail"])
         # The next ask is the gate's, which refuses too (its own proof) and delivers nothing.
         with self.assertRaises(account_pause.Held):
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         self.assertTrue(account_pause.undelivered(self.jobs, attempt))
         # RESTORED: the next pass journals the clearance before it returns, and the attempt continues: the bound
         # read passes the hold and goes on to the source itself, which this fixture does not have.
         self.alias_of("claude-team")
-        again = provider.for_attempt(attempt)
+        again = provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual([one.get("cause") for one in account_pause._records(self.jobs, account_pause.WAIT_KIND)][-1], "cleared")
         self.assertEqual((account_pause.undelivered(self.jobs, attempt), work_show._waiting(status(self.jobs, Unobserved(), observed_at=self.jobs._now(), job_ids=["one"]), "one")), (False, []))
         with self.assertRaises(user_credentials.SourceRefusal) as caught:
@@ -1058,7 +1062,7 @@ class ProvenPerDelivery(_DeliveryCase):
         not turn the hold into a delivery or an ending."""
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         self.alias_of("codex-solo")
         with mock.patch.object(account_pause, "_journal_wait", side_effect=ContractRefusal("refused", "precondition", "the store is read-only")), \
                 self.assertRaises(account_pause.Held) as caught:
@@ -1089,15 +1093,15 @@ class ProvenPerDelivery(_DeliveryCase):
         with self.subTest("broker A -> plain source"):
             provider = self.composed(self.reader())
             attempt = self.reserved("one")["attempt_id"]
-            bound = provider.for_attempt(attempt)
+            bound = provider.for_attempt(attempt, ceiling=CEILING)
             source = self.plain_of()  # switched after the gate answered
             held(bound, ["claude-team"], dict(format="plain", path=str(source)))
             self.assertTrue(account_pause.undelivered(self.jobs, attempt))
             self.alias_of("claude-team")
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
             self.assertFalse(account_pause.undelivered(self.jobs, attempt))
         with self.subTest("broker A -> broker B"):
-            bound = provider.for_attempt(attempt)
+            bound = provider.for_attempt(attempt, ceiling=CEILING)
             self.alias_of("codex-solo")
             held(bound, ["claude-team"], dict(account="codex-solo"))
             self.alias_of("claude-team")
@@ -1111,7 +1115,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.plain_of()
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual((bound("operator-file", "team-alias"), bound.resolve_file("operator-file", "team-alias")),
                          ("plain-fixture-bearer", b"plain-fixture-bearer"))
         self.assertEqual(account_pause._records(self.jobs, account_pause.WAIT_KIND), [])
@@ -1127,7 +1131,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertTrue(account_pause.undelivered(self.jobs, attempt))
         # Restored to the plain source: cleared by the next pass, and delivered again.
         self.plain_of()
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "plain-fixture-bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "plain-fixture-bearer")
         self.assertFalse(account_pause.undelivered(self.jobs, attempt))
         self.assertFalse(self.broker.exists())
 
@@ -1158,7 +1162,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertEqual([one["reference"] for one in account_pause.identities(self.jobs)["impl-a"]["unresolved"]], ["team-alias"])
         attempt = self.reserved()["attempt_id"]
         for _ in range(3):
-            bound = provider.for_attempt(attempt)  # the gate passes: the mapping is what the selection holds
+            bound = provider.for_attempt(attempt, ceiling=CEILING)  # the gate passes: the mapping is what the selection holds
             with self.assertRaises(user_credentials.SourceRefusal) as caught:
                 bound("operator-file", "team-alias")
             self.assertNotIsInstance(caught.exception, (user_credentials.SelectionChanged, account_pause.Held))
@@ -1167,7 +1171,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertFalse(account_pause.undelivered(self.jobs, attempt))
         # IT RESOLVES: the selection is decided once more (round 4) and now holds broker account claude-team.
         self.alias_of("claude-team")
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual(account_pause.admission_of(self.jobs, attempt)["accounts"], ["claude-team"])
         removed()  # and the reference is removed again, after the gate answered
         for resolve in (bound, bound.resolve_file):
@@ -1181,7 +1185,7 @@ class ProvenPerDelivery(_DeliveryCase):
                           ["team-alias"]))
         self.assertTrue(account_pause.undelivered(self.jobs, attempt))
         self.alias_of("claude-team")
-        provider.for_attempt(attempt)
+        provider.for_attempt(attempt, ceiling=CEILING)
         self.assertFalse(account_pause.undelivered(self.jobs, attempt))
 
     # -- Round 6 (owner rule, 2026-12-16): each (provider, reference) pair bound to its exact validated target --
@@ -1232,7 +1236,7 @@ class ProvenPerDelivery(_DeliveryCase):
         before = len(self.waits())
         for _ in range(3):
             with self.assertRaises(account_pause.Held) as caught:
-                provider.for_attempt(attempt)
+                provider.for_attempt(attempt, ceiling=CEILING)
         for one in said:
             self.assertIn(one, caught.exception.message)
         record = self.waits()[-1]
@@ -1253,7 +1257,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "ref-r", "claude-team"), ("operator-file", "ref-s", "codex-solo"))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         with self.subTest("R redirected to B"):
             self.registering(("operator-file", "ref-r", "codex-solo"), ("operator-file", "ref-s", "codex-solo"))
             record, refusal = self.held_at_the_read(bound, "operator-file", "ref-r", dict(account="codex-solo"))
@@ -1261,7 +1265,7 @@ class ProvenPerDelivery(_DeliveryCase):
                           "from it", refusal.message)
             self.assertEqual(record["expected"]["accounts"], ["claude-team", "codex-solo"])
             self.registering(("operator-file", "ref-r", "claude-team"), ("operator-file", "ref-s", "codex-solo"))
-            bound = provider.for_attempt(attempt)
+            bound = provider.for_attempt(attempt, ceiling=CEILING)
             self.assertFalse(account_pause.undelivered(self.jobs, attempt))
         with self.subTest("R and S swapped: the worker still delivers the same two accounts"):
             self.registering(("operator-file", "ref-r", "codex-solo"), ("operator-file", "ref-s", "claude-team"))
@@ -1281,7 +1285,7 @@ class ProvenPerDelivery(_DeliveryCase):
             # RESTORED: the same attempt passes the gate, the wait is cleared, and the read goes on to the source
             # itself (which this fixture does not have: no broker root exists to be read).
             self.registering(("operator-file", "ref-r", "claude-team"), ("operator-file", "ref-s", "codex-solo"))
-            bound = provider.for_attempt(attempt)
+            bound = provider.for_attempt(attempt, ceiling=CEILING)
             self.assertEqual((self.waits()[-1]["cause"], account_pause.held_attempts(self.jobs)), ("cleared", []))
             with self.assertRaises(user_credentials.SourceRefusal) as caught:
                 bound("operator-file", "ref-r")
@@ -1289,7 +1293,7 @@ class ProvenPerDelivery(_DeliveryCase):
         with self.subTest("a pair the selection never bound"):
             self.registering(("operator-file", "ref-r", "claude-team"), ("operator-file", "ref-s", "codex-solo"),
                         ("operator-file", "ref-unbound", "claude-team"))
-            _, refusal = self.held_at_the_read(provider.for_attempt(attempt), "operator-file", "ref-unbound", dict(account="claude-team"))
+            _, refusal = self.held_at_the_read(provider.for_attempt(attempt, ceiling=CEILING), "operator-file", "ref-unbound", dict(account="claude-team"))
             self.assertIn("the selection this attempt was admitted with binds no such pair; nothing is delivered from it", refusal.message)
         decided, = account_pause._records(self.jobs, account_pause.ADMISSION_KIND)  # decided once, with its binding
         self.assertEqual(decided["bound"],
@@ -1309,7 +1313,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(*admitted)
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         self.assertEqual(bound("other-file", "shared"), "mask-fixture-bearer")
         self.registering(("operator-file", "shared", planted), *admitted[1:])  # broker -> plain, after the gate answered
         record, refusal = self.held_at_the_read(bound, "operator-file", "shared", dict(format="plain", path=str(planted)))
@@ -1323,7 +1327,7 @@ class ProvenPerDelivery(_DeliveryCase):
                                      "and now resolves to plain source " + str(planted) + " (file ")
         self.assertEqual((said["accounts"], said["expected"]["accounts"], said["fix"]), (["claude-team"], ["claude-team"], None))
         self.registering(*admitted)
-        self.assertEqual(provider.for_attempt(attempt)("other-file", "shared"), "mask-fixture-bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("other-file", "shared"), "mask-fixture-bearer")
         self.assertEqual((self.waits()[-1]["cause"], account_pause.undelivered(self.jobs, attempt)), ("cleared", False))
         self.assertFalse(self.broker.exists())
 
@@ -1342,7 +1346,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         found = os.lstat(source)
         admitted = ["plain", os.path.realpath(source), f"{found.st_dev}:{found.st_ino}"]
         self.assertEqual((bound("operator-file", "team-alias"), bound.resolve_file("operator-file", "team-alias")),
@@ -1361,21 +1365,21 @@ class ProvenPerDelivery(_DeliveryCase):
                           + ") and now resolves to plain source " + admitted[1] + f" (file {now.st_dev}:{now.st_ino})", record["advice"])
             self.held_at_the_gate(provider, attempt, "was admitted as plain source " + admitted[1] + " (file " + admitted[2] + ")")
             os.replace(aside, source)  # THE ADMITTED FILE ITSELF, put back
-            self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
+            self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "admitted-fixture-bearer")
             self.assertEqual((self.waits()[-1]["cause"], account_pause.undelivered(self.jobs, attempt)), ("cleared", False))
         with self.subTest("another path"):
-            bound = provider.for_attempt(attempt)
+            bound = provider.for_attempt(attempt, ceiling=CEILING)
             self.registering(("operator-file", "team-alias", other))
             self.held_at_the_read(bound, "operator-file", "team-alias", dict(format="plain", path=str(other)))
             self.held_at_the_gate(provider, attempt, "and now resolves to plain source " + os.path.realpath(other) + " (file ")
             self.registering(("operator-file", "team-alias", source))
-            self.assertEqual(provider.for_attempt(attempt).resolve_file("operator-file", "team-alias"), b"admitted-fixture-bearer")
+            self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING).resolve_file("operator-file", "team-alias"), b"admitted-fixture-bearer")
         with self.subTest("the admitted file gone"):
-            bound = provider.for_attempt(attempt)
+            bound = provider.for_attempt(attempt, ceiling=CEILING)
             os.rename(source, aside)
             self.held_at_the_read(bound, "operator-file", "team-alias", dict(format="plain", path=str(source), file="absent"))
             os.replace(aside, source)
-            self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
+            self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "admitted-fixture-bearer")
         decided, = account_pause._records(self.jobs, account_pause.ADMISSION_KIND)  # decided once, with its binding
         self.assertEqual(decided["bound"], [["operator-file", "team-alias", admitted]])
 
@@ -1395,7 +1399,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(*admitted)
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         self.assertEqual(account_pause.admission_of(self.jobs, attempt)["unresolved"], ["shared"])
         self.registering(admitted[1])  # operator-file:shared REMOVED after the gate answered
         record, refusal = self.held_at_the_read(bound, "operator-file", "shared", None)
@@ -1415,13 +1419,13 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertEqual(account_pause.held_attempts(self.jobs)[0]["attempt_id"], attempt)
         # RESTORED: the same attempt is delivered.
         self.registering(*admitted)
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual((bound("operator-file", "shared"), self.waits()[-1]["cause"]), ("admitted-fixture-bearer", "cleared"))
         self.assertEqual((account_pause.undelivered(self.jobs, attempt), account_pause.held_attempts(self.jobs)), (False, []))
         # AND THE UNRESOLVED PAIR COMES TO RESOLVE after the gate answered: held, not delivered on an old decision.
         self.registering(*admitted, ("other-file", "shared", kept))
         self.held_at_the_read(bound, "other-file", "shared", dict(format="plain", path=str(kept)))
-        again = provider.for_attempt(attempt)  # decided once more, against the pauses open now (round 4)
+        again = provider.for_attempt(attempt, ceiling=CEILING)  # decided once more, against the pauses open now (round 4)
         self.assertEqual((again("other-file", "shared"), again("operator-file", "shared")), ("kept-fixture-bearer", "admitted-fixture-bearer"))
         self.assertEqual([one["operation_id"].rsplit(":", 1)[-1] for one in account_pause._records(self.jobs, account_pause.ADMISSION_KIND)],
                          [attempt, "resolved"])
@@ -1443,7 +1447,7 @@ class ProvenPerDelivery(_DeliveryCase):
                           " document and this one is not (JSONDecodeError))")  # Job 06F round 5: examined once, its cause kept
         for name, damage, actual in (("deleted", self.registry.unlink, None), ("not a registry", lambda: self.registry.write_text("{"), unreadable)):
             with self.subTest(name):
-                bound = provider.for_attempt(attempt)  # THE GATE
+                bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
                 damage()
                 record, refusal = self.held_at_the_read(bound, "operator-file", "team-alias", actual)
                 self.assertIn("this attempt was admitted with a source for " if actual is None else unreadable["unexaminable"], refusal.message)
@@ -1451,7 +1455,7 @@ class ProvenPerDelivery(_DeliveryCase):
                 self.held_at_the_gate(provider, attempt)
                 self.assertEqual(account_pause.held_attempts(self.jobs)[0]["attempt_id"], attempt)
                 self.registering(("operator-file", "team-alias", source))  # RESTORED
-                self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
+                self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "admitted-fixture-bearer")
                 self.assertEqual((self.waits()[-1]["cause"], account_pause.held_attempts(self.jobs)), ("cleared", []))
         self.assertEqual(len(account_pause._records(self.jobs, account_pause.ADMISSION_KIND)), 1)  # decided once
 
@@ -1477,7 +1481,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "shared", "claude-team"))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         journalled = [["operator-file", "shared", self.at("claude-team")], ["other-file", "shared", ["unresolved"]]]
         self.registering(("operator-file", "shared", "codex-solo"), ("other-file", "shared", kept))  # BOTH, in one pass
         said = self.held_at_the_gate(
@@ -1495,7 +1499,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.both_exits(self.waits()[-1].get("exits"), attempt=attempt)
         # THE BOUND PAIR IS WHAT IT WAS ADMITTED AS AGAIN; the other still resolves: decided once more, keeping it.
         self.registering(("operator-file", "shared", "claude-team"), ("other-file", "shared", kept))
-        again = provider.for_attempt(attempt)
+        again = provider.for_attempt(attempt, ceiling=CEILING)
         found = os.lstat(kept)
         decided, = self.resolved_documents()
         self.assertEqual((decided["accounts"], decided["unresolved"], decided["bound"]),
@@ -1520,7 +1524,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "shared", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        provider.for_attempt(attempt)  # THE GATE
+        provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         journalled = account_pause.admission_of(self.jobs, attempt)["bound"]
         aside = Path(self.root, "config", "aside")
         os.rename(source, aside)
@@ -1532,7 +1536,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertEqual((self.resolved_documents(), account_pause.admission_of(self.jobs, attempt)["bound"]), ([], journalled))
         self.both_exits(self.waits()[-1].get("exits"), attempt=attempt)
         os.replace(aside, source)  # THE ADMITTED FILE ITSELF, put back; the other pair still resolves
-        again = provider.for_attempt(attempt)
+        again = provider.for_attempt(attempt, ceiling=CEILING)
         decided, = self.resolved_documents()
         self.assertEqual((decided["bound"][0], decided["bound"][1][:2], decided["unresolved"]), (journalled[0], ["other-file", "shared"], []))
         self.assertEqual((again("operator-file", "shared"), again("other-file", "shared")), ("admitted-fixture-bearer", "kept-fixture-bearer"))
@@ -1548,17 +1552,17 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "shared", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        provider.for_attempt(attempt)  # THE GATE
+        provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         journalled = account_pause.admission_of(self.jobs, attempt)["bound"]
         self.pause("pause-solo", "codex-solo")
         self.registering(("operator-file", "shared", source), ("other-file", "shared", "codex-solo"))  # ONLY the unresolved pair
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         for said in ("is waiting, not refused for good", "account codex-solo is paused", "`" + self.resume_line("pause-solo", "codex-solo") + "`"):
             self.assertIn(said, caught.exception.message)
         self.assertEqual((self.resolved_documents(), account_pause.admission_of(self.jobs, attempt)["bound"]), ([], journalled))
         self.resume("resume-solo", "codex-solo")
-        again = provider.for_attempt(attempt)
+        again = provider.for_attempt(attempt, ceiling=CEILING)
         decided, = self.resolved_documents()
         self.assertEqual((decided["accounts"], decided["unresolved"], decided["bound"]),
                          (["codex-solo"], [], [journalled[0], ["other-file", "shared", self.at("codex-solo")]]))
@@ -1573,7 +1577,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.both_exits(record.get("exits"), refusal.message, cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0],
                         attempt=attempt)
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         said = self.waits()[-1]
         held, = account_pause.held_attempts(self.jobs)
         self.assertEqual((said["proof"], said["fix"], held["wait"]["state"], held["wait"]["fixes"]),
@@ -1596,7 +1600,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         os.replace(self.source("rotated", "rotated-fixture-bearer"), source)  # the admitted inode no longer exists
         self.no_dead_end(provider, bound, attempt, "no supported command restores it: reference operator-file:team-alias was admitted as "
                          "plain source " + str(source) + " (file ")
@@ -1610,7 +1614,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE: the file is not there
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE: the file is not there
         self.assertEqual(account_pause.admission_of(self.jobs, attempt)["bound"],
                          [["operator-file", "team-alias", ["plain", os.path.realpath(source), "absent"]]])
         self.source("plain-source", "late-fixture-bearer")
@@ -1624,7 +1628,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)  # THE GATE
+        bound = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         source.unlink()
         self.no_dead_end(provider, bound, attempt, "no supported command restores it: reference operator-file:team-alias was admitted as "
                          "plain source " + str(source) + " (file ")
@@ -1657,14 +1661,14 @@ class ProvenPerDelivery(_DeliveryCase):
         with self.unexaminable(source):
             for _ in range(3):
                 with self.assertRaises(account_pause.Held) as caught:
-                    provider.for_attempt(attempt)
+                    provider.for_attempt(attempt, ceiling=CEILING)
             self.plain_cause_shown(attempt, f"plain source {source} could not be examined (PermissionError)", caught.exception.message)
             record = self.waits()[-1]
             self.assertEqual((account_pause._records(self.jobs, account_pause.ADMISSION_KIND), len(self.waits())), ([], 1))
             self.assertEqual([one["label"] for one in record["exits"]], ["cancel", "re-run"])
             self.both_exits(record["exits"], caught.exception.message, attempt=attempt,
                             cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "admitted-fixture-bearer")
         self.assertEqual((self.waits()[-1]["cause"], account_pause.admission_of(self.jobs, attempt)["bound"][0][2][0]), ("cleared", "plain"))
 
     def unexaminable_later(self, content):
@@ -1678,7 +1682,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         self.assertEqual(account_pause.admission_of(self.jobs, attempt)["bound"][0][2][2] == "absent", content is None)
         with self.unexaminable(source):
             for _ in range(2):
@@ -1687,12 +1691,12 @@ class ProvenPerDelivery(_DeliveryCase):
             self.assertIn("could not be examined (PermissionError)", caught.exception.message)
             for _ in range(2):
                 with self.assertRaises(account_pause.Held) as caught:
-                    provider.for_attempt(attempt)
+                    provider.for_attempt(attempt, ceiling=CEILING)
             self.assertIn(f"now resolves to a source that cannot be examined (plain source {source} could not be examined "
                           "(PermissionError))", caught.exception.message)
             self.plain_cause_shown(attempt, f"plain source {source} could not be examined (PermissionError)", caught.exception.message)
             self.assertEqual([one["label"] for one in self.waits()[-1]["exits"]], ["restore", "cancel", "re-run"])
-        again = provider.for_attempt(attempt)  # the restore exit is real: examinable again, the same attempt continues
+        again = provider.for_attempt(attempt, ceiling=CEILING)  # the restore exit is real: examinable again, the same attempt continues
         self.assertEqual(self.waits()[-1]["cause"], "cleared")
         return again
 
@@ -1720,7 +1724,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         opened, real_open, real_fstat, real_close = set(), os.open, os.fstat, os.close
 
         def opening(path, *given, **named):
@@ -1744,7 +1748,7 @@ class ProvenPerDelivery(_DeliveryCase):
                 with self.assertRaises(account_pause.Held) as caught:
                     bound("operator-file", "team-alias")
             self.plain_cause_shown(attempt, cause, caught.exception.message)
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "admitted-fixture-bearer")
         self.assertEqual(self.waits()[-1]["cause"], "cleared")
 
     # -- Round 8 (P1; A1, F1): a current binding of NO PAIR is a change of every journalled pair --
@@ -1780,7 +1784,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "team-alias", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        first = provider.for_attempt(attempt)  # THE GATE: journals the pair with inode X
+        first = provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE: journals the pair with inode X
         admitted = os.stat(source)
         journalled = account_pause.admission_of(self.jobs, attempt)["bound"]
         self.assertEqual(journalled, [["operator-file", "team-alias", ["plain", str(source), str(admitted.st_dev) + ":" + str(admitted.st_ino)]]])
@@ -1791,7 +1795,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.held_at_the_gate(provider, attempt, was + " and now resolves to a source that cannot be examined (the registry ", "names at least one source")
         # A REPLAY THAT READS NO PAIR (current binding {}): held, by the pair it no longer names.
         with self.assertRaises(account_pause.Held) as caught:
-            self.replayed().for_attempt(attempt)
+            self.replayed().for_attempt(attempt, ceiling=CEILING)
         self.assertIn(was + " and now resolves to no source", caught.exception.message)
         self.assertIn(was + " and now resolves to no source", self.empty_passes(attempt).message)
         # THE REPLACEMENT: another file at the same path (inode Y), registered. Held at every pass, however asked.
@@ -1801,7 +1805,7 @@ class ProvenPerDelivery(_DeliveryCase):
         for asked in (provider, self.replayed(claude=("operator-file", "team-alias")), self.replayed()):
             for _ in range(2):
                 with self.assertRaises(account_pause.Held):
-                    asked.for_attempt(attempt)
+                    asked.for_attempt(attempt, ceiling=CEILING)
         self.empty_passes(attempt)
         self.held_at_the_read(first, "operator-file", "team-alias", dict(format="plain"))  # and the admitted provider reads nothing of it
         # NOTHING WAS DELIVERED, and the admitted target was never given up: no second decision, the same binding.
@@ -1810,8 +1814,8 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertEqual(len([one for one in account_pause._records(self.jobs, account_pause.ADMISSION_KIND) if one["attempt_id"] == attempt]), 1)
         # INODE X PUT BACK: the same attempt delivers the admitted file, through the first provider and a replay.
         os.replace(aside, source)
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "admitted-fixture-bearer")
-        self.assertEqual(self.replayed(claude=("operator-file", "team-alias")).for_attempt(attempt)("operator-file", "team-alias"),
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "admitted-fixture-bearer")
+        self.assertEqual(self.replayed(claude=("operator-file", "team-alias")).for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"),
                          "admitted-fixture-bearer")
         self.assertFalse(account_pause.undelivered(self.jobs, attempt))
         self.assertEqual(account_pause.admission_of(self.jobs, attempt)["bound"], journalled)
@@ -1830,14 +1834,14 @@ class ProvenPerDelivery(_DeliveryCase):
         self.registering(("operator-file", "shared", source))
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        provider.for_attempt(attempt)  # THE GATE
+        provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         journalled = account_pause.admission_of(self.jobs, attempt)["bound"]
         self.assertEqual([one[2][0] for one in journalled], ["plain", "unresolved"])
         aside = Path(self.root, "config", "aside")
         os.rename(source, aside)
         self.registering()  # THE REGISTRY IS EMPTIED, and a replay reads no pair at all
         with self.assertRaises(account_pause.Held):
-            self.replayed().for_attempt(attempt)
+            self.replayed().for_attempt(attempt, ceiling=CEILING)
         self.empty_passes(attempt)
         self.assertEqual((self.resolved_documents(), account_pause.admission_of(self.jobs, attempt)["bound"]), ([], journalled))
         # THE REPLACEMENT at the same path (inode Y), registered together with a source for the other pair.
@@ -1846,7 +1850,7 @@ class ProvenPerDelivery(_DeliveryCase):
         delivered = []
         for asked in (provider, self.replayed(p=("operator-file", "shared"), q=("other-file", "shared"))):
             try:
-                delivered.append(asked.for_attempt(attempt)("operator-file", "shared"))
+                delivered.append(asked.for_attempt(attempt, ceiling=CEILING)("operator-file", "shared"))
             except account_pause.Held:
                 pass
         self.assertEqual(delivered, [])  # round 7 delivered the replacement file here
@@ -1854,7 +1858,7 @@ class ProvenPerDelivery(_DeliveryCase):
         self.assertTrue(account_pause.undelivered(self.jobs, attempt))
         # THE ADMITTED FILE PUT BACK: now only the unresolved pair differs, and the second decision is made.
         os.replace(aside, source)
-        again = provider.for_attempt(attempt)
+        again = provider.for_attempt(attempt, ceiling=CEILING)
         decided, = self.resolved_documents()
         self.assertEqual((decided["bound"][0], decided["bound"][1][:2], decided["unresolved"]), (journalled[0], ["other-file", "shared"], []))
         self.assertEqual((again("operator-file", "shared"), again("other-file", "shared")), ("admitted-fixture-bearer", "kept-fixture-bearer"))
@@ -1869,20 +1873,20 @@ class ProvenPerDelivery(_DeliveryCase):
         self.alias_of("claude-team")
         provider = self.composed(self.reader())
         attempt = self.reserved()["attempt_id"]
-        provider.for_attempt(attempt)  # THE GATE
+        provider.for_attempt(attempt, ceiling=CEILING)  # THE GATE
         journalled = account_pause.admission_of(self.jobs, attempt)["bound"]
         self.assertEqual(journalled, [["operator-file", "team-alias", self.at("claude-team")]])
         said = "reference operator-file:team-alias was admitted as broker account claude-team and now resolves to no source"
         self.assertIn(said, self.empty_passes(attempt, accounts=["claude-team"]).message)  # the same accounts as a whole, and no pair
         with self.assertRaises(account_pause.Held) as caught:
-            self.replayed().for_attempt(attempt)  # the worker composed again selecting nothing
+            self.replayed().for_attempt(attempt, ceiling=CEILING)  # the worker composed again selecting nothing
         self.assertIn(said, caught.exception.message)
         self.assertTrue(account_pause.undelivered(self.jobs, attempt))
         self.assertEqual(account_pause.admission_of(self.jobs, attempt)["bound"], journalled)
         # The mapping itself never changed: the same attempt continues, and its bound read passes the hold and goes
         # on to the source itself (which this fixture does not have: no broker root exists to be read).
         from tools import user_credentials
-        again = provider.for_attempt(attempt)
+        again = provider.for_attempt(attempt, ceiling=CEILING)
         self.assertFalse(account_pause.undelivered(self.jobs, attempt))
         with self.assertRaises(user_credentials.SourceRefusal) as caught:
             again("operator-file", "team-alias")
@@ -1915,7 +1919,7 @@ class ProvenPerDelivery(_DeliveryCase):
         provider = self.composed()  # the restarted deployment freezes what the registry says now
         self.assertEqual(account_pause.identities(self.jobs)["impl-a"]["accounts"], ["codex-solo"])
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         self.assertIn("delivering broker account claude-team, and this delivery is pool worker on worker impl-a delivering broker "
                       "account codex-solo.", caught.exception.message)
         self.assertEqual(self.delivered, [])
@@ -1923,8 +1927,54 @@ class ProvenPerDelivery(_DeliveryCase):
         # The selection is the reservation's, whatever was frozen since.
         self.assertEqual(account_pause.admission_of(self.jobs, attempt)["accounts"], ["claude-team"])
         self.alias_of("claude-team")
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "bearer")
         self.assertEqual(self.delivered, [("operator-file", "team-alias")])
+
+    def run_with_ceiling(self, name, turn):
+        document = fixtures.submission(submission_id="submission-" + name,
+                                       jobs=[fixtures.job(name, stages=[fixtures.stage("implementation", "work:" + name)])])
+        document["schema"] = "baton.v12.job-submission/2"
+        document["jobs"][0]["execution_limits"] = {"provider_turn_seconds": turn}
+        fixtures.admitted_submit(self.jobs, document)
+        stage = submission.stages_of(self.jobs, name)[0]
+        return episodes.attempting(stage, episodes.live_of(self.jobs, stage["stage_id"]))
+
+    def test_the_gate_and_the_delivery_both_take_the_runs_own_provider_turn_ceiling(self):
+        """Job 0A9 (owner rule, round 4): the pooled delivery (`Delivery.for_attempt`, ceiling required) reads its
+        source for the Run's ceiling, its gate's in-use read too, and an admission gate asked with no ceiling reads
+        the Run's own through its Job owner (`submission.boundary_seconds`): a 14400-second Run is never delivered for
+        less than 14400 seconds (the broker adds its margin), and a Run the store does not hold is refused."""
+        from tools import account_identities, user_credentials
+        stage = self.run_with_ceiling("long", 14400)
+        self.assertEqual(scheduler.reserve(self.jobs, stage)["worker_id"], "impl-a")
+        gated, delivered = [], []
+
+        class Reader(user_credentials.UserCredentialSources):
+            def __init__(self):
+                pass
+
+            def resolve(self, provider, reference, *, ceiling, **given):
+                delivered.append(user_credentials.delivery_validity_seconds(ceiling))
+                return "bearer"
+
+        provider = account_identities.delivery(Reader(), self.jobs, self.deployment, worker_id="impl-a",
+                                               role="pool worker", pooled=True)
+        recording = lambda pairs, *, ceiling, **given: gated.append(user_credentials.delivery_validity_seconds(ceiling))
+        with mock.patch.object(account_identities, "in_use", recording):
+            bound = provider.for_attempt(stage["attempt_id"], ceiling=user_credentials.RunCeiling.of_run(self.jobs, "long"))
+            self.assertEqual(bound("operator-file", "team-alias"), "bearer")
+            gate = account_identities.gate(self.jobs, self.deployment, worker_id="impl-a", role="pool worker", pooled=True,
+                                           bind_role=False)
+            gate(stage["attempt_id"], job_id="long")
+            with self.assertRaises(ContractRefusal):
+                gate("attempt-of-nothing", job_id="no-such-run")
+        self.assertEqual((gated, delivered), ([14400, 14400], [14400]))
+        # The floor stays a floor: a shorter Run is delivered for at least 7200, never for a ceiling nobody gave.
+        self.run_with_ceiling("short", 3600)
+        self.assertEqual(user_credentials.delivery_validity_seconds(user_credentials.RunCeiling.of_run(self.jobs, "short")),
+                         user_credentials.MIN_WORKER_VALIDITY_SECONDS)
+        with self.assertRaises(user_credentials.SourceRefusal):
+            user_credentials.delivery_validity_seconds(None)
 
     def test_a_reservation_older_than_any_frozen_mapping_binds_its_first_delivery(self):
         """Nothing was frozen for the worker when it was reserved (a Run
@@ -1937,17 +1987,17 @@ class ProvenPerDelivery(_DeliveryCase):
         self.pause("pause-team", "claude-team")  # after the reservation: an admitted attempt finishes
         provider = account_identities.delivery(lambda provider, reference: "bearer", self.jobs, self.deployment,
                                                worker_id="impl-a", role="pool worker", pooled=True)
-        self.assertEqual(provider.for_attempt(attempt)("operator-file", "team-alias"), "bearer")
+        self.assertEqual(provider.for_attempt(attempt, ceiling=CEILING)("operator-file", "team-alias"), "bearer")
         decided, = account_pause._records(self.jobs, account_pause.ADMISSION_KIND)
         self.assertEqual((decided["attempt_id"], decided["worker_id"], decided["accounts"], decided["pooled"], decided["job_id"],
                           decided["stage_id"]), (attempt, "impl-a", ["claude-team"], True, "one", stage["stage_id"]))
         self.alias_of("codex-solo")
         with self.assertRaises(account_pause.Held):
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         # An attempt nobody admitted and no reservation holds is a FRESH attempt (U1): it passes the pause gate here.
         self.alias_of("claude-team")
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt("attempt-nobody-gated")
+            provider.for_attempt("attempt-nobody-gated", ceiling=CEILING)
         self.assertIn("it would start a new attempt on a paused account: account claude-team is paused", caught.exception.message)
 
 
@@ -2013,7 +2063,7 @@ class _ExactBrokerSource:
             account_pause.admit_unpooled(self.jobs, attempt_id=attempt, role="pool worker", worker_id="impl-a", accounts=[self.account],
                                          bind_role=False, bound={("operator-file", "team-alias"): ("broker", self.account)})
             self.assertEqual(self.bound(attempt), ["broker", self.account])
-        return provider, attempt, provider.for_attempt(attempt)
+        return provider, attempt, provider.for_attempt(attempt, ceiling=CEILING)
 
     def bound(self, attempt):
         return account_pause.admission_of(self.jobs, attempt)["bound"][0][2]
@@ -2049,7 +2099,7 @@ class _ExactBrokerSource:
         self.assertIn(said, gate["advice"])
         self.exits_hold(attempt)
         self.registers(self.one)  # RESTORED: the same attempt continues
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
         self.assertEqual((self.waits()[-1]["cause"], self.bound(attempt)), ("cleared", self.target(self.one)))
 
     def moved_before_the_open(self, *, legacy):
@@ -2074,7 +2124,7 @@ class _ExactBrokerSource:
         self.exits_hold(attempt)
         self.assertEqual([one.name for one in (self.two / self.account).iterdir()], [self.file])  # not even a lock file
         self.pointed(self.one)
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
 
     def test_a_root_link_moved_after_the_comparison_delivers_nothing_of_the_other_root(self):
         self.moved_before_the_open(legacy=False)
@@ -2107,7 +2157,7 @@ class _ExactBrokerSource:
         self.held_at_the_gate(provider, attempt, self.target(self.one, "other-login.json")[2])
         self.exits_hold(attempt)
         self.registers(self.one, named=False)  # dropping the optional member alone changes no source
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
 
     def edited_refresh(self, *, legacy, **edited):
         """Job 06F round 2. The login needs a refresh; after the gate the registry's token endpoint or client id is
@@ -2134,7 +2184,7 @@ class _ExactBrokerSource:
             self.assertNotIn("c" * 300, one)
         self.registers(self.one)  # RESTORED: the grant goes to the admitted endpoint with the admitted client id
         with self.assertRaises(Exception):
-            provider.for_attempt(attempt).resolve_file("operator-file", "team-alias")
+            provider.for_attempt(attempt, ceiling=CEILING).resolve_file("operator-file", "team-alias")
         from tools import account_command
         admitted = account_command._entry(self.one, self.account)
         self.assertEqual(self.grants, [(admitted["token_endpoint"], admitted["client_id"])])
@@ -2272,12 +2322,12 @@ class _ExactBrokerSource:
         with condition():
             for _ in range(3):
                 with self.assertRaises(account_pause.Held) as caught:
-                    provider.for_attempt(attempt)
+                    provider.for_attempt(attempt, ceiling=CEILING)
             self.assertEqual((len(self.admissions()), len(self.waits())), (admitted, before + 1))  # nothing admitted; said once
             record = self.held_with_cause(attempt, cause, [caught.exception.message])
             self.assertEqual(([one["label"] for one in record["exits"]], record["fix"], record["admitted"]), (["cancel", "re-run"], None, False))
         self.registers(self.one)
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
         self.assertEqual((self.waits()[-1]["cause"], self.bound(attempt)), ("cleared", self.target(self.one)))
 
     def at_the_gate(self, edit, condition, cause):
@@ -2286,10 +2336,10 @@ class _ExactBrokerSource:
         with condition():
             self.held_at_the_gate(provider, attempt, cause)
             with self.assertRaises(account_pause.Held) as caught:
-                provider.for_attempt(attempt)
+                provider.for_attempt(attempt, ceiling=CEILING)
             self.held_with_cause(attempt, cause, [caught.exception.message])
         self.registers(self.one)  # the restore exit is real
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
         self.assertEqual((self.waits()[-1]["cause"], self.bound(attempt)), ("cleared", self.target(self.one)))
 
     def at_the_read(self, edit, condition, cause):
@@ -2303,7 +2353,7 @@ class _ExactBrokerSource:
             self.assertEqual(self.waits()[-1]["proof"], "refused at materialization, before any byte was delivered")
             self.held_with_cause(attempt, cause, [caught.exception.message])
         self.registers(self.one)
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
 
     def at_the_second_decision(self, edit, condition, cause):
         self.second_decision(edit, condition, cause)
@@ -2336,7 +2386,7 @@ class _ExactBrokerSource:
         record, refusal = self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
         gate = self.held_at_the_gate(provider, attempt)
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         source = self.target(deep)[2]
         for message in (refusal.message, caught.exception.message):
             self.assertLessEqual(len(message), errors.MESSAGE_LIMIT)
@@ -2351,7 +2401,7 @@ class _ExactBrokerSource:
         self.both_exits(gate["exits"], caught.exception.message, attempt=attempt,
                         cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
         self.registers(deep)
-        self.delivers(provider.for_attempt(attempt), "deep")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "deep")
         return deep
 
     def test_a_long_root_and_a_long_edited_client_id_hold_with_a_bounded_diagnostic(self):
@@ -2373,7 +2423,7 @@ class _ExactBrokerSource:
         record, refusal = self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
         gate = self.held_at_the_gate(provider, attempt)
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         sources = [self.target(one)[2] for one in deep]
         for message in (refusal.message, caught.exception.message):
             self.assertLessEqual(len(message), errors.MESSAGE_LIMIT)
@@ -2385,7 +2435,7 @@ class _ExactBrokerSource:
         self.both_exits(gate["exits"], caught.exception.message, attempt=attempt,
                         cause=account_pause.held_attempts(self.jobs)[0]["wait"]["causes"][0])
         self.registers(deep[0])
-        self.delivers(provider.for_attempt(attempt), "ffff")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "ffff")
 
     def test_a_replacement_root_under_another_contract_is_held_not_refused(self):
         """Round 3 (C-b). The root link is moved before the broker opens it, to a root whose contract this release
@@ -2410,7 +2460,7 @@ class _ExactBrokerSource:
         self.held_at_the_gate(provider, attempt, self.target(self.two)[2])
         self.exits_hold(attempt)
         self.registers(self.one)
-        self.delivers(provider.for_attempt(attempt), "shared")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "shared")
 
     def test_a_hold_inside_a_first_home_initialization_offers_no_restore(self):
         """Round 3 (C-d, C-f; owner KISS 2026-12-17). The seeded provider home writes its `initializing` receipt
@@ -2449,7 +2499,7 @@ class _ExactBrokerSource:
         self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", {})
         self.assertEqual([one["label"] for one in self.waits()[-1]["exits"]], ["restore", "cancel", "re-run"])
         self.registers(self.one)
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
 
     def test_two_long_waits_a_long_root_and_long_edits_are_bounded_in_every_final_output(self):
         """Round 5 (class B), THE COMPOSITION: a 1,345-character broker root, a 4,200-character edited client id
@@ -2469,7 +2519,7 @@ class _ExactBrokerSource:
         read_advice = self.waits()[-1]["advice"]
         self.held_at_the_gate(provider, attempt)
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt(attempt)
+            provider.for_attempt(attempt, ceiling=CEILING)
         record = self.waits()[-1]
         remove = f"baton-v12-stack pool remove-worker impl-b --instance {self.selector} --request-id " + "9" * 36
         unresolved = dict(reference="r" * 1500, why="w" * 2500, fix=None,
@@ -2492,7 +2542,7 @@ class _ExactBrokerSource:
         self.assertEqual([one["exits"] for one in both["causes"][1:]], [record["exits"]])
         self.both_exits(record["exits"], caught.exception.message, attempt=attempt, cause=both["causes"][1])
         self.registers(deep)
-        self.delivers(provider.for_attempt(attempt), "deep")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "deep")
 
     def second_decision(self, change, condition=contextlib.nullcontext, cause=None):
         """Item 7 (round 3). `team-alias` is bound to its exact source and `other-file:shared` is unresolved. In ONE
@@ -2524,13 +2574,13 @@ class _ExactBrokerSource:
             self.held_at_the_gate(provider, attempt, "reference operator-file:team-alias was admitted as broker account " + self.account)
             if cause:
                 with self.assertRaises(account_pause.Held) as caught:
-                    provider.for_attempt(attempt)
+                    provider.for_attempt(attempt, ceiling=CEILING)
                 self.held_with_cause(attempt, cause, [caught.exception.message])
             self.assertEqual((resolved_documents(), account_pause.admission_of(self.jobs, attempt)["bound"]), ([], journalled))
             with self.assertRaises(account_pause.Held):
                 bound.resolve_file("other-file", "shared")
         registry()
-        again = provider.for_attempt(attempt)
+        again = provider.for_attempt(attempt, ceiling=CEILING)
         decided, = resolved_documents()
         self.assertEqual((decided["bound"][0], decided["bound"][1][2][0]), (journalled[0], "plain"))
         self.assertEqual(again("other-file", "shared"), "kept-fixture-bearer")
@@ -2558,7 +2608,7 @@ class _ExactBrokerSource:
         shutil.rmtree(place)
         self.held_at_the_read(self.as_file(bound), "operator-file", "team-alias", dict(directory=self.target(self.one)[3]))
         (self.one / "kept").rename(place)  # the admitted directory itself is back
-        bound = provider.for_attempt(attempt)
+        bound = provider.for_attempt(attempt, ceiling=CEILING)
         (place / self.file).unlink()
         (place / self.file).symlink_to(self.two / self.account / self.file)
         with self.assertRaises(user_credentials.SourceRefusal) as caught:  # the reader's ordinary refusal: never followed
@@ -2572,7 +2622,7 @@ class _ExactBrokerSource:
         self.login(self.one / self.account / "staged", "renewed")
         os.replace(self.one / self.account / "staged", self.one / self.account / self.file)
         self.delivers(bound, "renewed")
-        self.delivers(provider.for_attempt(attempt), "renewed")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "renewed")
         self.assertEqual(self.waits(), [])
 
     def test_a_binding_by_name_keeps_running_and_each_read_is_held_to_its_own_gate_pass(self):
@@ -2587,7 +2637,7 @@ class _ExactBrokerSource:
         with self.assertRaises(account_pause.Held):
             bound.resolve_file("operator-file", "team-alias")
         self.registers(self.one)
-        self.delivers(provider.for_attempt(attempt), "root-one")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "root-one")
         self.assertEqual((self.bound(attempt), self.waits()[-1]["cause"]), (["broker", self.account], "cleared"))
 
     def test_an_account_not_logged_in_at_admission_is_taken_up_at_its_own_path_once_it_is(self):
@@ -2602,7 +2652,7 @@ class _ExactBrokerSource:
         self.login(self.one / self.account / self.file, "late")
         with self.assertRaises(account_pause.Held):  # this pass validated no directory
             bound.resolve_file("operator-file", "team-alias")
-        self.delivers(provider.for_attempt(attempt), "late")
+        self.delivers(provider.for_attempt(attempt, ceiling=CEILING), "late")
         self.registers(self.two)
         self.held_at_the_gate(provider, attempt, self.target(self.two)[2])
 
@@ -2635,11 +2685,11 @@ class TheExactCodexSourceIsBound(_ExactBrokerSource, _DeliveryCase):
                    "provider_contract": {"selection": {"provider": "codex"},
                                          "adapter": {"credential": {"mode": "seeded-refreshed", "path": "codex/auth.json"}}}},
             credential_home=manager, credential_provider=provider, group=os.getgid(), _provider_mount=lambda launched: mount)
-        worker._proved_provider = lambda attempt_id: single_worker._SingleWorker._proved_provider(worker, attempt_id)
+        worker._proved_provider = lambda attempt_id, ceiling: single_worker._SingleWorker._proved_provider(worker, attempt_id, ceiling)
 
         def launch():
             delivery, orphan = single_worker._SingleWorker._credential(worker, attempt, {"execution_runtime": "not-started"}, None,
-                                                                       starting=True)
+                                                                       starting=True, ceiling=CEILING)
             self.addCleanup(lambda: delivery.state == "torn-down" or manager.tear_down(delivery))
             return delivery, manager
 
@@ -2996,14 +3046,14 @@ class OneLoginOneRefreshEpoch(_PauseCase):
         named = []
         with mock.patch.object(credential_broker, "in_use", lambda place, **given: named.append(given["holder"]) or [lease]):
             with self.assertRaises(account_pause.LoginInUse) as caught:
-                gate("judgment-1", job_id="held", holder="/fixture/home/credentials/judgment-1")
+                gate("judgment-1", job_id="held", holder="/fixture/home/credentials/judgment-1", ceiling=CEILING)
         # The broker is asked with the asking attempt's own credential root (its own lease never blocks it).
         self.assertEqual(named, ["/fixture/home/credentials/judgment-1"])
         self.assertIn("login claude-team is in use by attempt other-attempt", caught.exception.message)
         held, = account_pause.held_attempts(self.jobs)
         fix, = held["wait"]["fixes"]
         self.assertEqual(shlex.split(fix)[1:4], ["account", "add", "claude-team-3"])
-        self.assertEqual(gate("judgment-1", job_id="held")["worker_id"], "judge-a")
+        self.assertEqual(gate("judgment-1", job_id="held", ceiling=CEILING)["worker_id"], "judge-a")
         self.assertEqual(account_pause.held_attempts(self.jobs), [])
 
     def test_the_workers_page_and_the_report_name_current_workers_sharing_one_login_by_its_full_source(self):

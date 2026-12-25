@@ -268,12 +268,18 @@ def exchange(store, control, job_id):
     Run, oldest first, with what it handed in (`report`; a reviewer's also its `verdicts`; `problem` when its
     records refuse). `review`, `producer` and `judges` (the key of the producer a review judges) are `stage_roles`'
     answers. 09R: each attempt's `yielded` (it handed the phase off, `native_handoffs.yield_of`) and `delivered`, the
-    mail message ids its launch delivery carried (`mail_delivery.launch_delivered`; None when unreadable)."""
+    mail message ids its launch delivery carried (`mail_delivery.launch_delivered`; None when unreadable). 09W: and
+    `published`, the mail published into its inbox exchange during its turn (`mail_delivery.published_to`), and
+    `handled`, the mail its catch-up attachment marked handled (`mail_delivery.handled_by`); None when unreadable."""
     from . import mail_delivery, native_handoffs, stage_roles
     from .episodes import episodes_of
     from .scheduler import stage_record
     from .submission import stages_of
     records = _stage_records(store, job_id)
+    try:
+        publications = mail_delivery.mail_publications(store, job_id)
+    except (sqlite3.Error, ContractRefusal, ValueError, TypeError, KeyError):
+        publications = None     # unreadable, never a guess: no publication or handling is claimed
     stages = []
     for stage in stages_of(store, job_id):
         record = stage_record(store, stage, records)
@@ -283,11 +289,18 @@ def exchange(store, control, job_id):
         for row in episodes_of(store, stage["stage_id"]):
             attempt = {"attempt_id": row["attempt_id"], "episode": row["episode"], "opened_at": row["opened_at"],
                        "ended_at": row["ended_at"], "ending": row["ended_state"], "problem": None, "delivered": None,
+                       "published": None, "handled": None,
                        "yielded": native_handoffs.yield_of(store, stage["stage_id"], row["episode"]) is not None}
             try:
                 attempt["delivered"] = mail_delivery.launch_delivered(control, row["attempt_id"]) if row["attempt_id"] else []
             except (sqlite3.Error, ContractRefusal, ValueError, TypeError, KeyError):
                 pass        # unreadable, never a guess: no delivery is claimed
+            try:
+                if publications is not None and row["attempt_id"]:
+                    attempt["published"] = mail_delivery.published_to(store, job_id, row["attempt_id"], publications)
+                    attempt["handled"] = mail_delivery.handled_by(control, row["attempt_id"], publications)
+            except (sqlite3.Error, ContractRefusal, ValueError, TypeError, KeyError):
+                attempt["published"] = attempt["handled"] = None
             try:
                 if review:
                     attempt["verdicts"] = _verdicts(control, row["attempt_id"])

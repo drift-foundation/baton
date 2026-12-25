@@ -64,6 +64,15 @@ class WorkerDelivery(unittest.TestCase):
         shutil.rmtree(self.source)
         self.assertEqual(context.verify(self.destination), record)
 
+    def test_0AD_the_installed_layout_follows_each_copy_destination(self):
+        names = ["worker/a.py", "worker/b.py", "pkg/x/__init__.py", "pkg/x/__pycache__/i.pyc", "pkg/x/data.md"]
+        text = ("COPY worker/a.py /opt/baton/a.py\nCOPY worker/a.py worker/b.py /opt/baton/sub/\n"
+                "COPY pkg/x /opt/baton/x\nCOPY worker/b.py /opt/baton-image/b.py\n")
+        self.assertEqual(context.installed_layout(names, text, "/opt/baton"), {
+            "a.py": "worker/a.py", "sub/a.py": "worker/a.py", "sub/b.py": "worker/b.py",
+            "x/__init__.py": "pkg/x/__init__.py", "x/data.md": "pkg/x/data.md"})
+        self.assertEqual(list(context.copy_instructions("COPY --chmod=0555 a b /dest/\n")), [(["a", "b"], "/dest/")])
+
     def test_every_worker_dockerfile_has_resolvable_copy_sources(self):
         for dockerfile in sorted((SOURCE / 'worker').glob('Dockerfile*')):
             root = SOURCE / 'worker' if dockerfile.name in ('Dockerfile', 'Dockerfile.publication') else SOURCE

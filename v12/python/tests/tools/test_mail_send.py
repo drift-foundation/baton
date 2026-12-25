@@ -6,6 +6,7 @@ instances, no provider, engine or Docker. HOME and XDG_CONFIG_HOME are this case
 default registry and mailboxes are too.
 """
 import contextlib
+import gc
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import stat
 import sys
 import types
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 from uuid import uuid4
@@ -22,6 +24,17 @@ from baton_v12.authority import Authority
 from baton_v12.authority.identity import derived
 from tools import instance, mail_command, stack_command
 from tests.tools import test_connected_creation
+
+
+def run_mail(selector, *argv, at="2026-12-23T10:00:00.000Z"):
+    """One `mail` command on the instance SELECTOR, as the installed dispatcher runs it, at AT (an instant or a clock);
+    its output. A non-zero exit fails the case."""
+    out = io.StringIO()
+    code = mail_command.main([argv[0], "--instance", selector, *argv[1:]], stream=out,
+                             clock=at if callable(at) else (lambda: at))
+    if code != 0:
+        raise AssertionError("mail " + " ".join(argv) + " exited " + str(code) + "\n" + out.getvalue())
+    return out.getvalue()
 
 
 def clock(*instants):
@@ -42,11 +55,7 @@ class MailCase(test_connected_creation.ConnectedCreationCase):
         self.config_root = os.path.join(self.home, "xdg", "baton")
 
     def run_mail(self, *argv, at="2026-12-23T10:00:00.000Z"):
-        out = io.StringIO()
-        code = mail_command.main([argv[0], "--instance", self.selector, *argv[1:]], stream=out,
-                                 clock=at if callable(at) else (lambda: at))
-        self.assertEqual(code, 0)
-        return out.getvalue()
+        return run_mail(self.selector, *argv, at=at)
 
     def refused(self, *argv, at="2026-12-23T10:00:00.000Z"):
         with self.assertRaises(Exception) as raised:
@@ -89,7 +98,8 @@ class MailCase(test_connected_creation.ConnectedCreationCase):
         with Authority.open_readonly(self.owned["authority_store"]) as authority:
             return authority.work_discussion(work), authority.work_capture(work), authority.project_work(work)
 
-    def file(self, *parts):
+    @staticmethod
+    def file(*parts):
         return mail.read_file(os.path.join(*parts), mail.MAX_ENVELOPE_BYTES)
 
 
@@ -147,9 +157,17 @@ class Setup(MailCase):
         for verb in mail_command.VERBS:
             self.assertIn(verb, out.getvalue())
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = stack_command.cli(["mail", "send", "--instance", self.selector, "--to", "other", "--subject", "S",
-                                      "--body", "b", "--request-id", str(uuid4())])
+        # A refused `mail send`/`mail setup` leaks the Authority it opened (`mail_command.py` cmd_send, cmd_setup:
+        # reported in 0AA r2). Its ResourceWarning, or an earlier case's collected meanwhile, is captured apart, so
+        # stderr is the refusal alone and starts with it.
+        gc.collect()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = stack_command.cli(["mail", "send", "--instance", self.selector, "--to", "other", "--subject",
+                                          "S", "--body", "b", "--request-id", str(uuid4())])
+                gc.collect()
+        self.assertEqual([one.category for one in caught if one.category is not ResourceWarning], [])
         self.assertEqual(code, 2, err.getvalue())
         self.assertTrue(err.getvalue().startswith("refused: mail is not set up for this instance"), err.getvalue())
         self.assertIn("mail setup --instance " + self.selector, err.getvalue())

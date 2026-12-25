@@ -162,6 +162,12 @@ class Runner:
         self.contexts = 0
         # 04X: each `--worker-images` plan upgrade-runtime was given, as it read it.
         self.plans = []
+        # 0AD: the provider each worker image serves (claude unless named) and the images carrying other worker
+        # code than this tree's (`read_image`), with each image `read_image` was asked for.
+        self.image_providers = {}
+        self.stale_images = set()
+        self.unreadable_images = set()
+        self.images_read = []
 
     def __call__(self, argv, *, cwd=None, env=None, timeout=None, log=None):
         argv = [str(a) for a in argv]
@@ -276,17 +282,36 @@ class Runner:
             # is a labelled stand-in that carries the request it was given.
             batch = mock.patch.multiple(
                 policy, prepare=lambda document, place, wanted, prior_reader=None: dict(
-                    request=wanted, before=["before"] * 2, after=[{}, {}], qualification={}, previous_adapters={}),
+                    request=wanted, before=["before"] * 2, after=[{}, {"workers": []}], qualification={}, previous_adapters={}),
                 validate=lambda *_: None, publish=lambda *_: None, receipt=lambda batch: dict(request=batch["request"]))
             try:
                 with mock.patch.object(Authority, "upgrade_store_in_place",
                                        side_effect=lambda path, **_: self.stepped.append(path)), batch:
                     runtime_upgrade.upgrade(place, distro, stream=stream, reader=lambda _s: self.status, identity_of=said,
-                                            worker_images=plan)
+                                            worker_images=plan, image_reader=self.read_image)
             except Exception as failure:                     # noqa: BLE001 -- a process exits non-zero
-                return subprocess.CompletedProcess(argv, 1, stream.getvalue(), "error: " + str(failure) + "\n")
+                from tools import command_errors
+                return subprocess.CompletedProcess(argv, 1, stream.getvalue(), "\n".join(
+                    ["error: " + str(failure)] + command_errors.exit_lines(failure)) + "\n")
             return self.ok(stream.getvalue())
         raise AssertionError("unexpected command " + repr(argv))
+
+    def read_image(self, image):
+        """0AD: a worker image's Baton files under /opt/baton, as `installed_worker.installed` answers, without an
+        engine (a labelled stand-in): every file its provider's recipe installs (`installed_worker.layout`) with
+        THIS tree's bytes -- the worker code a fixture release's worker-context carries -- or, for an image in
+        `stale_images`, an older `claude_agent.py`."""
+        from tools import installed_worker
+        self.images_read.append(image)
+        if image in self.unreadable_images:
+            raise installed_worker.Unreadable("docker image inspect exited 1: Error: No such image: " + image)
+        provider = self.image_providers.get(image, "claude")
+        entry = installed_worker.PROVIDER_LAYOUTS[provider][0]
+        files = {name: (worker_context_fixture.SOURCE / source).read_bytes()
+                 for name, source in installed_worker.layout(worker_context_fixture.SOURCE, provider).items()}
+        if image in self.stale_images:
+            files["claude_agent.py"] += b"# the previous release's adapter\n"
+        return {"Id": image, "Config": {"Entrypoint": ["python3", installed_worker.INSTALLED + "/" + entry]}}, files
 
     def embedded(self, commit):
         """What a build of `commit` embeds: its v12/python/VERSION (None when it has none)."""

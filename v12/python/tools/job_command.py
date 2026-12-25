@@ -168,6 +168,8 @@ def _run(row, rest):
             if selected in runs["host"]:
                 _host_run_refusal(pin, [selected], row.new, selector, others=runs["stage"], authority=authority)
             argv = words + rest + ["--job", selected]
+            if row.new == ("job", "record-integration"):  # 0A8: it closes this Job, as resolved here
+                named = dict(named, job=pin.display_id or pin.work_id)
         else:
             edge, _ = cli_renames._take(rest, "--edge")
             if edge:

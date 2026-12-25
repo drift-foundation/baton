@@ -411,7 +411,9 @@ def execution_entry_instants(store, attempt_id):
     them newest first, `execution_runtime_since` is the earliest row of the
     trailing run recording the current value and `running_since` the earliest
     of the trailing run inside RUNNING_RUNTIMES (only while current is one of
-    them). A run still open at the window's edge, or one no row records,
+    them), and 0AN `exited_since` the earliest of the trailing run inside
+    ENDED_RUNTIMES (the agent's exit as first observed, kept across its
+    runtime's destruction; only while current is one of them). A run still open at the window's edge, or one no row records,
     answers None -- unknown, never a guess.
     """
     boundaries.identity(attempt_id, "a runtime attempt id")
@@ -426,8 +428,8 @@ def execution_entry_instants(store, attempt_id):
     rows = store._connection.execute(
         "SELECT observation_digest, observed_at FROM observations WHERE runtime_attempt_id = ? "
         "ORDER BY manager_seq DESC LIMIT ?", (attempt_id, window)).fetchall()
-    since = running = None
-    same = in_running = True
+    since = running = exited = None
+    same = in_running = in_ended = True
     closed = False
     for row in rows:
         value = values.get(row["observation_digest"])
@@ -437,17 +439,22 @@ def execution_entry_instants(store, attempt_id):
         in_running = in_running and value in RUNNING_RUNTIMES
         if same:
             since = row["observed_at"]
+        in_ended = in_ended and value in ENDED_RUNTIMES
         if in_running:
             running = row["observed_at"]
-        if not same and not in_running:
+        if in_ended:
+            exited = row["observed_at"]
+        if not same and not in_running and not in_ended:
             closed = True
             break
     if not closed and len(rows) == window:
         # The window ended inside a run: its first row may be older.
         since = None if same else since
         running = None if in_running else running
+        exited = None if in_ended else exited
     return {"execution_runtime_since": since,
-            "running_since": running if current in RUNNING_RUNTIMES else None}
+            "running_since": running if current in RUNNING_RUNTIMES else None,
+            "exited_since": exited if current in ENDED_RUNTIMES else None}
 
 
 UNSTARTED_SETTLE_KIND = "attempt.unstarted-settle"

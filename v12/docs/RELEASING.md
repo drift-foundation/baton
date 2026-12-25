@@ -47,7 +47,8 @@ Building those images is not documented yet; that is a known gap.
 > release, builds the worker images and writes `<dir>/worker-images.json` (per provider: `reference`,
 > `digest`, `cli_build`, `marker`). Before it stops anything, `just deploy` asks the target's own
 > provider policy (from its `worker-context/`) which adapter it realizes for each installed provider
-> worker; when any differs from the stored one, the target runtime builds its worker images (`pool
+> worker, and (0AD) compares each worker image's Baton files with that `worker-context/`; when any adapter
+> differs from the stored one or any image carries other worker code, the target runtime builds its worker images (`pool
 > install-images`, kept under `<release root>/worker-images/`) and deploy passes `upgrade-runtime
 > --worker-images` the plan moving every provider worker to them at its same CLI build ([Stack
 > guide](STACK.md)). A target without `worker-context/` (a commit from before 04T) is refused
@@ -122,7 +123,7 @@ Deploying to one instance never stops, restarts or upgrades another.
 | --- | --- |
 | `just build <sha>` | Builds the exact commit into `staged/`. |
 | `just release <version> [--retest]` | Refuses unless `main` is clean and committed; runs (or reuses) a green full `just test-all` of that tree, builds it, writes `releases/<version>/` read-only with manifest and checksums, and prints the `git tag` command for the owner to run. |
-| `just deploy <project> <version\|staged-id>` | Upgrades the instance in place, the only upgrade path: verifies the checksum, refuses while anything is executing, then stop → `upgrade-runtime` → start, and checks `identity` against the manifest. Take the snapshot first (below). When the target realizes a different worker adapter, it first builds the target's worker images and passes `upgrade-runtime` the `--worker-images` plan. Refuses a staged build on a `release` instance, and refuses a version older than the stores' schema (naming the converter). |
+| `just deploy <project> <version\|staged-id>` | Upgrades the instance in place, the only upgrade path: verifies the checksum, refuses while anything is executing, then stop → `upgrade-runtime` → start, and checks `identity` against the manifest. Take the snapshot first (below). When the target realizes a different worker adapter, or a worker image carries other worker code than the target's `worker-context/` (0AD), it first builds the target's worker images and passes `upgrade-runtime` the `--worker-images` plan. Refuses a staged build on a `release` instance, and refuses a version older than the stores' schema (naming the converter). |
 | `just releases` | Lists versions, which instance runs which, and compatibility. |
 | `just batch-evidence <log> <checkout>` | Debug: records a `just test-all` run as evidence for the tree it tested. |
 | `just channel <project> dev\|release` | Records an instance's channel. |

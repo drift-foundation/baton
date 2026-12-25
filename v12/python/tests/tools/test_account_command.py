@@ -16,6 +16,10 @@ import unittest
 from unittest import mock
 
 from tools import account_command, broker_accounts, instance, stack_command
+from tools.user_credentials import RunCeiling
+
+# Job 0A9: every delivery names its Run's provider-turn ceiling (a required parameter); these cases deliver for one.
+CEILING = RunCeiling.fixed(7200)
 from tests.tools import test_broker_accounts as fixtures
 
 # The real entry, with the fixture clock and fake refresher bound in; the
@@ -563,7 +567,7 @@ class TheAccountNoun(AccountCase):
                              clock=lambda: "2026-09-02T00:00:00.000Z")
         self.addCleanup(jobs.close)
         gate = account_identities.gate(jobs, worker["deployment"], worker_id="impl-1", role="derived-result judgment", pooled=True)
-        self.assertEqual(gate("attempt-1", job_id="job-1")["accounts"], ["claude-ghost"])
+        self.assertEqual(gate("attempt-1", job_id="job-1", ceiling=CEILING)["accounts"], ["claude-ghost"])
         freeze = lambda: account_pause.record_identities(jobs, self.mapping(), source="deployment")  # as a composing deployment does
         seen = [first]
         for recurrence in (1, 2):
@@ -578,7 +582,7 @@ class TheAccountNoun(AccountCase):
                 # bound to a source and no registry names a broker root any more, so its repair names the admitted one.
                 for _ in range(2):
                     with self.assertRaises(account_pause.Held) as caught:
-                        gate("attempt-1", job_id="job-1")
+                        gate("attempt-1", job_id="job-1", ceiling=CEILING)
                 held, = account_pause.held_attempts(jobs)
                 cause, = held["wait"]["causes"]
                 repair = cause["fix"]
@@ -601,7 +605,7 @@ class TheAccountNoun(AccountCase):
                     self.assertEqual(code, 0)
                     self.assertIn("replayed request", out)
                 with self.assertRaises(account_pause.Held) as caught:
-                    gate("attempt-1", job_id="job-1")
+                    gate("attempt-1", job_id="job-1", ceiling=CEILING)
                 self.assertIn("`" + repair + "` restores it", caught.exception.message)
                 # RUN AS PRINTED: it registers the reference again; the next ask clears the diagnostic and passes.
                 code, out, err = run(repair)
@@ -614,7 +618,7 @@ class TheAccountNoun(AccountCase):
                 self.assertEqual([login[0] for login in frozen.pop("logins")], ["claude-ghost"])  # owner ruling 2026-12-24
                 self.assertEqual(frozen, dict(accounts=["claude-ghost"], unresolved=[]))
                 self.assertEqual(account_pause.unresolved(jobs), {})
-                self.assertEqual(gate("attempt-1", job_id="job-1")["accounts"], ["claude-ghost"])
+                self.assertEqual(gate("attempt-1", job_id="job-1", ceiling=CEILING)["accounts"], ["claude-ghost"])
                 self.assertEqual(account_pause.held_attempts(jobs), [])
                 self.assertFalse(account_pause.undelivered(jobs, "attempt-1"))
                 seen.append(repair)
@@ -654,9 +658,9 @@ class TheAccountNoun(AccountCase):
         account_pause.record_identities(jobs, self.mapping(), source="deployment")
         reader = user_credentials.UserCredentialSources(str(self.registry), max_bearer=4096, refresher=object())
         admit = account_identities.gate(jobs, worker["deployment"], worker_id="impl-1", role="recovery analysis", pooled=True)
-        self.assertEqual(admit("attempt-1", job_id="job-1")["accounts"], ["claude-ghost"])
+        self.assertEqual(admit("attempt-1", job_id="job-1", ceiling=CEILING)["accounts"], ["claude-ghost"])
         provider = account_identities.delivery(reader, jobs, worker["deployment"], worker_id="impl-1", role="recovery analysis", pooled=True)
-        bound = provider.for_attempt("attempt-1")  # THE FINAL GATE PASSES
+        bound = provider.for_attempt("attempt-1", ceiling=CEILING)  # THE FINAL GATE PASSES
         self.assertEqual(account_pause._records(jobs, account_pause.WAIT_KIND), [])
         forget("claude-ghost")                     # and the reference is removed after it
         repair = self.mapping()["impl-1"]["unresolved"][0]["fix"]
@@ -691,7 +695,7 @@ class TheAccountNoun(AccountCase):
         code, out, err = run(repair)
         self.assertEqual((code, err), (0, ""), out)
         self.assertNotIn("replayed request", out)
-        provider.for_attempt("attempt-1")
+        provider.for_attempt("attempt-1", ceiling=CEILING)
         self.assertEqual([one.get("cause") for one in account_pause._records(jobs, account_pause.WAIT_KIND)], ["identity", "cleared"])
         self.assertEqual((account_pause.held_attempts(jobs), account_pause.undelivered(jobs, "attempt-1")), ([], False))
         # Job 06F: the reference is gone from a registry now on ANOTHER broker root, so `account add` would register
@@ -704,13 +708,13 @@ class TheAccountNoun(AccountCase):
             if one["reference"] != "claude-ghost"])
         account_command._publish_private(self.registry, moved)
         with self.assertRaises(account_pause.Held) as caught:
-            provider.for_attempt("attempt-1")
+            provider.for_attempt("attempt-1", ceiling=CEILING)
         wrong, = account_pause.held_attempts(jobs)[0]["wait"]["causes"]
         self.assertEqual((wrong["fix"], [one["label"] for one in wrong["exits"]], wrong["exits"][0]["command"]),
                          (None, ["restore", "cancel", "re-run"], None))
         self.assertIn("make worker impl-1 deliver broker account claude-ghost (admitted source " + source + ") again", wrong["detail"])
         account_command._publish_private(self.registry, document)
-        provider.for_attempt("attempt-1")
+        provider.for_attempt("attempt-1", ceiling=CEILING)
         self.assertEqual(account_pause.held_attempts(jobs), [])
         self.assertEqual([one["attempt_id"] for one in account_pause._records(jobs, account_pause.ADMISSION_KIND)], ["attempt-1"])
 

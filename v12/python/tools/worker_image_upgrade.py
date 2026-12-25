@@ -339,6 +339,98 @@ def retry_words(selector, selected):
                                                 **{key: selected.get(key) for key in KEYS[1:] + ("source",)}))
 
 
+def stale_named(rows):
+    """0AD: `W (image I: what differs)` of each `installed_worker.stale` row, for a finding or refusal."""
+    return "; ".join(row["worker_id"] + " (image " + row["image"] + ": " + ", ".join(row["problems"][:3])
+                     + (", ..." if len(row["problems"]) > 3 else "") + ")" for row in rows)
+
+
+def stale_exits(selector, deployment, rows, *, distro=None, installed=None):
+    """0AD: THE exits (commands as data, `baton_v12.exits`) that replace stale worker images (`installed_worker.stale`
+    rows): build the release's images from its worker-context, rebuild a team image on the new base, then switch
+    each stale worker -- one `pool upgrade-image` on the installed runtime (`pool check`), or, before the runtime at
+    `distro` is installed, its `instance upgrade-runtime --worker-images` plan, so the host never runs ahead of its
+    workers. A replacement image's CLI build is the one the release's worker-images.json names, so it is left to
+    fill; a worker that is current keeps its own image and build. `installed` is the deployment the instance serves
+    now (default `deployment`): each plan row's `from_image` is the image it pins, whatever `deployment` -- a
+    prepared, unpublished one -- selects, and a current worker keeps the image and build `deployment` selects. Every
+    command, the plan's writer included, travels whole as an exit (never through bounded prose)."""
+    from baton_v12 import command_line, exits
+    from tools import adapter_policy_upgrade
+    context = "<release>/worker-context"
+    named = "baton-v12-stack" if distro is None else str(Path(distro) / "baton-v12-stack")
+
+    def own(words):
+        # Every placeholder word is named for the owner, `<release>/worker-context` included (the one fill rule).
+        argv = pool.template(words)[0]
+        return (argv if distro is None else [named, *argv[1:]]), command_line.fill_of(argv)
+    found = []
+    argv, fill = own(["pool", "install-images", "--request-id", "<new-uuid>", "--state", "<new state directory>",
+                      "--context", context])
+    found.append(exits.exit("Build", argv, "build the release's worker images from its worker-context with " + named
+                            + "; its worker-images.json names each provider's reference, image ID and CLI build", fill))
+    # The team's own build (its Dockerfile, its tag): INSTALL.md gives it; `worker_image_install` alone builds images.
+    found.append(exits.exit("Team image", None, "a team image (a toolchain layer on a release image) is rebuilt on "
+                            "that reference with the team's own build (INSTALL.md, A team's own worker image: BASE "
+                            "set to the reference) and its ID used instead"))
+    if distro is None:
+        for row in rows:
+            argv, fill = own(retry_words(selector, dict(worker=row["worker_id"], from_image=row["image"],
+                                                        image=None, cli_build=None, source=context)))
+            found.append(exits.exit("Switch " + row["worker_id"], argv, "with the instance stopped, switch "
+                                    + row["worker_id"] + " to its new image", fill))
+        return found
+    # The plan selects every provider worker exactly once (`adapter_policy_upgrade.prepare`): a stale one moves to
+    # its new image, a current one stays on its own.
+    stale = {row["worker_id"] for row in rows}
+    pinned = {one["worker_id"]: one["deployment"]["image_digest"]
+              for one in adapter_policy_upgrade.provider_workers(installed or deployment)}
+    plan = {"source": context, "workers": [dict(
+        worker=one["worker_id"], from_image=pinned[one["worker_id"]],
+        image="<new image ID>" if one["worker_id"] in stale else one["deployment"]["image_digest"],
+        cli_build="<its CLI build>" if one["worker_id"] in stale
+        else one["deployment"]["provider_contract"]["selection"]["cli_build"])
+        for one in adapter_policy_upgrade.provider_workers(deployment)]}
+    words = ["sh", "-c", 'printf "%s\\n" "$1" > "$2"', "sh", json.dumps(plan, sort_keys=True), "<plan.json>"]
+    found.append(exits.exit("Plan", words, "write <plan.json>, the selection of every provider worker (a stale one "
+                            "at its new image ID and that image's CLI build)",
+                            [one for one in (context, "<new image ID>", "<its CLI build>", "<plan.json>")
+                             if one in words[4] or one in words[5:]]))
+    argv, fill = own(["instance", "upgrade-runtime", "--instance", str(selector), "--distro", str(distro),
+                      "--worker-images", "<plan.json>"])
+    found.append(exits.exit("Upgrade", argv, "upgrade the runtime and replace the images in one step", fill))
+    return found
+
+
+def stale_images(selector, distro, deployment, *, read=None):
+    """0AD: `pool check`'s finding for each worker whose image's worker code is not the installed runtime's
+    (`installed_worker.runtime_pins` of `distro`, judged by `installed_worker.stale`), each with its exit lines;
+    an image that cannot be read is its own finding and the others are still judged. A runtime that carries no
+    pins (built before 0AD) has nothing to compare with: no finding."""
+    from baton_v12 import exits
+    from types import SimpleNamespace
+    from tools import worker_image_install
+    unreadable = []
+    try:
+        pins = installed_worker.runtime_pins(distro)
+        if pins is None or not os.path.isfile(deployment):
+            return []
+        document = pool.read_configuration(deployment)
+        rows = installed_worker.stale(document, pins, read=read, unreadable=unreadable)
+    except (installed_worker.Unreadable, worker_image_install.InstallRefusal, pool.PoolRefusal, OSError,
+            ValueError, KeyError, TypeError) as failure:
+        return ["the worker images cannot be compared with this runtime's worker code (" + type(failure).__name__
+                + ": " + str(failure)[:300] + ")"]
+    found = ["worker " + one["worker_id"] + "'s image " + one["image"] + " cannot be read to compare its worker code ("
+             + one["reason"][:300] + "); restore it or switch the worker with pool upgrade-image" for one in unreadable]
+    for row in rows:
+        held = exits.attach(SimpleNamespace(), stale_exits(selector, document, [row]))
+        found.append("\n".join(["stale worker image: worker " + row["worker_id"] + "'s image does not carry this "
+                                 "runtime's worker code (" + stale_named([row]) + "); fix:"]
+                                + command_errors.exit_lines(held)))
+    return found
+
+
 def unapplied(selector, destination, deployment):
     """07T (Drift 21): `pool check`'s finding for each recorded image switch not applied, naming its exact fix.
 

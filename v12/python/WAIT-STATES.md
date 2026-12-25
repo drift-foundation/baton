@@ -11,6 +11,7 @@ a synonym for a busy pool.
 | QUEUED | Admission is owed and a worker that exists can take it: waiting only for a resource that can become available (owner ruling 2026-12-16, Job 05B). The existing scheduling meaning is unchanged. |
 | DECISION | A named external action is needed. Detail includes the action and command; Owner Start also appears on the index line. A ready phase that can never be admitted with its frozen inputs is a DECISION, never QUEUED (below). |
 | BLOCKED | A dependency or recorded hold requires action; not ordinary capacity contention. |
+| HANDOFF | A phase's agent has exited with no recorded refusal and Baton is recording the phase's end (normally seconds to a minute), named with how long ago the agent exited. No timer changes the word: a HANDOFF that stays is itself the alarm (owner 2026-12-24, Job 0AN). |
 | ADMITTED / PROGRESS | Recorded admission / execution evidence takes priority over waiting work. |
 | UNKNOWN | The available observations do not establish a more specific state. |
 

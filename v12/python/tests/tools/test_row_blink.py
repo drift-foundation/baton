@@ -89,7 +89,8 @@ class Case(unittest.TestCase):
         self.assertTrue(session.poll())
 
     def row_of(self, painted, text):
-        rows = [index for index, line in enumerate(painted.lines) if text in line]
+        # 0AF: a Job's row, not the indented detail sub-row under it that may name the Job's phases.
+        rows = [index for index, line in enumerate(painted.lines) if text in line and not line.startswith("    ")]
         self.assertEqual(len(rows), 1, (text, painted.lines))
         return rows[0]
 

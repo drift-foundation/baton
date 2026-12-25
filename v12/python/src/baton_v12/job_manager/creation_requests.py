@@ -23,7 +23,7 @@ from . import creation
 from .schema import CREATION_REQUEST_STATES
 from .store import job_signature
 
-__all__ = ["ANSWER_KIND", "REQUEST_KIND", "REQUEST_SCHEMA", "attempt_status", "has_pending", "pending", "record", "request_id", "settle", "status"]
+__all__ = ["ANSWER_KIND", "REQUEST_KIND", "REQUEST_SCHEMA", "attempt_status", "has_pending", "pending", "record", "request_id", "scheduled_for", "settle", "status"]
 
 REQUEST_KIND = "template_job.request"
 ANSWER_KIND = "template_job.request-answer"
@@ -56,10 +56,12 @@ def _current(store, row):
     return result
 
 
-def hold(store, held, *, code, message):
-    """A changing eligibility observation beside the immutable acceptance."""
+def hold(store, held, *, code, message, exits=None):
+    """A changing eligibility observation beside the immutable acceptance, with the fix commands it names (0AK)."""
     kind = "template_job.request-hold"
     operands = dict(job_id=held["job_id"], request_id=held["request_id"], attempt=held["attempts"], code=code, message=message)
+    if exits:
+        operands["exits"] = exits
     def perform(connection):
         row = _row(connection, held["job_id"])
         if row is None or row["state"] != "pending" or row["attempts"] != held["attempts"]:
@@ -104,6 +106,9 @@ def record(store, request, place, *, source=None):
     if held is not None and source is not None and held.get("source") is not None and held["source"] != source:
         _refuse("the request has a different frozen source; repeat the original operands")
     if held is not None and held["state"] != "refused":
+        if source is not None and held.get("source") is None and "source_base" in intent["request"]:
+            # 0AK: a `--source-base ready` request takes its base ONCE, when its prerequisites are met.
+            _bind_source(store, held, source)
         return attempt_status(store, intent["job_id"], named, held["attempts"], place=place)
     if held is not None and held.get("source") is not None:
         source = held["source"]
@@ -147,6 +152,25 @@ def record(store, request, place, *, source=None):
     return attempt_status(store, intent["job_id"], named, attempt, place=place)
 
 
+def _bind_source(store, held, source):
+    """0AK: freeze SOURCE into a pending request that recorded none, exactly once. A request already bound keeps its
+    own source (a racing binder's is the one every later reader and replay uses)."""
+    kind = "template_job.request-source"
+
+    def perform(connection):
+        row = _row(connection, held["job_id"])
+        if row is None or row["request_id"] != held["request_id"]:
+            _refuse("the creation request changed while its source was being taken; run the same command again")
+        document = json.loads(row["document"])
+        if document.get("source") is None:
+            document["source"] = source
+            connection.execute("UPDATE creation_requests SET document=? WHERE request_id=?",
+                               (canonical_text(document), held["request_id"]))
+        return dict(request_id=held["request_id"], source=document["source"])
+
+    return store.transact(f"{kind}:{held['request_id']}", kind, job_signature(kind, {"request_id": held["request_id"]}), perform)
+
+
 def attempt_status(store, job_id, named, attempt, *, place=None):
     """Read this submission attempt even if a retry has replaced its row."""
     row = _row(store._connection, job_id)
@@ -185,6 +209,13 @@ def status(store, job_id):
 def pending(store):
     """Every request the serving manager has not answered, oldest first."""
     return [dict(_current(store, row), **json.loads(row["document"])) for row in read_rows(store._connection, 'creation_requests', equal=(('state', 'pending'),), order=('recorded_at', 'request_id'))]
+
+
+def scheduled_for(store, work_id):
+    """0AK: the pending `job schedule J --source-base ready` request of captured Work WORK_ID (its first Run not
+    created yet, its hold saying why), or None. A reader."""
+    return next((held for held in pending(store) if "source_base" in held["request"]
+                 and (held["request"].get("capture") or {}).get("work_id") == work_id), None)
 
 
 def has_pending(store):

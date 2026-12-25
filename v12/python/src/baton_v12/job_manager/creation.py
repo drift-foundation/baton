@@ -109,6 +109,36 @@ START_REQUEST_SCHEMA = "baton.v12.start-work-request/1"
 START_SNAPSHOT = "template_job.start-snapshot"
 SOURCE_SNAPSHOT = "template_job.source-snapshot"
 ACTIVATE_KIND = "template_job.work-activate"
+# 0AK (owner 2026-12-25): `job schedule J --source-base ready` -- the one value of the request's `source_base`.
+SOURCE_BASE_READY = "ready"
+
+
+class SourceBaseHeld(ContractRefusal):
+    """0AK: a `--source-base ready` nomination that cannot take its base yet (prerequisites unmet, no declared base,
+    or a base the registered source does not hold). A HOLD, never an answer: the request stays pending and the serving
+    manager asks again; the exits name the fix."""
+
+    def __init__(self, message, exits):
+        super().__init__("refused", "precondition", message, exits=exits)
+
+
+def _ready_source(store, project_admission, binding, asked, operands, place):
+    """0AK (review r1 1): a `--source-base ready` nomination, inside the instance guard. The Work is NOMINATED NOW --
+    the Authority selection is reserved and recorded exactly as the creation itself does it (`_owned` replays both),
+    so the Job leaves the parked set and cannot be revised -- and only the source waits: the project's current
+    declared base, taken once the Work's prerequisites are met (`ProjectAdmission.ready_source`, else
+    `SourceBaseHeld`), is frozen in the request once (`creation_requests.record`); every later reader uses it."""
+    from . import creation_requests
+    request = asked["request"]
+    capture = request["capture"]
+    # Review r2 (EDGE): what the resolver will refuse anyway is refused BEFORE the selection is reserved, by its own
+    # rules (`templates._scope`, `templates._acceptance`), so a corrected schedule is never locked out.
+    templates._scope(request["scope"], asked["job_id"])
+    templates._acceptance(request["acceptance"])
+    selected = dict(operands, capture=capture, work_id=capture["work_id"], project_uuid=request["project_uuid"])
+    _record_project_binding(store, selected, project_admission.bind(selected))
+    source = project_admission.ready_source(store, binding, capture["work_id"])
+    return creation_requests.record(store, request, place, source=source)["source"]
 
 PROJECT_REQUEST_SCHEMA = "baton.v12.project-job-request/1"
 PROJECT_BIND_KIND = "template_job.project-bind"
@@ -250,6 +280,8 @@ def create_template_job(store, operations, *, request, derivation,
             snapshot = store.operation_record(f"{snapshot_kind}:{asked['job_id']}")
             if snapshot is not None:
                 frozen_source = json.loads(json.loads(snapshot["result"])["derived"]).get("project_source")
+            elif "source_base" in asked["request"]:
+                pass  # 0AK: a `--source-base ready` base is taken inside the guard (`_ready_source`), never here.
             elif asked["request"].get("capture"):
                 frozen_source = project_admission.nomination_source(asked["request"].get("source_commit"))
             elif hasattr(binding, "source_binding"):
@@ -290,6 +322,8 @@ def create_template_job(store, operations, *, request, derivation,
             # Replays above keep the original snapshot, including old tasks.
             if accepted is not None and accepted.get("source") is not None:
                 project_source = accepted["source"]
+            elif nomination is not None and "source_base" in asked["request"]:
+                project_source = _ready_source(store, project_admission, binding, asked, operands, place)
             elif nomination is not None:
                 project_source = project_admission.nomination_source(asked["request"].get("source_commit"))
             else:
@@ -581,7 +615,7 @@ def _asked(request):
         required=("schema", "task", "source_selection", "scope",
                   "acceptance"),
         optional=("template", "overrides", "control", "verification",
-                  "labels", "implementation_worker", "work_route", "project_uuid", "capture", "source_commit", "eligible_profiles", "provider_diversity", "verification_profile"))
+                  "labels", "implementation_worker", "work_route", "project_uuid", "capture", "source_commit", "source_base", "eligible_profiles", "provider_diversity", "verification_profile"))
     from . import verification_profiles
     versions = {verification_profiles.REQUEST_SCHEMA: templates.REQUEST_SCHEMA,
                 'baton.v12.project-job-request/2': PROJECT_REQUEST_SCHEMA,
@@ -622,6 +656,10 @@ def _asked(request):
         if taken["schema"] != START_REQUEST_SCHEMA:
             _refuse("source_commit requires start-work")
         boundaries.text(taken["source_commit"], "exact nomination Git commit")
+    if "source_base" in taken:
+        # 0AK: an explicit choice, exclusive with the exact commit; never a default.
+        if taken["schema"] != START_REQUEST_SCHEMA or "source_commit" in taken or taken["source_base"] != SOURCE_BASE_READY:
+            _refuse("source_base is `ready`, for start-work without source_commit")
     task = boundaries.document(taken["task"], "a creation request's task",
                                required=("task_id", "statement", "job_id"),
                                optional=("submission_id",))
@@ -865,6 +903,7 @@ def _resolved(asked, derivation, held=None, *, project_source=None):
     request.pop("project_uuid", None)
     request.pop("capture", None)
     request.pop("source_commit", None)
+    request.pop("source_base", None)
     del request["source_selection"]
     request.pop("implementation_worker", None)
     request.pop("eligible_profiles", None)
@@ -1985,6 +2024,24 @@ def project_pool_of(store, job_id):
         _refuse("the Job execution selection snapshot is inconsistent")
     derived = json.loads(json.loads(snapshots[0]["result"])["derived"])
     return derived.get("project_pool", False) is True
+
+
+def run_source(store, job_id):
+    """0AK: what status and rounds say of the source Run JOB_ID was created from -- its revision, and whether it was
+    taken when its prerequisites were met (`job schedule J --source-base ready`) or named when it was scheduled. None
+    for a Run with no recorded project source (or one that cannot be read: said elsewhere, never a failed read)."""
+    from . import creation_requests
+    try:
+        source = project_source_of(store, job_id)
+        retained = creation_requests.retained_request(store, job_id) if source is not None else None
+    except ContractRefusal:
+        return None
+    if source is None:
+        return None
+    ready = retained is not None and retained["request"].get("source_base") == SOURCE_BASE_READY
+    taken = "taken when prerequisites were met" if ready else "bound when scheduled"
+    return dict(revision=source["revision"], source_base=SOURCE_BASE_READY if ready else None,
+                text="source " + source["revision"][:8] + ", " + taken)
 
 
 def project_source_of(store, job_id):

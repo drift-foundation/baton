@@ -75,7 +75,8 @@ def catalog(document, path, authority_uuid, jobs=None, control=None, authority=N
         result["project_catalog"] = dict(state="available", projects=projects,
                                          teams=[dict(team_uuid=uuid, display_name=name) for uuid, name in teams.items()])
         indexed = {row["project_uuid"]: row for row in projects}
-        works = {work.get("work_id"): work for work in result.get("works") or [] if isinstance(work, dict)}
+        from .work_views import works_by_id
+        works = works_by_id(result)
         result["jobs"] = []
         for job in document["jobs"]:
             job = host_run_identity(job, works)
@@ -163,7 +164,8 @@ def labels(document, job):
     from .job_archive import run_work
     view = job.get("project_binding") or {}
     state = view.get("state")
-    works = {work.get("work_id"): work for work in document.get("works") or [] if isinstance(work, dict)}
+    from .work_views import works_by_id
+    works = works_by_id(document)
     name = _named(works, job)
     if name is None:
         name = "Unnamed (" + str(job.get("job_id")) + ")"

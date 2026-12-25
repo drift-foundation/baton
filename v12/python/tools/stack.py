@@ -53,6 +53,7 @@ import contextlib
 import datetime
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1302,9 +1303,19 @@ def _print_job_outcomes(published, stream):
         seen = work_views.view(published["document"], work)
         print("Job " + (seen["work_display"] + " " if seen.get("work_display") else "") + seen["job_name"] + " | "
               + seen["project_name"] + " | " + seen["team_name"] + ": " + seen["headline"], file=stream)
-    if not jobs and not parked:
+        if work_views.mail_of(work):
+            print("  Mail: " + work_views.mail_words(work_views.mail_of(work)), file=stream)
+    if not jobs and not parked and published["document"].get("mail_filter"):
+        # 09W: mail not read is never "no new mail".
+        unknown = work_views.mail_unknown(published["document"])
+        if unknown is not None:
+            print("  Mail unknown: " + unknown + " (status without --for-us lists every Run)", file=stream)
+        else:
+            print("  No Jobs with new mail for us (status without --for-us lists every Job)", file=stream)
+    elif not jobs and not parked:
         print("  No Jobs observed" + ("; not idle: the temp space listed above is not settled" if unattached
                                       else "; idle" if published["state"] == "fresh" and published["canonical"] else "; current workload unknown"), file=stream)
+    works = work_views.works_by_id(published["document"])
     for job in jobs:
         observed = job_observation.job_view(published["document"], job, fault_sentence=fault_sentence, labels=project_views.labels(published["document"], job))
         # 081 (Drift 30, 35): the viewer's row facts -- the Job's display ID on every row, and a closed Job's
@@ -1318,6 +1329,8 @@ def _print_job_outcomes(published, stream):
         if earlier.get(job.get("job_id")):
             print("  " + job_archive.earlier_line(earlier[job["job_id"]]), file=stream)
         print("  Job age " + job_observation.job_age(job, published["document"].get("observed_at")), file=stream)
+        if work_views.mail_of(works.get(job_archive.run_work(job))):
+            print("  Mail: " + work_views.mail_words(work_views.mail_of(works[job_archive.run_work(job)])), file=stream)
         print("  " + observed["summary"], file=stream)
         if observed.get("workers"):
             print("  " + observed["workers"], file=stream)
@@ -1345,7 +1358,27 @@ def _print_job_outcomes(published, stream):
             print("  Cancellation: " + _status_text(cancellation.get("trigger")) + "; shutdown " + _status_text(cancellation.get("shutdown")), file=stream)
 
 
-def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False, project=None, archive="visible", retired=None):
+def _print_mail(member, stream):
+    """092 M4: THE one `mail` line by the counts, from the status document's instance `mail` member as the shared
+    read composed it (`work_views.mail_member`); nothing without one, and no count where it says `unavailable`."""
+    if not member:
+        return
+    from baton_v12 import mail
+    words = ["team " + member["team"]] if member.get("team") else []
+    if "for_us" in member:
+        words += ["%d for us in %d Job%s" % (member["for_us"], member["jobs"], "" if member["jobs"] == 1 else "s"),
+                  "%d waiting for other teams" % member["waiting"]]
+        if member["held_unhandled"]:
+            words.append("%d Run%s held by mail it never handled" % (member["held_unhandled"], "" if member["held_unhandled"] == 1 else "s"))
+    words += ["%d %s" % (member[key], name) for key, name in (("waiting_intake", "waiting intake"), ("bad", "bad"),
+                                                              ("unconfirmed", mail.SENDER_STATE[mail.OUTGOING])) if member.get(key)]
+    if member.get("unavailable"):
+        words.append(member["unavailable"])
+    print("mail       " + "; ".join(words), file=stream)
+
+
+def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_json=False, project=None, archive="visible", retired=None,
+           for_us=False):
     answer, snapshot_read = _status_observation(root, now=now, environ=environ)
     if reader is not None:
         # 08B: a live read prints what the publisher would publish: each Job objective as its summary.
@@ -1365,6 +1398,10 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
     from baton_v12.job_manager import job_archive
     if snapshot_read.get("document") is not None:
         snapshot_read["document"] = job_archive.select(snapshot_read["document"], archive)
+        if for_us:
+            # 092 M4 (owner 2026-12-23): only the Jobs with new mail for us.
+            from baton_v12.job_manager import work_views
+            snapshot_read["document"] = work_views.select_for_us(snapshot_read["document"])
         answer["jobs"] = _jobs(snapshot_read)
     if as_json:
         if snapshot_read["state"] in ("absent", "unreadable"):
@@ -1399,6 +1436,7 @@ def status(root, *, stream=sys.stdout, environ=None, now=None, reader=None, as_j
               file=stream)
     else:
         print("jobs       " + jobs["state"], file=stream)
+    _print_mail((snapshot_read.get("document") or {}).get("mail"), stream)
     manager = answer["processes"][MANAGER]
     if manager.get("serving"):
         print("serving    " + manager["serving"], file=stream)
@@ -1488,8 +1526,9 @@ class PublisherGate:
         self._generation += 1
         return connection
 
-    def marks(self, paths):
-        """Every store's `(name, path, data_version)` plus the open generation, or None."""
+    def marks(self, paths, mail=None):
+        """Every store's `(name, path, data_version)` plus the open generation, or None; 092 M4: with `mail`, the
+        mailbox's mark (`mail_mark`) as one more `("mail", None, mark)`."""
         import sqlite3
         try:
             # `fetchall`, never `fetchone`: an unfinished statement would keep
@@ -1499,7 +1538,7 @@ class PublisherGate:
         except (OSError, sqlite3.Error):
             self.close()
             return None
-        return (self._generation, found)
+        return (self._generation, found + ((("mail", None, mail),) if mail is not None else ()))
 
     def _live(self, control):
         import sqlite3
@@ -1632,7 +1671,7 @@ def publish_once(root, settings, *, runner=subprocess.run, environ=None, gate=No
     if gate is not None:
         # 047c: READ BEFORE THE READ, so a commit landing during it moves the
         # live mark past this one and the next cycle reads again.
-        marks = gate.marks(_gated_stores(settings, settings.get(CONFIG_ENV)))
+        marks = _gate_marks(gate, settings)
         if gate.reusable(marks, settings):
             job_archive.write_live(snapshot_path(root), gate.render(settings))
             return True
@@ -1650,6 +1689,8 @@ def _status_command(settings):
             authority_path = json.loads(Path(config_path).read_text()).get("authority_store")
             if authority_path is not None:
                 catalog_args = ["--authority-store", authority_path]
+            # 092 M4: the publisher's read is direct status's (`job_status.read`), its instance's mailbox included.
+            catalog_args += ["--deployment", config_path]
         except (OSError, ValueError, KeyError) as exc:
             print("status catalog configuration unreadable: " + str(exc), file=sys.stderr)
             return None
@@ -1957,7 +1998,7 @@ class Publisher:
 
     def cycle(self):
         gate = self.gate
-        marks = gate.marks(_gated_stores(self.settings, self.settings.get(CONFIG_ENV)))
+        marks = _gate_marks(gate, self.settings)
         answer = self._cycle(gate, marks)
         # Every document needs a read (a live runtime, a MANUAL Job, a
         # pending change): cycle at the floor so the next read starts soon.
@@ -2038,17 +2079,43 @@ class Publisher:
                 self.gate.close()
 
 
-def _gated_stores(settings, config_path):
+def _gate_marks(gate, settings):
+    """047c: the publisher's marks -- every gated store's, and 092 M4 the mailbox's (`mail_mark`), so a mailbox-only
+    change (a new intake, an entry received or confirmed) is read again like a store write, never re-rendered stale.
+    The deployment configuration is read ONCE per cycle (`_configuration`) and both marks take that one document."""
+    configuration = _configuration(settings.get(CONFIG_ENV))
+    return gate.marks(_gated_stores(settings, configuration), mail=mail_mark(configuration))
+
+
+def _configuration(config_path):
+    """The deployment configuration a publisher cycle marks by, read through THE reader of an instance's
+    `deployment.json` (`pool.read_configuration`); {} when there is none or it cannot be read."""
+    if not config_path:
+        return {}
+    from tools import pool
+    try:
+        return pool.read_configuration(config_path)
+    except pool.PoolRefusal:
+        return {}
+
+
+def mail_mark(configuration):
+    """092 M4: the mailbox part of the instance `mail` member as the status read takes it
+    (`mail_command.mailbox_state` of `job_status.instance_of`), as a number; None without an instance."""
+    from tools import job_status, mail_command
+    destination = job_status.instance_of(configuration)
+    if destination is None:
+        return None
+    state = json.dumps(mail_command.mailbox_state(destination), sort_keys=True)
+    return int(hashlib.sha256(state.encode("utf-8")).hexdigest()[:12], 16)
+
+
+def _gated_stores(settings, configuration):
     """Every store the status read consults: Job, control, and the Authority
-    and integration stores the deployment configuration names."""
+    and integration stores the deployment configuration (`_configuration`) names."""
     paths = [("jobs", settings["BATON_V12_JOB_STORE"]), ("control", settings["BATON_V12_CONTROL_STORE"])]
-    if config_path:
-        try:
-            configured_paths = json.loads(Path(config_path).read_text())
-        except (OSError, ValueError):
-            configured_paths = {}
-        paths += [(name.split("_")[0], configured_paths[name]) for name in ("authority_store", "integration_store")
-                  if isinstance(configured_paths.get(name), str)]
+    paths += [(name.split("_")[0], configuration[name]) for name in ("authority_store", "integration_store")
+              if isinstance(configuration.get(name), str)]
     return paths
 
 
@@ -2397,6 +2464,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
     reading = commands.add_parser("status")
     reading.add_argument("--json", action="store_true", help="export the same durable Job read as JSON")
     reading.add_argument("--snapshot", action="store_true", help="explicitly read the publisher file for diagnostics/replay")
+    reading.add_argument("--for-us", action="store_true",
+                         help="only the Jobs with new mail for us (messages from other teams not answered yet), whatever their labels")
     showing = commands.add_parser("repository", help="show this instance's repositories and declared bases (read-only)")
     # 07S (owner ruling 2026-12-19): the one owner-run way an installed instance takes a new project commit.
     updating = showing.add_subparsers(dest="repository_step", required=False).add_parser(
@@ -2515,7 +2584,8 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
                                            stream=stream, worker_images=taken.worker_images)
         except (ContractRefusal, BindingRefusal, pool.PoolRefusal, installed_worker.Unreadable, OSError, ValueError, runtime_upgrade.UpgradeRefusal, instances.InstanceRefusal,
                 StackRefusal) as refusal:
-            command_errors.diagnostic("refused: " + str(refusal), file=stream)
+            # 0AD: a stale-image refusal carries its steps as exits, each printed whole on its own line.
+            _refused_with_exits(refusal, stream)
             return 2
     if taken.command == "authority-store":
         from tools import authority_conversion, instance as instances
@@ -2583,7 +2653,7 @@ def main(argv=None, *, stream=sys.stdout, environ=None, prog="stack", dispatched
                 settings = configured(environ)
                 reader = lambda: job_status.read(settings)
             return status(root, stream=stream, environ=environ, reader=reader, as_json=taken.json, project=taken.project, archive=taken.archive,
-                          retired=instances.team_notice(document) if taken.instance else None)
+                          retired=instances.team_notice(document) if taken.instance else None, for_us=taken.for_us)
         if taken.command == "repository":
             if not taken.instance:
                 command_errors.diagnostic("refused: `repository` reads an instance's own "

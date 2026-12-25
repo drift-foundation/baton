@@ -1207,7 +1207,7 @@ class DeliveryOnAnotherProvider(NineWorkerCase):
 
 class TeamTemplateDelivery(NineWorkerCase):
     """084B2c (084D1 C-b; review r2 rule): a Run created from a team's INSTALLED template (`template add`) is
-    dispatched from that template's frozen records and reaches READY FOR INTEGRATION only once its delivery review
+    dispatched from that template's frozen records and reaches INTEGRATE only once its delivery review
     accepts, whatever its stage keys spell -- TABLE-DRIVEN over the subclasses' SPEC `(key, kind, extra)`: non-built-in
     keys, and built-in keys used for other kinds (a producer keyed `review`, a review keyed `implementation`); a
     provider binding (`provider` codex) is the creation check's own table (`test_creation_ports`), since dispatch

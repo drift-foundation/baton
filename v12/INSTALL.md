@@ -360,7 +360,8 @@ exit status 1 names every fix.
 
 **An account whose login has lapsed.** An access token that is merely old is
 refreshed by the broker when a worker needs it, or now with
-`"$baton" account refresh --instance "$selector" --request-id "$(uuidgen)"`. An
+`"$baton" account refresh --instance "$selector" --request-id "$(uuidgen)"`
+(for the provider-turn ceiling a Run created now takes). An
 account the provider no longer accepts (its refresh was rejected, or a refresh
 was interrupted) is reported as `LOGIN REQUIRED` by `account list` and
 `account check`, each with the command below. Log it in again in place, which replaces only that account's
@@ -462,6 +463,33 @@ keeps 100 MiB under a smaller setting), and keeps it: a Job scheduled before a
 change, and each replacement Run of it, keeps its cap. The current workers serve
 every Job whatever cap it carries. A candidate over its Job's cap is refused when
 the Run's result is collected.
+
+Each provider turn of a Run is limited to its provider-turn ceiling: 7200
+seconds unless the Run names another with `--provider-turn-seconds N` on `job
+create --schedule` or `job schedule`. To give every Run created from now on a
+longer one, set the instance default once, for example four hours: `"$baton"
+pool set-provider-turn --instance "$selector" 14400` (safe while the stack is
+serving; leave the seconds out to print the current default). A Run created
+without the flag (and without a control profile, which pins its own) takes it
+and records it as its own; Runs created earlier keep theirs, and a MANUAL Run's
+research phase keeps this build's default. Every brokered credential delivered
+to a Run must stay valid for max(7200, the Run's ceiling) + 1800 seconds: the
+7200-second delivery floor or the ceiling, whichever is longer, plus the
+broker's margin (so a 3600-second Run needs 9000 seconds and a 14400-second Run
+16200; a dedicated Claude token, which cannot be refreshed, must outlive
+max(7200, the ceiling)). The broker refreshes the login first when it would
+not, and when even a freshly refreshed token does not, the attempt is refused
+before launch, naming the ceiling, the token's lifetime and the seconds needed.
+A Run keeps its ceiling (a replacement Run inherits it), so the refusal prints
+the recovery as commands: cancel that Run, create the Job that supersedes it,
+schedule the new Job with `--provider-turn-seconds` at most the longest ceiling
+the token outlives by that formula, then finish the old Job naming the new one.
+A token that lives less than 9000 seconds fits no ceiling: the refusal then
+prints the cancel and `account refresh`, never a smaller ceiling. A
+default changed between a creation and its retry changes the retry's operands:
+retry with the same request file and `--provider-turn-seconds` set to the value
+the first attempt took (a new request file would create a second Job); stating
+the value the first attempt took replays it exactly.
 
 Each worker runs its attempts in a container capped at 2 CPUs and 4 GiB of RAM
 unless you name its caps when you add it: `--cpus 8 --memory 16G` (a decimal CPU
@@ -704,6 +732,19 @@ a new `team_tag` (so a new plan) and the same build, check and switch. A later
 Baton release brings a new provider image: rebuild on its `reference` and
 switch again.
 
+**Worker images follow the worker code.** A worker image carries Baton's worker
+code under `/opt/baton`, so a runtime whose worker code changed needs new
+worker images even when nothing else about the workers did. `pool check`
+compares every worker's image, a team image included, file by file with the
+worker code its runtime was released with, and names each worker whose image
+differs as NOT READY (`stale worker image`) with the steps: build the release's
+images (`"$baton" pool install-images --request-id "$(uuidgen)" --state <new
+state directory> --context "$release_dir/worker-context"`), rebuild a team
+image on the new `reference` as above, then switch the worker with the instance
+stopped (`"$baton" pool upgrade-image --instance "$selector" --worker-id <worker>
+--from-image <current image ID> --image <new image ID> --cli-build <build>
+--source "$release_dir/worker-context"`, which the finding prints filled in).
+
 A plan an earlier release's block recorded under `$team_dir/team-images/` is
 not one `pool check` reads. If one of its switches is still pending, finish it
 with that block first. Then paste this block with the same `team_tag` (the tag
@@ -849,6 +890,165 @@ MANUAL Run (`job create --schedule --mode manual`) names it too: `--source-commi
 Running it again with the same commit changes nothing. If it stops, run what its
 message names, then the same command again.
 
+## Mail between teams
+
+Teams whose instances run on this machine can send each other messages. Each
+message is a file in the receiving team's mailbox and a post on the Job it is
+about, so both teams keep the whole exchange on their own Jobs.
+
+**Set up once per instance**, then on every other team's instance:
+
+```sh
+"$baton" mail setup --instance "$selector" --project "$project_id"
+```
+
+- The team is the `--team` name the instance was bootstrapped with; an instance
+  bootstrapped without one names it here with `--team`.
+- New conversation Jobs belong to `--project` (omitted, the only registered one).
+- The mailbox is `$XDG_CONFIG_HOME/baton/mail/mailboxes/<team>/` (else
+  `~/.config/baton/...`), and the registry every team on this machine shares is
+  `.../baton/mail/registry/`. Both are outside the instance, so they survive a
+  move. `--mailbox` and `--registry` name others.
+- Running it again changes nothing. Each time the manager starts serving, it
+  rewrites the team's registry entry, so an idle team stays visibly registered.
+  It also does this hourly.
+
+**Send.** Keep the request ID: rerunning the same command with it is how an
+interrupted send finishes.
+
+```sh
+request=$(uuidgen -r)
+"$baton" mail send --instance "$selector" --to <other team> --subject 'Export format' \
+  --body-file question.txt --request-id "$request"
+```
+
+- Without `--job`, the send captures a new parked Job titled with the subject,
+  labelled `mail` and `later`. With `--job J`, the message is posted in J's
+  `mail-<thread>` thread, and replies come back there.
+- With `--job J`:
+  - `--reply-to MSG` answers a message J holds (repeatable, at most 16, one
+    thread);
+  - `--thread T` continues a thread without answering anything.
+- `--regarding TEAM/JOB` names a Job the message is about. It is read only for
+  a new thread: when it names exactly one of the receiving team's open Jobs,
+  the thread opens there and the message reaches that Job's worker. A thread a
+  Job already holds stays with that Job, whatever `--regarding` says.
+- `--closes` closes the thread with this message, for example a summary.
+- A body is at most 14 800 bytes. Send a longer text as several messages in one
+  thread. The other team cannot read your repository, so a file path is no
+  substitute.
+- If the send stops, run the same command again with the same `--request-id`.
+  It publishes the same bytes once and records nothing twice, even after a move.
+  A message the send recorded but could not publish is listed as "publication
+  not confirmed": the other team may already hold it. The serving manager
+  publishes it within a minute or so.
+
+**Receive.** The serving manager records arriving messages by itself. With the
+stack stopped, run:
+
+```sh
+"$baton" mail receive --instance "$selector"
+```
+
+Each message goes to exactly one Job:
+- the open Job holding its thread, including replies to your own sends;
+- for a new thread, the one open Job of yours its `--regarding` names;
+- otherwise, a new parked Job titled with the subject, labelled `mail` and
+  `later`, for you to triage. Start it with `job schedule J` like any parked
+  Job.
+
+A thread whose Jobs are all closed continues on a new parked Job, which gets a
+copy of the earlier messages. An invalid message moves to the mailbox's `bad/`
+with a `.reason` file, and nothing is recorded.
+
+**Read.**
+- `"$baton" mail list --instance "$selector"` lists the registered teams and
+  every message this team sent, with its state.
+- `"$baton" mail show MSG --instance "$selector"` prints one sent message.
+- `"$baton" job discussion J --instance "$selector"` shows the conversation on
+  its Job.
+
+**What a worker sees.** The worker is told plainly that these are messages from
+another team, not owner guidance or rulings.
+- **At launch.** Every attempt of a Job that holds mail gets its conversation
+  in its assignment context, including a held stage's next launch and a
+  replacement Run's first attempt. Each thread is complete, unless your team
+  closed it with a summary (`mail send ... --closes`): that thread is then
+  delivered from its latest such summary on. A closing message from the other
+  team shortens nothing. A summary only shortens what is delivered: it settles
+  none of the earlier messages (see "Mail during a Run").
+- **During a turn.** A message that arrives while a worker runs reaches its
+  inbox. If the turn did not handle it, the harness resumes the same session
+  with it.
+- **Too long.** When a turn's prompt with the conversation would exceed 64 KiB,
+  the worker does not launch. Status shows a DECISION whose exits close the
+  thread with a summary (`mail send ... --closes`) or cancel the Run. Nothing is
+  truncated.
+- **Mail during a Run.** A message that arrives before the delivery review's
+  verdict and that no attempt was delivered or handled holds the Run before
+  INTEGRATE. Only a launch that was delivered it, the worker's
+  report that it handled it, or your settlement clears that. A reply, a closing
+  message or a summary does not. Status prints the exits:
+  `mail settle MSG --instance "$selector" --job J --reason TEXT --request-id <uuid>`,
+  or `job replace-run`, whose first attempt is delivered the conversation as it
+  then stands. If your team has since closed that thread with a summary, the
+  replacement gets the summary, not the earlier message: settle each such
+  message with `mail settle`, stating that the summary covers it.
+- **Urgent message.** Cancel the running Run and replace it. The replacement's
+  first attempt gets the message at launch, unless your team has closed its
+  thread with a summary since (then it gets the summary). Wait until `job cancel-status`
+  reports the shutdown complete: until then `job replace-run` refuses, naming
+  what is still being cleaned up.
+
+```sh
+"$baton" job cancel J --run R --instance "$selector" --reason 'urgent mail'
+"$baton" job cancel-status J --run R --instance "$selector"
+"$baton" job replace-run J --instance "$selector" --expect-run R --request-id "$(uuidgen -r)" \
+  --reason 'deliver the urgent mail'
+```
+
+### A serial lane
+
+Jobs that edit the same files run one after another, each from main with the
+previous one integrated. Park them (`job create` without `--schedule`), chain
+them with prerequisites and schedule them all at once with `--source-base ready`
+instead of `--source-commit`:
+
+```sh
+# a, b, c: the lane's parked Jobs in order (their Job IDs, such as 0AB). Keep the
+# request IDs (UUIDv4): a retry repeats the same request.
+b_edge=$(uuidgen -r) c_edge=$(uuidgen -r)
+echo "b_edge=$b_edge c_edge=$c_edge" >> "$team_dir/ids.txt"
+"$baton" job prerequisite add "$b" --requires "$a" --instance "$selector" --request-id "$b_edge"
+"$baton" job prerequisite add "$c" --requires "$b" --instance "$selector" --request-id "$c_edge"
+for J in "$a" "$b" "$c"; do
+  "$baton" job schedule "$J" --source-base ready --template implementation-review/4 \
+    --task "Lane $J" --acceptance 'The agreed behavior is implemented and verified.' \
+    --job-scope src --test-scope tests --instance "$selector"
+done
+```
+
+Each Job waits, reserving nothing, until its prerequisites are DONE. Its first
+Run then takes the instance's declared base at that moment, once: `job status J`
+and `job rounds J` show it (`source bdd1b25d, taken when prerequisites were
+met`). A Job becomes DONE when its integration is recorded, so bring the
+commit that integrates it in FIRST, then record the integration (`job
+record-integration`, as `job finish` names it) and finish it:
+
+```sh
+"$baton" instance repository update --instance "$selector"   # main now holds a's integration
+# record a's integration here: a is DONE, and b takes that base
+"$baton" job finish "$a" --instance "$selector"
+```
+
+Only an integration or `job mark-done J --reason <text>` satisfies a
+prerequisite. A Job closed satisfied-elsewhere (`job finish J --commit C`) does
+not: its dependents keep waiting, and `job finish` names the step that releases
+them (`job mark-done J --run R ...`, or for a Job with host Runs only the
+dependent's `job prerequisite remove`). A waiting Job whose instance declares no base, or a
+base the project source does not hold, says so in `job status J` with the
+`instance repository update` command that fixes it.
+
 ## Move to a later release
 
 There is no in-place upgrade (owner rulings 2026-12-17 and 2026-12-19). A team
@@ -900,8 +1100,25 @@ If your old instance's release left integrated Jobs open -- its `status` still
 shows a Job open after `job record-integration` recorded its commit -- the export
 writes such a Job open and the load parks it. After the load, run `"$baton" job
 finish J --commit <sha>` on the new instance for each of them (`<sha>` is the
-commit its integration recorded). Where integration closes the Job, nothing
-extra is needed.
+commit its integration recorded). On this release `job record-integration`
+closes and archives the Job itself, so nothing extra is needed.
+
+If the team uses mail (see "Mail between teams"), run `mail setup` on the new
+instance after the load, with the same team and project. If the old
+instance's setup named `--mailbox` or `--registry`, name the same ones again:
+a default setup would use another mailbox, and messages waiting in the old one
+would not be read. The mailbox and registry stay where they were, and the
+registry entry now names the new instance. The old instance no longer reads the team's mail. Conversation Jobs
+move like every other Job, with their mail threads, so nothing is lost or
+recorded twice:
+- a message the old instance already recorded only moves to `done/`;
+- a message still waiting is recorded once by the new instance;
+- replies from the loaded Jobs continue the same threads.
+
+```sh
+"$baton" mail setup --instance "$selector" --project "$project_id"
+"$baton" mail receive --instance "$selector"
+```
 
 Every Job keeps its Job ID (`0AB`) and full ID, title, objective, tier, kind,
 labels, tags, prerequisites and threads with their authors and times. A closed

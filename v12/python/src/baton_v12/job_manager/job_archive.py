@@ -40,6 +40,8 @@ STEPS = dict(
     status=("status", "--instance", "{instance}"),
     view=("job", "status", "{job}", "--instance", "{instance}"),
     mark_done=("job", "mark-done", "{job}", "--run", "{run}", "--instance", "{instance}", "--request-id", "{request_id}", "--reason", "{reason}"),
+    # 0AK: a dependent's wait on a Job that cannot be marked DONE (host Runs only), removed by the owner.
+    release_edge=("job", "prerequisite", "remove", "{job}", "--edge", "{edge}", "--instance", "{instance}", "--request-id", "{request_id}"),
     replace=("job", "replace-run", "{job}", "--instance", "{instance}", "--expect-run", "{run}", "--request-id", "{request_id}", "--reason", "{reason}"),
     close=("job", "close", "{job}", "--instance", "{instance}", "--participant", "<owner-participant>", "--request-id", "{request_id}",
            "--outcome", "{outcome}", "--rationale", "<rationale>"),

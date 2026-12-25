@@ -75,7 +75,7 @@ DETAIL_TABS = (("1", "Phases", PHASES), ("2", "Messages", MESSAGES))
 # 09R: every bottom key line leads with the tab keys its page shows (a test holds each in both places).
 TAB_KEYS = " J jobs  W workers  ? help |"
 DETAIL_TAB_KEYS = " 1 phases  2 messages |"
-LIST_KEYS = TAB_KEYS + " : cmd  / search  L labels  ↑↓ select  Enter open  m messages  p project  a archive  r read  q quit"
+LIST_KEYS = TAB_KEYS + " : cmd  / search  L labels  f for us  ↑↓ select  Enter open  m messages  p project  a archive  r read  q quit"
 WORKERS_KEYS = TAB_KEYS + " ↑↓ PgUp/PgDn Home/End | Esc back | r read | q quit"
 # 09R: the Phases list has the focus; Enter gives it to the selected phase below.
 DETAIL_KEYS = DETAIL_TAB_KEYS + TAB_KEYS + " ↑↓ phase  Enter read it  i inbox  d diagnostics  Esc back  r read  q quit"
@@ -117,7 +117,8 @@ BINDINGS = {
            ("n", "go to the next hit, while a search is committed"),
            ("p", "go to the previous hit while a search is committed; otherwise show the next project, as P does"),
            (_BACK, "clear the committed search"),
-           ("L", "edit the label filter (+include -exclude, each a regex matched against the whole label; Enter commits, Esc cancels)")),
+           ("L", "edit the label filter (+include -exclude, each a regex matched against the whole label; Enter commits, Esc cancels)"),
+           ("f", "show only the Jobs with new mail for us (unanswered messages from other teams), whatever the labels; f again: the label filter")),
     DETAIL: (("1 2 m", "the Phases tab (a list of the Run's phases, the selected one in full below) or the Messages tab (the whole "
                      "conversation in time order)"),
              ("↑↓ k j", "in the Phases list: select the previous or next phase (the first row is the Job's information)"),
@@ -165,6 +166,7 @@ class State:
     help_from: str = LIST       # the screen `:help` was opened from: Esc returns there, and its keys are listed
     query: str = ""
     labels: str = ""
+    for_us: bool = False        # 09W: `f` on the Job list: only the Jobs with new mail for us, whatever `labels` says
     editing: str = ""
     draft: str = ""
     message: str = ""           # one command-line answer (unknown command, Tab's candidates); any key clears it
@@ -173,6 +175,7 @@ class State:
     retired: str = ""           # 08D: `instance.team_notice`, read once at start; painted under every page header (`spare` counts it)
     host: tuple = ()            # 098: `host_forms()`, the host's load and memory, longest first; read on each refresh tick
     site: tuple = ()            # 098: `site_forms()`, the instance's team and project names; from each painted snapshot
+    mail: str = ""              # 09W: "N for us · N waiting intake" (`mail_words`); from each painted snapshot
 
 
 @dataclasses.dataclass(frozen=True)
@@ -230,7 +233,7 @@ def view_of(snapshot, project=None, archive="visible"):
     # The compact Work ID follows the Work into its Job: the snapshot's works
     # carry every assignment; Job identities remain in detail. Selection keys
     # are unchanged.
-    works = {work.get("work_id"): work for work in document.get("works", [])}
+    works = work_views.works_by_id(document)
     displays = {work.get("work_id"): work.get("display_id")
                 for work in document.get("works", []) if isinstance(work, dict)}
     # 03L: one row per Job, its current Run; earlier Runs go into its detail.
@@ -350,14 +353,16 @@ def search_hits(view, query):
 HELP = ("d (in a Run's Details): show or hide every diagnostic of the selected phase; without it the phase shows what "
         "it was asked and its result in plain words (the implementer's report, the review's verdict and each finding, whole). "
         "Details tabs: 1 Phases (the phase list above, the selected phase below; Enter reads it, Esc returns to the list), "
-        "2 Messages N/M (N new mail of M messages and posts; the label blinks while N > 0). "
+        "2 Messages T/N (the Job's MAIL total/new; the label blinks while N > 0). "
         "Row: > marks the selected row; Job ID; name; labels (whole labels in stored order, +N counts the rest; "
-        "Details lists all); progress; tier; M manual (blank: automatic, or no Run); "
-        "status (· its short reason). "
+        "Details lists all); MAIL total/new (every mail message of the Job, in and out / the new ones for us, not yet "
+        "answered; blinks while new > 0; blank: no mail); progress; tier; M manual (blank: automatic, or no Run); "
+        "status (its word; under the row, indented: the rest -- reason, evidence, host note). "
         "L labels: +include -exclude, each a regex matched against the whole label (regex, whole label): "
         "14\\..* every 14.x label, pc|drift either. "
         "Header: tabs, then host (load: 1, 5 and 15 minute averages; mem: in use, MemTotal - MemAvailable, of the "
-        "total) | version; below, the page's words | team and project (the instance catalog), right-aligned. "
+        "total) | version; below, the page's words (· N for us: the new mail of every Job; · N waiting intake: mail not yet received; mail unknown: not readable) | team and project (the "
+        "instance catalog), right-aligned. "
         "Narrow: the host goes, then the version shortens; the team and project go before the words shorten. "
         "An ID followed by '— not in the current snapshot' is a selected Job the latest reading no longer has. "
         + job_observation.PROGRESS_LEGEND + ". host/<phase>: a host Run and its open host phase. Blank progress: no phase started yet. "
@@ -646,6 +651,20 @@ def host_forms(load=os.getloadavg, meminfo=_meminfo):
     return (" · ".join(full), " · ".join(short)) if full else ()
 
 
+def mail_words(document):
+    """09W: the page header's mail words, read from the snapshot's instance `mail` member as the shared status read
+    composed it (`work_views.mail_member`): "N for us" (the new mail of every Job) and "N waiting intake" (this
+    mailbox's messages not yet received), each when not zero; "mail unknown" when it says `unavailable` (no count is
+    shown); "" with nothing to say or no member."""
+    held = document.get("mail") if isinstance(document, dict) else None
+    if not isinstance(held, dict):
+        return ""
+    if held.get("unavailable"):
+        return "mail unknown"
+    return " · ".join("%d %s" % (held[key], words) for key, words in (("for_us", "for us"), ("waiting_intake", "waiting intake"))
+                      if isinstance(held.get(key), int) and held[key])
+
+
 def site_forms(document):
     """098 (owner 2026-12-22: one instance serves one team and one project):
     the team and project every page header names (row 2), as names alone -- "T · P"
@@ -703,6 +722,8 @@ def _word_rungs(state, words):
     instance's team and project (`State.site`). The team and project shorten
     and go first; only then do the words take their shorter forms."""
     words = words if isinstance(words, tuple) else (words,)
+    # 09W: "· N for us" stays with the page's words, in every form (an owner to-do is never shortened away).
+    words = tuple(one + " · " + state.mail if one else state.mail for one in words) if state.mail else words
     site = list(state.site)
     return _rungs([(words[0], one) for one in site + [None]] + [(one, None) for one in words[1:]])
 
@@ -824,6 +845,8 @@ def settle(state, view):
         if linked in ids:
             job_id = linked
             state = dataclasses.replace(state, stage_id=None, stage_top=0, info=False, pane_at=(0, 0))
+    if state.for_us and state.screen == LIST and job_id not in ids:
+        job_id = None   # 09W: a Job answered leaves the `f` list; the selection moves to its first Job
     if job_id is None and ids:
         job_id = ids[0]
     if job_id in ids:
@@ -889,6 +912,9 @@ def step(state, key, view, *, page=10, rows=None, columns=None, spare=0):
         return dataclasses.replace(state, editing="search", draft=state.query)
     if state.screen == LIST and key == "labels":
         return dataclasses.replace(state, editing="labels", draft=state.labels)
+    if state.screen == LIST and key == "for-us":
+        # The other list: its first Job is selected (the one selected may not be in it).
+        return dataclasses.replace(state, for_us=not state.for_us, job_id=None, job_at=0, job_top=0)
     if state.screen == LIST and key == "back" and state.query:
         return dataclasses.replace(state, query="")
     if key == "quit":
@@ -1134,6 +1160,10 @@ def _window(blocks, selected, top, height):
         elif last >= top + height:
             top = max(first - max(0, height - (last - first + 1)), last - height + 1)
             top = min(top, first)
+    while 0 < top < len(lines) and owner[top] == owner[top - 1] and (first is None or top < first):
+        # 0AF: the window starts at a block's first line, never with a row's sub-row orphaned above the next row;
+        # moving down toward the selected block keeps it whole on screen.
+        top += 1
     shown = lines[top:top + height]
     return shown, (first - top if first is not None and top <= first < top + height else None), top
 
@@ -1148,17 +1178,32 @@ def _row_name(seen, record):
     return name if isinstance(name, str) and name.strip() else seen["job_name"]
 
 
+def _row_status(record, seen):
+    """0AF (owner 2026-12-24, a view change only): `(status, detail)` of a Jobs-list row, from the model's separate
+    fields, never re-split: the status is the model's index headline (`job_observation.index_status`, whole --
+    compound statuses as the model composes them -- in `tui_job_headline`'s spelling on a Run's row) asked without
+    the closed Job's evidence; the detail, its own sub-row, is that evidence (`closed_evidence`) and the Run's short
+    reason (`index_reason`, the host note among them), "" when the model gives neither."""
+    run = seen.get("kind") != "work"
+    closed = (seen if seen.get("closed_settled") else {}) if run else job_observation.closed_row(record, {})
+    headline = job_observation.index_status(record if run else dict(record, delivery_evidence=None), dict(seen, closed_evidence=None))[0]
+    said = [closed.get("closed_evidence"), job_observation.index_reason(seen) if run else ""]
+    return (job_observation.tui_job_headline(headline) if run else headline), " · ".join(one for one in said if one)
+
+
 def _list_columns(view, columns, prefix_width):
     """Size the name column around the displayed IDs and statuses.
 
     04N: the Run's counts are a column of their own just before the status,
     which stays the row's last field; they are paid for by cutting the name.
     098 (owner 2026-12-22, one instance serves one team): no project | team
-    cell; the page title names them once. Only a row that still does not fit
-    wraps, keeping its state words whole. Returns (name, counts).
+    cell; the page title names them once. 0AF (owner 2026-12-24): the status
+    is its word alone (`_row_status`), so the name gets the width the rest
+    took; the rest is the row's sub-row (`_list_rows`). Only a row that still does not
+    fit wraps, keeping its state words whole. Returns (name, counts).
     """
     rows = [one[1] for one in view.jobs]
-    status = max((len(job_observation.index_status(record, seen)[0]) + (3 + len(job_observation.index_reason(seen)) if job_observation.index_reason(seen) else 0) for _, seen, record in view.jobs), default=0)
+    status = max((len(_row_status(record, seen)[0]) for _, seen, record in view.jobs), default=0)
     counts = max((len(one.get("progress", "")) for one in rows), default=0)
     # Selection marker (2), gap after the IDs (1), the gap after the name (2)
     # and the manual marker with its gap (2); the counts and their gap. The
@@ -1187,12 +1232,56 @@ def _list_layout(view, columns):
     wanted = max((len(" ".join(one)) for one in rows), default=0)
     count = max((len("+%d" % len(one)) for one in rows if len(one) > 1), default=0)
     labels = max(count, min(wanted, max(LABELS_MIN, columns // 4))) if wanted else 0
+    # 09W: the MAIL column, in the cells the team and project gave back (098), paid for from the name as well.
+    mail = _mail_width(view)
     # THE TITLE KEEPS NAME_KEPT COLUMNS, UNCONDITIONALLY (review r3): its first
-    # character and its "…" stay whatever the labels, a long status (a host
-    # note) or the terminal take, so every row still names its Job; a row
+    # character and its "…" stay whatever the labels, a long status or the
+    # terminal take, so every row still names its Job; a row
     # that then does not fit wraps, exactly as a long status always has.
-    name = max(NAME_KEPT, name - labels - 2 if labels else name)
+    name = max(NAME_KEPT, (name - labels - 2 if labels else name) - (mail + 2 if mail else 0))
     return (prefixes, prefix_width, name, progress, tier, labels)
+
+
+def _works_of(document):
+    """09W: {work id: Job} of a snapshot's Jobs, made once per snapshot (`_kept`)."""
+    return _kept("works", (document,), lambda: work_views.works_by_id(document))
+
+
+def _row_mail(view, one):
+    """09W: the mail `{total, new, waiting}` of the Job a row shows (`job_identity`, `work_views.mail_of`): the same
+    Job on its own row or on its Run's; None without mail."""
+    return work_views.mail_of(_works_of(view.document).get(job_identity(one)))
+
+
+def _mail_width(view):
+    """09W: the MAIL column's width: its widest `total/new` cell and at least its title; 0 when no row has mail."""
+    wanted = max((len(work_views.mail_cell(_row_mail(view, one))) for one in view.jobs), default=0)
+    return max(wanted, len(COLUMN_TITLES["mail"][0])) if wanted else 0
+
+
+def _mail_state_unknown(snapshot):
+    """09W: why the `f` list cannot say which Jobs have new mail for us -- no snapshot read yet, the last read failed,
+    or the snapshot's mail unknown (`work_views.mail_unknown`) -- or None; then it says this, never "no new mail"."""
+    if snapshot.document is None:
+        return "no snapshot has been read" + ("" if snapshot.failure in (None, "not read yet") else ": " + str(snapshot.failure))
+    if snapshot.failure is not None:
+        return "the last read failed: " + str(snapshot.failure)
+    return work_views.mail_unknown(snapshot.document)
+
+
+def for_us_view(view, kept=None):
+    """09W (owner 2026-12-23): the `f` filter: only the Jobs with new mail for us (`work_views.for_us`, the Jobs
+    `status --for-us` lists), whatever the label filter; and `kept`, the Job whose Details are open, so answering its
+    mail there does not close them."""
+    wanted = work_views.for_us(view.document or {})
+    return dataclasses.replace(view, jobs=tuple(one for one in view.jobs if one[0] == kept or job_identity(one) in wanted))
+
+
+def listed(view, state):
+    """09W: the Job list a state shows: the `f` filter's (`for_us_view`) while it is on, else the label filter's."""
+    if state.for_us:
+        return for_us_view(view, state.job_id if state.screen in (DETAIL, THREAD) else None)
+    return label_view(view, state.labels)
 
 
 # 05D (owner, 2026-12-16): the index's column titles, each a short idea of
@@ -1201,7 +1290,7 @@ def _list_layout(view, columns):
 # the column's width this frame, else the first letters of the shortest. A
 # column the layout drops (no progress cell on any row) drops its title too.
 # 05C: the TIER column. 098: no PROJECT or TEAM column (the page title names them).
-COLUMN_TITLES = {"id": ("ID",), "name": ("JOB",), "labels": ("LABELS", "LBL", "L"),
+COLUMN_TITLES = {"id": ("ID",), "name": ("JOB",), "labels": ("LABELS", "LBL", "L"), "mail": ("MAIL",),
                  "progress": ("P/A/R", "PAR"), "tier": ("TIER", "T"),
                  "control": ("M",), "status": ("STATE",), "phase": ("PHASE",)}
 RULE = "-"
@@ -1242,9 +1331,11 @@ def _list_header(view, columns):
     """The index's pinned header line and the rule beneath it, aligned with
     `_list_blocks`' rows at this width."""
     _, prefix_width, name_width, progress_width, tier_width, labels_width = _list_layout(view, columns)
+    mail_width = _mail_width(view)
     line = ("  " + _title("id", prefix_width).ljust(prefix_width) + " "
             + _title("name", name_width).ljust(name_width) + "  "
             + (_title("labels", labels_width).ljust(labels_width) + "  " if labels_width else "")
+            + (_title("mail", mail_width).ljust(mail_width) + "  " if mail_width else "")
             + (_title("progress", progress_width).ljust(progress_width) + "  " if progress_width else "")
             + (_title("tier", tier_width).ljust(tier_width) + "  " if tier_width else "")
             + _title("control", 1) + " " + _title("status", columns))
@@ -1252,10 +1343,23 @@ def _list_header(view, columns):
 
 
 def _list_blocks(state, view, columns):
-    blocks, selected, highlights = [], None, []
+    """The index rows: (blocks, selected, highlights) (`_list_rows`)."""
+    return _list_rows(state, view, columns)[:3]
+
+
+def _list_rows(state, view, columns):
+    """The index rows: (blocks, selected, highlights, pulse, own) -- `pulse` the (line, start, end) MAIL cells that
+    blink while their Job has new mail (09W); a row that wraps keeps only a cell its first line still holds; `own`
+    each block's count of its row's own lines (without its sub-row), the lines a changed row's cue blinks.
+
+    0AF (owner 2026-12-24): a row shows only its status words, never free text, at any width; the text after them
+    (`_row_status`) is ONE indented sub-row under it, cut to the width (`fit_cells`).
+    A Job's row and its sub-row are one block: the cursor, the window and the search move by Job."""
+    blocks, selected, highlights, pulse, own = [], None, [], [], []
     line_at = 0
     present = {one[0]: one for one in view.jobs}
     prefixes, prefix_width, name_width, progress_width, tier_width, labels_width = _list_layout(view, columns)
+    mail_width = _mail_width(view)
     for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
         mark = "> " if job_id == state.job_id else "  "
         if job_id == state.job_id:
@@ -1266,19 +1370,21 @@ def _list_blocks(state, view, columns):
         mark += prefix.ljust(prefix_width) + " "
         if held is None:
             blocks.append([_cut(mark + str(job_id) + ABSENT, columns)])
+            own.append(1)
             line_at += 1
             continue
         seen = held[1]
-        headline, reason = job_observation.index_status(held[2], seen)
-        if seen.get("kind") != "work":
-            headline = job_observation.tui_job_headline(headline)
-            short_reason = job_observation.index_reason(seen)
-            if short_reason:
-                headline += " · " + short_reason
+        headline, detail = _row_status(held[2], seen)
         name = _row_name(seen, held[2])
         shown_name = _cut(name, name_width)
         progress = seen.get("progress", "")
         labelled = (_labels_cell(_row_labels(seen, held[2]), labels_width).ljust(labels_width) + "  ") if labels_width else ""
+        mail = _row_mail(view, held)
+        cell = work_views.mail_cell(mail)
+        if cell and mail.get("new"):
+            start = len(mark) + name_width + 2 + len(labelled)
+            pulse.append((line_at, start, start + len(cell)))
+        labelled += (cell.ljust(mail_width) + "  ") if mail_width else ""
         front = (mark + shown_name.ljust(name_width) + "  " + labelled
                  + progress.ljust(progress_width) + ("  " if progress_width else "")
                  + ((seen.get("tier") or "").ljust(tier_width) + "  " if tier_width else "")
@@ -1292,9 +1398,14 @@ def _list_blocks(state, view, columns):
                           for start, end in occurrences(shown_name, state.query))
         highlights.extend((line_at, 2 + start, 2 + end)
                           for start, end in occurrences(prefix, state.query))
+        if block[0] != line:
+            pulse = [one for one in pulse if one[0] != line_at or one[2] <= len(block[0])]
+        own.append(len(block))
+        if detail:
+            block.append(fit_cells(" " * len(mark) + detail, columns))
         blocks.append(block)
         line_at += len(block)
-    return blocks, selected, highlights
+    return blocks, selected, highlights, pulse, own
 
 
 def _phase_label(phase, job_id):
@@ -1806,15 +1917,56 @@ def _message_items_of(view, held):
     elif view.discussion is None:
         notes.append("Reading the Job's posts…")
     else:
-        from baton_v12 import mail
+        # 09W: a received message the Run never handled says so (the Run's mail hold, `mail.unhandled`).
+        facts = held[2].get("mail") if held[1].get("kind") != "work" and isinstance(held[2], dict) else None
+        unhandled = {one.get("message_id") for one in (facts.get("unhandled") or ()) if isinstance(one, dict)} if isinstance(facts, dict) else set()
+        owed = _owed(view, held)
+        states = _kept("mail states", (view.discussion,), lambda: _mail_states(view.discussion, owed), owed)
         items += [entry(one, "inherited from an earlier Run · ") for one in view.discussion.get("inherited") or ()]
         for post in view.discussion.get("posts") or ():
             body = str(post.get("body") or "")
-            parts = _kept("post", (), lambda: mail.post_parts(post.get("thread"), body), post.get("operation_id"), hash(str(post.get("thread"))), hash(body))
+            parts = _post_parts(post)
             what = (("mail from " if parts[0]["dir"] == "in" else "mail to ") + str(parts[0]["team"])) if parts else "post · " + str(post.get("thread"))
+            if parts:
+                what += states.get(parts[0]["message_id"], "")
+            if parts and parts[0]["message_id"] in unhandled:
+                what += " · not handled by this Run (holds READY)"
             items.append(dict(id=parts[0]["message_id"] if parts else post.get("operation_id"), at=str(post.get("recorded_at") or ""),
                               who=str(post.get("author") or "unknown"), what=what, body=parts[1] + "\n\n" + parts[2] if parts else body))
     return sorted(items, key=lambda one: one["at"]), notes
+
+
+def _post_parts(post):
+    """09R/09W: one post's mail parts (`mail.post_parts`), split once per content (`_kept`)."""
+    from baton_v12 import mail
+    body = str(post.get("body") or "")
+    return _kept("post", (), lambda: mail.post_parts(post.get("thread"), body), post.get("operation_id"), hash(str(post.get("thread"))), hash(body))
+
+
+def _owed(view, held):
+    """09W: whether the Job shown owes its mail (`mail.owes`): the Jobs list, the Messages tab and `status` all say
+    "for us" by the one policy."""
+    from baton_v12 import mail
+    return mail.owes(_works_of(view.document).get(job_identity(held)))
+
+
+def _mail_states(discussion, owed=True):
+    """09W: {message id: its words in the Messages tab} from the one conversation reading (`mail.threads`): its
+    message id (what `mail send --reply-to` takes), its thread, whether it is for us (not answered yet), waiting for
+    the other team, or answered (no turn on a closed Job), and whether it closes or reopens its thread."""
+    from baton_v12 import mail
+    words = {}
+    for thread in mail.threads(discussion, _post_parts, owed=owed):
+        for one in thread["messages"]:
+            record = one["record"]
+            ident = record["message_id"]
+            state = ("for us" if ident in thread["for_us"] else "waiting for " + thread["team"] if ident in thread["waiting"]
+                     else "answered")
+            # A closed Job owes nothing (`mail.owes`): its messages name no turn; the thread goes on on another Job.
+            words[ident] = (" · message " + ident + " · thread " + thread["thread_id"] + (" · " + state if owed else "")
+                            + (" · closes the thread" if record["closes"] else "")
+                            + (" · reopens the thread" if thread["reopened_by"] == ident else ""))
+    return words
 
 
 def _message_marks(items, steps):
@@ -1826,7 +1978,7 @@ def _message_marks(items, steps):
     words (`_message_tag`) and the pane's display key (`key`) both read this one result."""
     def made():
         import bisect
-        ats, marks = [one["at"] for one in items], [([], []) for _ in items]
+        ats, marks = [one["at"] for one in items], [([], [], [], []) for _ in items]
         for one in steps:
             ran, number = (one["attempt"] or {}).get("execution"), one["number"]
             if ran:
@@ -1834,20 +1986,25 @@ def _message_marks(items, steps):
                 high = bisect.bisect_right(ats, str(ran["ended_at"])) if ran.get("ended_at") else len(ats) if ran.get("running") else low
                 for at in range(low, high):
                     marks[at][0].append((number, one["phase"].get("kind") or one["phase"]["role"]))
-            delivered = set((one["attempt"] or {}).get("delivered") or ())
-            for at, item in enumerate(items):
-                if item["id"] in delivered:
-                    marks[at][1].append(number)
-        marks = [(tuple(during), tuple(delivered)) for during, delivered in marks]
+            attempt = one["attempt"] or {}
+            # 09W: each attempt's mail evidence -- carried at launch, published during its turn, handled by its catch-up.
+            for place, member in ((1, "delivered"), (2, "published"), (3, "handled")):
+                held = set(attempt.get(member) or ())
+                for at, item in enumerate(items):
+                    if item["id"] in held:
+                        marks[at][place].append(number)
+        marks = [tuple(tuple(one) for one in mark) for mark in marks]
         return marks, _content(marks)
     return _kept("message marks", (items, steps), made)
 
 
 def _message_tag(mark):
-    """09R: a message's phases in words, from its `_message_marks` entry: "during N · <kind>", "delivered to N",
-    else "between phases"."""
-    during, delivered = mark
-    return ", ".join(["during %d · %s" % one for one in during] + ["delivered to %d" % number for number in delivered]) or "between phases"
+    """09R: a message's phases in words, from its `_message_marks` entry: "during N · <kind>", "delivered to N"
+    (at launch), 09W: "published to N" (during its turn), "handled by N" (its catch-up), else "between phases"."""
+    during, delivered, published, handled = (tuple(mark) + ((), ()))[:4]
+    return ", ".join(["during %d · %s" % one for one in during] + ["delivered to %d" % number for number in delivered]
+                     + ["published to %d" % number for number in published]
+                     + ["handled by %d" % number for number in handled]) or "between phases"
 
 
 def _message_key(item):
@@ -1870,24 +2027,11 @@ def _message_block(item, number, mark, columns):
     return _kept("message", (), made, number, columns, mark, hash(_message_key(item)))
 
 
-def new_mail(discussion):
-    """09R (owner 2026-12-23): THE new count of a Job's conversation -- the Details Messages tab and the Jobs list
-    MAIL column (M4) both read it. Over one Work's discussion (`Authority.work_discussion`), every incoming mail
-    message no later outgoing one answers (`mail.turn`'s "for us"), as message ids in publication order."""
-    from baton_v12 import mail
-    return [one for rows in mail.records(discussion if isinstance(discussion, dict) else {"posts": []}).values()
-            for one in mail.turn(rows)["for_us"]]
-
-
 def message_counts(view, held):
-    """09R: `(new, total)` of the Messages tab: the new mail (`new_mail`, the count the Jobs list's MAIL column
-    shows) and every message and post read; None until the Job's posts are read."""
-    if view.discussion is None:
-        return None
-    items, _ = _message_items(view, held)
-    posts = view.discussion.get("posts") or () if isinstance(view.discussion, dict) else ()
-    return _kept("counts", (view.discussion, items), lambda: _kept(
-        "new mail", (), lambda: (len(new_mail(view.discussion)), len(items)), len(items), hash(tuple((str(one.get("thread")), str(one.get("body"))) for one in posts))))
+    """09R/0AF (owner 2026-12-24): the Messages tab's mail `{total, new, waiting}`: the published per-Job mail member
+    the Jobs list's MAIL column reads (`_row_mail`, `work_views.mail_of`); the TUI counts no mail of its own. None
+    without mail."""
+    return _row_mail(view, held)
 
 
 def _chosen(state, keys):
@@ -1910,12 +2054,12 @@ def _detail_page(state, view, held, rows, columns, saying):
     front = (seen.get("work_display") + " ") if seen.get("work_display") else ""
     title = front + seen["job_name"] + "   " + (job_observation.tui_job_headline(seen["labelled_headline"]) if run else seen["headline"])
     counts = message_counts(view, held)
-    entries = [(key, name + (" %d/%d" % counts if ident == MESSAGES and counts else ""), ident) for key, name, ident in DETAIL_TABS]
+    entries = [(key, name + (" " + work_views.mail_cell(counts) if ident == MESSAGES and counts else ""), ident) for key, name, ident in DETAIL_TABS]
     tabs, current, keys = _tabs(entries, state.detail_tab)
     head = _header(state, title, columns) + list(saying) + [_cut(tabs, columns)]
     page = {"tab row": len(head) - 1, "tab keys": keys, "pulse": (), "current": current, "keys": [], "list": [], "selected": None, "top": state.stage_top,
             "pane focus": _pane_focus(state, held), "field": "messages_at" if state.detail_tab == MESSAGES else "pane_at", "head": head}
-    if counts and counts[0]:
+    if counts and counts.get("new"):
         start = len(_tabs(entries[:1], None)[0])
         page["pulse"] = ((page["tab row"], start + 1, start + 1 + len(entries[1][0]) + 1 + len(entries[1][1])),)
     steps, story = _steps(view, held) if run else ([], None)
@@ -2329,8 +2473,9 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
     """
     rows, columns = max(1, rows), max(1, columns)
     pane_marks, detail_keys, pulse, marked = [], (), (), ()       # 09R: a Details pane's search matches, the tab keys and the blinking tab
+    mail_cells = ()                                                 # 09W: the Job list's blinking MAIL cells (`_list_rows`)
     # 098: the team and project in every title, from this snapshot's instance catalog.
-    state = dataclasses.replace(state, site=site_forms(snapshot.document))
+    state = dataclasses.replace(state, site=site_forms(snapshot.document), mail=mail_words(snapshot.document))
     said = banner(snapshot, now, wall_now)
     # 05I: a fresh snapshot paints no freshness line at all, not a blank one.
     saying = [_cut(said, columns)] if said else []
@@ -2350,7 +2495,7 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
         return _composed(_header(state, "", columns) + ([_cut(state.retired, columns)] if state.retired else [])
                          + ["Loading first snapshot…"], LIST_KEYS, state, rows, columns)
     if view is None:
-        view = label_view(view_of(snapshot, state.project, state.archive), state.labels)
+        view = listed(view_of(snapshot, state.project, state.archive), state)
     state = settle(state, view)
     if view.failure:
         return _composed(_header(state, "Project filter unavailable", columns) + saying + [_cut(view.failure, columns)], LIST_KEYS, state, rows, columns)
@@ -2399,13 +2544,15 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
         head.extend(_cut(line, columns) for line in admission)
         notices_at = len(head)      # 05S: where the temp-space notices go, once the rest of the head is known
         filter_at = notices_at - 1 - len(admission)
-        if state.labels:
+        if state.for_us:
+            head.append(_cut("Mail: only the Jobs with new mail for us, whatever the labels (f shows every Job)", columns))
+        elif state.labels:
             head.append(_cut(job_observation.visible_line(label_line(state.labels)), columns))
         if state.editing in ('search', 'labels'):
             head.append(_cut(('Search: ' if state.editing == 'search' else 'Labels (+include -exclude; regex, whole label): ') + state.draft, columns))
         elif state.query:
             head.append(_cut('Search: ' + state.query + ' — %d hits' % len(search_hits(view, state.query)), columns))
-        blocks, selected, matches = _list_blocks(state, view, columns)
+        blocks, selected, matches, mail_cells, own = _list_rows(state, view, columns)
         if view.jobs:
             # 05D: the column titles and their rule, pinned above the rows.
             head.extend(_list_header(view, columns))
@@ -2420,7 +2567,7 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
             # to make room: the operator's label filter or search text first
             # (the one not being typed, when there are two), else the project
             # filter line. Never the title: its counts are not this notice's to cut.
-            typed = list(range(notices_at, notices_at + bool(state.labels) + bool(state.editing in ('search', 'labels') or state.query)))
+            typed = list(range(notices_at, notices_at + bool(state.labels or state.for_us) + bool(state.editing in ('search', 'labels') or state.query)))
             give = filter_at if not typed else typed[0] if state.editing and len(typed) == 2 else typed[-1]
             head[give] = _cut(head[give], max(0, columns - len(folded))) + folded
         if view.jobs and rows - len(head) - 1 < 1 and head[-1] == RULE * columns:
@@ -2432,15 +2579,17 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
         # W00P: blocks pair 1:1 with the entries `_list_blocks` painted, so the
         # armed Jobs' line indices follow from the block lengths alone. Only a
         # row the snapshot still has can carry the cue; the ABSENT line has no
-        # status to have changed.
+        # status to have changed. 0AF: the cue is the row's own lines, not its detail sub-row.
         pulsing, line_at = [], 0
         present = {one[0] for one in view.jobs if job_identity(one) in blink}
         for index, job_id in enumerate(_entries(view.ids(), state.job_id, state.job_at)):
             if job_id in present:
-                pulsing.extend(range(line_at, line_at + len(blocks[index])))
+                pulsing.extend(range(line_at, line_at + own[index]))
             line_at += len(blocks[index])
+        unknown = _mail_state_unknown(snapshot) if state.for_us else None
         if not blocks:
-            blocks = [["  no Jobs in this filter" if state.project else "  no Jobs in this snapshot" if snapshot.document is not None
+            blocks = [["  mail unknown: " + unknown + " (f shows every Job)" if unknown is not None else
+                       "  no Jobs with new mail for us (f shows every Job)" if state.for_us else "  no Jobs in this filter" if state.project else "  no Jobs in this snapshot" if snapshot.document is not None
                        else "  no snapshot has been read"]]
         body, at, top = _window(blocks, selected, state.job_top, rows - len(head) - 1)
         state = dataclasses.replace(state, job_top=top)
@@ -2479,6 +2628,9 @@ def _frame(state, snapshot, now, wall_now, rows, columns, *, view=None, blink=()
                        (len(head) + row, start, end) for row, start, end in pane_marks if len(head) + row < rows - len(bottom))
     blinking = tuple(len(head) + row - top for row in pulsing
                      if top <= row < top + len(body)) if state.screen == LIST else ()
+    if state.screen == LIST:
+        pulse = tuple((len(head) + row - top, start, end) for row, start, end in mail_cells
+                      if top <= row < top + len(body) and len(head) + row - top < rows - len(bottom))
     return Frame(tuple(lines[:rows]), (len(head) + at if at is not None else None), state, highlights,
                  blinking, keys=detail_keys, pulse=pulse, current=marked)
 
@@ -2649,7 +2801,7 @@ class Session:
             # it to the retained row (review r2).
             view = dataclasses.replace(view, jobs=tuple(sorted(jobs, key=lambda one: order.get(one[0], len(order)))),
                                        transitions=every.transitions + view.transitions)
-        view = label_view(view, self.state.labels)
+        view = listed(view, self.state)
         if self.state.screen not in (THREAD, DETAIL):
             return view
         read = {}
@@ -2795,7 +2947,7 @@ class Session:
 
     def filter(self, project):
         project_views.select(self.snapshot.document or {}, project)
-        view = label_view(self._display.view(project, self.state.archive), self.state.labels)
+        view = listed(self._display.view(project, self.state.archive), self.state)
         state = dataclasses.replace(self.state, project=project, job_top=0)
         if state.job_id not in view.ids():
             state = dataclasses.replace(state, job_id=None, job_at=0, screen=LIST, stage_id=None)
@@ -2892,7 +3044,7 @@ def source_from(place, *, max_snapshot_bytes=job_viewer.MAX_SNAPSHOT_BYTES):
     return read
 
 
-_NAMED = {"?": "help", "i": "inbox", "d": "diagnostics", ":": "command", "/": "search", "L": "labels", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "g", "G": "end", "n": "next", "r": "read",
+_NAMED = {"?": "help", "i": "inbox", "d": "diagnostics", ":": "command", "/": "search", "L": "labels", "f": "for-us", "P": "project-filter", "a": "archive-filter", "p": "filter", "k": "up", "j": "down", "g": "g", "G": "end", "n": "next", "r": "read",
           "q": "quit", "\n": "open", "\r": "open", "l": "open", "h": "back", "\t": "complete",
           "\x1b": "back", "\x7f": "back", "\x08": "back", "\x03": "quit",
           # 09R: the tab keys, and the vim keys of a focused pane (`step` gives g and Ctrl-d/Ctrl-u their list meanings elsewhere).
@@ -2978,10 +3130,12 @@ def paint(screen, painted, columns, terminal):
             pass
     reversed_tabs = (([(0,) + tuple(painted.tab)] if painted.tab else []) + list(painted.current)) if reverse else []
     for row, start, end in painted.pulse + painted.keys:
-        # 09R: each tab's key bold and underlined; the Messages tab blinking while it has new mail.
-        if row < len(painted.lines) and end <= cells(fit_cells(painted.lines[row], columns)):
+        # 09R: each tab's key bold and underlined; the Messages tab blinking while it has new mail. 09W: the offsets
+        # index the line's characters; the screen column is the display cells before them (a wide name before a
+        # Job's MAIL cell).
+        if row < len(painted.lines) and cells(painted.lines[row][:end]) <= cells(fit_cells(painted.lines[row], columns)):
             try:
-                screen.addstr(row, start, painted.lines[row][start:end], (terminal.A_BOLD | terminal.A_UNDERLINE if (row, start, end) in painted.keys
+                screen.addstr(row, cells(painted.lines[row][:start]), painted.lines[row][start:end], (terminal.A_BOLD | terminal.A_UNDERLINE if (row, start, end) in painted.keys
                                                                        else terminal.A_BLINK) | row_attribute(terminal, row, painted)
                               | (terminal.A_REVERSE if any(one == row and first <= start < last for one, first, last in reversed_tabs) else 0))
             except terminal.error:

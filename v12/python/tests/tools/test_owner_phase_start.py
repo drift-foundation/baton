@@ -4922,3 +4922,244 @@ class TheRecoveredProducerIsReadFromFrozenRecords(unittest.TestCase):
             self.assertEqual(selected_start.recovered_producer(None, "job-t", "draft"), (stages[0], stages[0]))
             self.assertEqual(selected_start.recovered_producer(None, "job-t", "qa"), (stages[1], stages[0]))
             self.assertEqual(selected_start.recovered_producer(None, "job-t", "publication"), (None, None))
+
+
+class HandInOfAnUnpublishedWriter(OwnerPhaseStart):
+    """0A7 (Drift 00J, owner 2026-12-24): the owner hands a writer that never published in to review. Its provider
+    turn TIMES OUT (a deterministic provider raising `subprocess.TimeoutExpired`, with the turn's files kept): the
+    ending seals `unable` and the writer stays active on its `writing` line, never released; the owner settles it
+    with `run settle-attempt`. `run start-phase R --phase review --candidate --verification --body` then publishes
+    the checkpoint at the exact retained head through the never-released-writer freeze and opens review on it, with
+    the owner verification as its input. Only this class's own tests run here."""
+    for _name in [one for one in dir(OwnerPhaseStart) if one.startswith('test_')]:
+        locals()[_name] = None
+    del _name
+
+    def filtered_engine(self):
+        """As test_implementation_retry_on_a_dirty_private_line: no custody-helper containers."""
+        real_engine = type(self.engine).__call__
+        def filtered(engine, argv, **kwargs):
+            if argv[1] == 'ps' and any(str(word).startswith('name=') for word in argv):
+                return engine.answer(stdout='')
+            return real_engine(engine, argv, **kwargs)
+        self.enterContext(mock.patch.object(type(self.engine), '__call__', filtered))
+
+    def profile(self):
+        return stage_execution._profile_of(self.composed_document(line_declared_base=self.base), None)
+
+    def writing_line(self, *, timed_out=True):
+        """`(attempt, writer, line)`: the implementation writer, its provider turn timed out, sealed and settled when
+        TIMED_OUT, else still running."""
+        import subprocess
+        import claude_agent
+        from baton_v12.job_manager import sweep
+        from baton_v12.worker_manager import attempts, frozen_output_of, review_cycles
+        self.filtered_engine()
+        self.reconnect()
+        self.drive(self.job, self.ops, 'implementation', 'waiting')
+        attempt = self.only_attempt(self.ops, 'implementation')
+        if timed_out:
+            original, timeouts = self.provider, []
+            def timing_out(*args, **kwargs):
+                run = original(*args, **kwargs)
+                def invoke(argv, **options):
+                    if argv[0] == claude_agent.PROVIDER_PROGRAM:
+                        Path(options['cwd'], 'harness.py').write_text("print('kept work of a writer that timed out')\n")
+                        timeouts.append(list(argv))
+                        raise subprocess.TimeoutExpired(argv, options.get('timeout') or 1)
+                    return run(argv, **options)
+                return invoke
+            # The field shape (Drift 00J; test_cancel_retained_proposal's timeout): the ending seals `unable` and the
+            # timed-out turn's model attribution is HELD (`model-attribution-invalid`: the provider reported nothing),
+            # which stops the ending before `release_writer` (`review_driver`): the writer is never released and keeps
+            # its writing line. SIMULATED: this fixture selects no attribution, so only that one assessment is
+            # answered held at its owner; the timeout, sealing, settlement, freeze and review are real.
+            from baton_v12.worker_manager import model_attribution
+            real_assess = model_attribution.assess
+            def held_timeout(control, attempt_id, frozen):
+                if attempt_id != attempt:
+                    return real_assess(control, attempt_id, frozen)
+                return dict(attempt_id=attempt_id, outcome='held', cause='model-attribution-invalid',
+                            result_id=frozen['result_id'], manifest_digest=frozen['manifest_digest'])
+            with mock.patch.object(self, 'provider', timing_out):
+                self.turn(self.control, 'implementation', attempt, self.mounted(self.ops, 'implementation', attempt))
+            with mock.patch.object(model_attribution, 'assess', held_timeout):
+                sweep(self.job, self.ops, now=fixtures.NOW)
+            self.assertEqual(frozen_output_of(self.control, attempt)['disposition'], 'unable')
+            self.assertEqual(len(timeouts), 1)
+        self.ops.close()
+        if timed_out:
+            self.engine.stopped = True
+            self.settle_exact(attempt, phase='implementation', operation='settle-timed-out')
+            self.assertEqual(attempts.attempt_runtime_of(self.control, attempt)['cleanup'], 'retained')
+        writer = review_cycles.writer_for_attempt(self.control, attempt_id=attempt,
+                                                  generation=attempts.assignment_of(self.control, attempt)['generation'])
+        line = review_cycles.line_of(self.control, writer['line_id'])
+        # Never released: the timed-out writer still holds its writing line.
+        self.assertEqual((writer['state'], line['state']), ('active', 'writing'))
+        return attempt, writer, line
+
+    def files(self, attempt, base, head, *, name='hand-in'):
+        candidate, verification = Path(self.root, name + '-candidate.json'), Path(self.root, name + '-verification.json')
+        candidate.write_text(json.dumps(dict(attempt_id=attempt, base=base, head=head, correction=None)))
+        verification.write_text(json.dumps(dict(schema='baton.owner-verification/1', attempt_id=attempt, base=base, head=head,
+            argv=['just', 'test-one', 'tests.example'], status=0, supplier='deterministic fixture',
+            context='the writer timed out before handing in', report='focused tests pass')))
+        return candidate, verification
+
+    def hand_in(self, operation, candidate=None, verification=None, body='Hand in the timed-out writer'):
+        from contextlib import redirect_stdout
+        from tools import stack_command
+        args = ['run', 'start-phase', self.JOB_ID, '--instance', self.places['instance'], '--phase', 'review', '--request-id', operation]
+        args += [] if candidate is None else ['--candidate', str(candidate)]
+        args += [] if verification is None else ['--verification', str(verification)]
+        args += [] if body is None else ['--body', body]
+        stream = io.StringIO()
+        with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(stream):
+            self.assertEqual(stack_command.main(args), 0)
+        return json.loads(stream.getvalue())
+
+    def refused(self, operation, candidate=None, verification=None, body='Hand in the timed-out writer'):
+        """The refusal of a hand-in Start, raised by the Start owner itself (`owner_phase_start.start`); BODY None
+        omits `--body`."""
+        from tools import owner_phase_start as command
+        given = command.operands(['--instance', self.places['instance'], '--job', self.JOB_ID, '--phase', 'review',
+                                  '--request-id', operation] + ([] if body is None else ['--body', body])
+                                 + ([] if candidate is None else ['--candidate', str(candidate)])
+                                 + ([] if verification is None else ['--verification', str(verification)]))
+        with self.assertRaises(ContractRefusal) as caught:
+            command.start(given.pop('instance'), **given, clock=lambda: fixtures.NOW)
+        return caught.exception
+
+    def assertHandInExits(self, refusal):
+        from baton_v12 import exits
+        given = exits.exits_of(refusal)
+        self.assertEqual([one['label'] for one in given], ['hand in', 'resume the writer'], str(refusal))
+        self.assertEqual(given[0]['command'][given[0]['command'].index('--phase') + 1], 'review')
+        self.assertIn('--candidate', given[0]['command'])
+        self.assertIn('--verification', given[0]['command'])
+        self.assertEqual(given[1]['command'][given[1]['command'].index('--phase') + 1], 'implementation')
+        return given
+
+    def assertUntouched(self, writer, line):
+        from baton_v12.worker_manager import review_cycles
+        self.assertEqual(review_cycles.writer_of(self.control, writer['writer_id'])['state'], 'active')
+        self.assertEqual(review_cycles.line_of(self.control, line['line_id'])['state'], 'writing')
+
+    def test_a_settled_timed_out_writer_is_handed_in_and_its_review_opens_on_that_head(self):
+        """Positive and replay: after a real provider timeout and its settlement the review Start publishes the
+        checkpoint at the retained head, binds the owner verification as the adoption's evidence, opens review on
+        that checkpoint, and an identical retry replays."""
+        from baton_v12.contracts import digest_of_bytes
+        from baton_v12.job_manager import manual_direction
+        from baton_v12.worker_manager import review_cycles
+        attempt, writer, line = self.writing_line()
+        head = self.profile().head_of(line['line_path'])
+        self.assertNotEqual(head, line['declared_base'])
+        candidate, verification = self.files(attempt, line['declared_base'], head)
+        started = self.hand_in('hand-in', candidate, verification)
+        self.assertEqual(started['stage_id'], self.JOB_ID + '/review')
+        self.assertNotEqual(started['attempt_id'], attempt)
+        held = review_cycles.line_of(self.control, line['line_id'])
+        checkpoint = review_cycles.checkpoint_of(self.control, held['current_checkpoint_id'])
+        self.assertEqual(held['state'], 'review-ready')
+        self.assertEqual((checkpoint['state'], checkpoint['writer_id']), ('frozen', writer['writer_id']))
+        self.assertEqual((checkpoint['evidence']['base'], checkpoint['evidence']['head']), (line['declared_base'], head))
+        self.assertEqual(checkpoint['fence']['intent']['kind'], review_cycles.RECOVERY_FENCE_KIND)
+        self.assertEqual(review_cycles.writer_of(self.control, writer['writer_id'])['revocation_reason'], review_cycles.RECOVERED_REVOCATION)
+        adoption = started['adoption']
+        self.assertEqual(adoption['checkpoint_id'], checkpoint['checkpoint_id'])
+        self.assertEqual(adoption['custody']['kind'], 'hand-in')
+        self.assertEqual(adoption['verification']['digest'], digest_of_bytes(verification.read_bytes()))
+        self.assertEqual(adoption['verification']['document']['head'], head)
+        self.assertTrue(manual_direction.handing_in(self.control, started['candidate']))
+        # Replay: the identical request answers the same record; other operands under its id refuse.
+        self.assertEqual(self.hand_in('hand-in', candidate, verification), started)
+        with self.assertRaisesRegex(ContractRefusal, 'different operands'):
+            self.hand_in('hand-in', candidate, verification, body='Another reason')
+        # The review opens on that checkpoint: it is dispatched and attached to the handed-in head.
+        self.reconnect()
+        self.drive(self.job, self.ops, 'review', 'waiting')
+        review = self.only_attempt(self.ops, 'review')
+        self.assertEqual(review, started['attempt_id'])
+        prepared = self.worker_of(self.ops, 'review').stage._prepared[review]
+        self.assertEqual(review_cycles.review_of(self.control, prepared['attachment_id'])['checkpoint_id'], checkpoint['checkpoint_id'])
+
+    def test_wrong_head_missing_verification_and_no_candidate_refuse_with_the_hand_in_exits(self):
+        """Negative: a candidate naming another head, a hand-in without its owner verification, and a plain review
+        Start each refuse with the hand-in exits as data, the writer and line untouched; the printed hand-in exit,
+        completed with the owner's files, is the command that hands in."""
+        attempt, writer, line = self.writing_line()
+        head = self.profile().head_of(line['line_path'])
+        wrong, wrong_verification = self.files(attempt, line['declared_base'], line['declared_base'], name='wrong')
+        refusal = self.refused('wrong-head', wrong, wrong_verification)
+        self.assertIn('current retained producer and Git head', str(refusal))
+        self.assertHandInExits(refusal)
+        candidate, verification = self.files(attempt, line['declared_base'], head)
+        refusal = self.refused('no-verification', candidate)
+        self.assertIn('owner-verification evidence document', str(refusal))
+        self.assertHandInExits(refusal)
+        for number, blank in enumerate((None, '', '   ')):
+            refusal = self.refused('blank-body-%d' % number, candidate, verification, body=blank)
+            self.assertIn('nonblank owner reason', str(refusal))
+            self.assertHandInExits(refusal)
+        refusal = self.refused('plain-review')
+        self.assertIn('still writing', str(refusal))
+        given = self.assertHandInExits(refusal)
+        self.assertUntouched(writer, line)
+        fill = {'<fresh-uuid>': 'exit-hand-in', '<candidate.json>': str(candidate), '<verification.json>': str(verification),
+                '<reason>': 'Hand in from the printed exit'}
+        from contextlib import redirect_stdout
+        from tools import stack_command
+        stream = io.StringIO()
+        with mock.patch.object(job_manager, '_utc_clock', return_value=lambda: fixtures.NOW), redirect_stdout(stream):
+            self.assertEqual(stack_command.main([fill.get(word, word) for word in given[0]['command'][1:]]), 0)
+        self.assertEqual(json.loads(stream.getvalue())['adoption']['custody']['kind'], 'hand-in')
+
+    def test_a_live_writer_still_refuses_naming_its_settlement(self):
+        """Negative: a running writer, given its exact current head, is not handed in; the refusal is the prior
+        runtime's cessation and names its settlement exit; writer and line are untouched."""
+        attempt, writer, line = self.writing_line(timed_out=False)
+        candidate, verification = self.files(attempt, line['declared_base'], self.profile().head_of(line['line_path']))
+        from baton_v12 import exits
+        refusal = self.refused('live-writer', candidate, verification)
+        self.assertIn('Start requires exact prior runtime cessation; attempt ' + attempt, str(refusal))
+        settle = exits.exits_of(refusal)
+        self.assertEqual([one['label'] for one in settle], ['settle'])
+        self.assertEqual(settle[0]['command'][1:4], ['run', 'settle-attempt', self.JOB_ID])
+        self.assertIn(attempt, settle[0]['command'])
+        self.assertUntouched(writer, line)
+
+    def test_the_serving_manager_answer_keeps_the_exits(self):
+        """A Start the serving manager performs answers its refusal with the exits as data, and the client raises
+        them again (`creation_requests.answered_refusal`, the one reader)."""
+        from baton_v12 import exits
+        from baton_v12.job_manager import creation_requests, owner_phase_start as selected_start
+        from tools import owner_phase_start as command
+        attempt, writer, line = self.writing_line()
+        operands = dict(job_id=self.JOB_ID, phase='review', operation_id='served-plain-review', body='Review it',
+                        candidate=None, evidence=[])
+        request = selected_start.enqueue(self.job, self.places['instance'], operands)
+        command.answer_requests(self.job, self.control, clock=lambda: fixtures.NOW)
+        answer = selected_start.request_answer(self.job, request)
+        self.assertEqual([one['label'] for one in answer['refusal']['exits']], ['hand in', 'resume the writer'])
+        self.assertHandInExits(creation_requests.answered_refusal(answer['refusal']))
+        self.assertUntouched(writer, line)
+
+    def test_an_interrupted_hand_in_freeze_resumes_on_retry(self):
+        """Edge: a freeze interrupted after its recovery act committed leaves the line `freezing`; the identical
+        retry resumes that freeze through the same owner and opens the review on the retained head."""
+        from baton_v12.worker_manager import review_cycles
+        attempt, writer, line = self.writing_line()
+        head = self.profile().head_of(line['line_path'])
+        candidate, verification = self.files(attempt, line['declared_base'], head)
+        with mock.patch.object(review_cycles, '_freeze_checkpoint', side_effect=RuntimeError('simulated freeze interruption')):
+            with self.assertRaises(Exception):
+                self.hand_in('interrupted', candidate, verification)
+        self.assertEqual(review_cycles.line_of(self.control, line['line_id'])['state'], 'freezing')
+        self.assertIsNotNone(self.control.operation_record(review_cycles.RECOVER_WRITER_KIND + ':' + writer['writer_id']))
+        started = self.hand_in('interrupted', candidate, verification)
+        held = review_cycles.line_of(self.control, line['line_id'])
+        self.assertEqual(held['state'], 'review-ready')
+        self.assertEqual(review_cycles.checkpoint_of(self.control, held['current_checkpoint_id'])['evidence']['head'], head)
+        self.assertEqual(started['adoption']['checkpoint_id'], held['current_checkpoint_id'])

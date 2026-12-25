@@ -42,14 +42,16 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# 0AO: `baton_v12.command_line` (stdlib-only) renders the printed option; from a checkout it lives under src/.
+sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
 
 from tools import broker_custody, credential_broker  # noqa: E402
-from tools.user_credentials import MIN_WORKER_VALIDITY_SECONDS  # noqa: E402
+from tools.user_credentials import (MIN_WORKER_VALIDITY_SECONDS, RunCeiling, delivery_validity_seconds,  # noqa: E402
+                                    required_validity_seconds)
 
 ROOT_ENV = "BATON_BROKER_ROOT"
 DEFAULT_ROOT = "~/.config/baton/broker"
-# The broker refreshes on delivery when less than this remains; refresh here uses the same bound.
-THRESHOLD_SECONDS = MIN_WORKER_VALIDITY_SECONDS + credential_broker.MIN_REFRESH_MARGIN_SECONDS
+
 
 # Verified from the installed CLIs (03B rollout notes); overridable by flags.
 PROVIDERS = {
@@ -269,6 +271,18 @@ def created(root, names, *, login=True):
     return steps
 
 
+def request_words(args, turn=None):
+    """The request that was run -- its verb, accounts and options -- as words, `--provider-turn-seconds` as `turn`
+    when given (Job 0A9), for a printed retry."""
+    request = [args.command, *args.accounts]
+    for provider in PROVIDERS:
+        for option in ("endpoint", "client_id"):
+            value = getattr(args, provider + "_" + option, None)
+            request += ["--" + provider + "-" + option.replace("_", "-"), value] if value else []
+    turn = turn if turn is not None else getattr(args, "provider_turn_seconds", None)
+    return request + (["--provider-turn-seconds", str(turn)] if turn is not None else [])
+
+
 def root_fix(root, args):
     """A broker root that cannot be read. 06I: the retry printed is the request that was run -- its verb, accounts
     and options -- against Baton's default root by full path, built only from valid inputs and RUNNABLE AS PRINTED:
@@ -286,11 +300,7 @@ def root_fix(root, args):
     if invalid:
         return "".join(words + ["; no retry: " + ", ".join(invalid) + " is no account name (claude-<label> or codex-<label>)"])
     tool = ["python3", str(Path(__file__).resolve()), "--root", str(default)]
-    request = [args.command, *args.accounts]
-    for provider in PROVIDERS:
-        for option in ("endpoint", "client_id"):
-            value = getattr(args, provider + "_" + option, None)
-            request += ["--" + provider + "-" + option.replace("_", "-"), value] if value else []
+    request = request_words(args)
     force = getattr(args, "force", None)
     if args.command != "login":
         steps = created(default, named, login=True)
@@ -354,8 +364,10 @@ def record_relogin(account):
     credential_broker._fsync_directory(str(account.dir))
 
 
-def cmd_refresh(accounts, args, now, refresher=None, opener=None, clock=None):
+def cmd_refresh(accounts, args, now, refresher=None, opener=None, clock=None, *, ceiling):
+    """`ceiling` (Job 0A9, required): the provider-turn ceiling (`RunCeiling`) each token is refreshed to outlive."""
     failed = changed = 0
+    print(f"refreshing for a {ceiling.seconds()}-second provider turn ({ceiling.said})")
     for account in accounts:
         reason = account.login_reason()
         if reason:
@@ -367,7 +379,7 @@ def cmd_refresh(accounts, args, now, refresher=None, opener=None, clock=None):
             print(f"[{account.name}] skipped: source unreadable or not private (see status)")
             failed += 1
             continue
-        if remaining >= THRESHOLD_SECONDS:
+        if remaining >= required_validity_seconds(ceiling):
             print(f"[{account.name}] fresh: unchanged")
             continue
         chosen = refresher or credential_broker.HttpRefresher(opener=opener or recording_opener(account))
@@ -377,7 +389,7 @@ def cmd_refresh(accounts, args, now, refresher=None, opener=None, clock=None):
             # The broker's own path: lock, re-read, marker, atomic write-back. It re-checks under
             # the lock, so a concurrent instance that refreshed first leaves nothing to do.
             credential_broker.access_only(account.source, format=account.spec["format"],
-                                          min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS, refresher=chosen,
+                                          min_validity_seconds=delivery_validity_seconds(ceiling), refresher=chosen,
                                           token_endpoint=endpoint, client_id=client, clock=clock,
                                           root=str(account.dir.parent))
         except credential_broker.BrokerRefusal as refusal:
@@ -523,11 +535,25 @@ def main(argv=None, *, refresher=None, opener=None, clock=None):
     for provider in PROVIDERS:
         refresh.add_argument(f"--{provider}-endpoint")
         refresh.add_argument(f"--{provider}-client-id")
+    # Job 0A9: this standalone, stdlib-only tool delivers nothing (each delivery re-checks against its own Run's
+    # ceiling); an unstated ceiling refreshes to the delivery floor and says so.
+    refresh.add_argument("--provider-turn-seconds", type=int, default=None,
+                         help="the provider-turn ceiling each token must outlive (default: the delivery floor, "
+                              f"{MIN_WORKER_VALIDITY_SECONDS})")
     login = sub.add_parser("login", allow_abbrev=False)
     login.add_argument("accounts", nargs="*")
     login.add_argument("--force", metavar="ACCOUNT", help="re-log this one account even if healthy")
     args = parser.parse_args(argv)
     root = root_of(args)
+    if getattr(args, "provider_turn_seconds", None) is not None and args.provider_turn_seconds <= 0:
+        # Job 0A9 (round 5): a ceiling is a positive number of seconds; the retry states the floor.
+        # 0AO: the option is rendered by the one operand renderer, the retry from its argv.
+        from baton_v12 import command_line
+        print("refresh refused: " + command_line.operand("--provider-turn-seconds", args.provider_turn_seconds)
+              + " is no provider-turn ceiling (a positive number of seconds); nothing was refreshed; fix: `" + shlex.join(
+                  [sys.executable, os.path.abspath(__file__), "--root", str(root),
+                   *request_words(args, MIN_WORKER_VALIDITY_SECONDS)]) + "`", file=sys.stderr)
+        return 2
     try:
         accounts = accounts_at(root, args.accounts)
     except LookupError as failure:
@@ -557,7 +583,9 @@ def main(argv=None, *, refresher=None, opener=None, clock=None):
     if args.command == "status":
         return cmd_status(accounts, args, now) or (1 if faults else 0)
     if args.command == "refresh":
-        return cmd_refresh(accounts, args, now, refresher, opener, clock)
+        return cmd_refresh(accounts, args, now, refresher, opener, clock,
+                           ceiling=RunCeiling.fixed(MIN_WORKER_VALIDITY_SECONDS) if args.provider_turn_seconds is None
+                           else RunCeiling.fixed(args.provider_turn_seconds))
     return cmd_login(accounts, args, now)
 
 

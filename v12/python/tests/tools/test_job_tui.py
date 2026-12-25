@@ -182,6 +182,13 @@ class Case(unittest.TestCase):
         self.assertIsNotNone(painted.selected, painted.lines)
         return painted.lines[painted.selected]
 
+    def selected_rows(self, session, columns=100, rows=24):
+        """0AF: the selected Job's row and its indented detail sub-row ("" when it has none)."""
+        painted = self.painted(session, rows, columns)
+        self.assertIsNotNone(painted.selected, painted.lines)
+        after = painted.lines[painted.selected + 1] if painted.selected + 1 < len(painted.lines) else ""
+        return painted.lines[painted.selected], after if after.startswith("    ") else ""
+
 
 class TabKeys(Case):
     """09R (owner 2026-12-23): every tab's direct key is shown twice -- first in its tab label, emphasised, and in
@@ -2585,7 +2592,7 @@ class ConciseIndexStatus(Case):
     def test_lifecycle_headline_spellings_are_preserved(self):
         for headline in ('AWAITING ASSIGNMENT', 'CANCELLATION REQUESTED',
                          'Awaiting owner approval: Design review', 'Approved',
-                         'WAITING FOR AN ANSWER', 'READY FOR INTEGRATION',
+                         'WAITING FOR AN ANSWER', 'INTEGRATE',
                          'ALL PHASES COMPLETE'):
             with self.subTest(headline=headline):
                 observed = dict(headline=headline, labelled_headline=headline, headline_reason='Detail only')
@@ -2828,7 +2835,7 @@ class IntegratedIndexRows(Case):
                  request_id='request', phase='implementation', question='Choose a direction')])
         declined = dict(queued_job(fixture.JOB), display_name='Declined task',
                         integration_declined=copy.deepcopy(fixture.DECLINED))
-        for job, expected in ((pending, 'READY FOR INTEGRATION'), (question, 'DECISION'),
+        for job, expected in ((pending, 'INTEGRATE'), (question, 'DECISION'),
                               (declined, 'NOT INTEGRATED')):
             doc = document(job)
             observed = seen(doc, job['job_id'])
@@ -2840,6 +2847,15 @@ class IntegratedIndexRows(Case):
             self.assertIn(expected, line)
             self.assertNotEqual(observed['headline'], 'DONE')
             self.assertEqual(job_observation.index_status(job, observed)[1], observed['headline_reason'])
+            if expected == 'INTEGRATE':
+                # 0AM (review r1): the compact word is the column; the model's whole detail -- the candidate and the
+                # command -- is the row's sub-row (0AF), cut only by the width.
+                self.assertTrue(observed['headline_reason'].startswith('Accepted candidate '), observed['headline_reason'])
+                self.assertEqual(job_observation.index_reason(observed), observed['headline_reason'])
+                row, under = self.selected_rows(session, columns=500)
+                self.assertRegex(row, r'\bINTEGRATE$')
+                self.assertEqual(under.strip(), observed['headline_reason'])
+                self.assertTrue(self.selected_rows(session, columns=100)[1].strip().startswith('Accepted candidate '))
             session.key('open')
             self.assertIn(observed['headline_reason'], self.text(session, rows=40, columns=500))
 
@@ -3101,7 +3117,10 @@ class DecisionStatus(Case):
         self.assertIn('run start-phase 00Z --instance <instance> --phase implementation', actions[0]['command'])
         session = self.session(document(job))
         read(session)
-        self.assertTrue(self.selected_line(session, columns=160).endswith('M DECISION · Owner Start required'))
+        # 0AF (owner 2026-12-24): the row ends at its status word; its reason is the indented sub-row under it.
+        row, under = self.selected_rows(session, columns=160)
+        self.assertTrue(row.endswith('M DECISION'), row)
+        self.assertEqual(under.strip(), 'Owner Start required')
         session.key('open')
         self.assertIn('start-phase', self.text(session, columns=160))
         self.assertIn('DECISION', str(job_viewer.render_list(job_viewer.Snapshot(document(job), received_at=0), now=0, wall_now=0)))
@@ -4876,6 +4895,41 @@ class JobRunWording(Case):
         return dict(document(*jobs), works=[done, parked],
                     work_read=dict(schema=work_views.SCHEMA, state='available', observed_at=NOW))
 
+    def test_a_closed_jobs_evidence_moves_to_the_sub_row(self):
+        """0AF (owner 2026-12-24, a view change): a closed Job's evidence -- an owner statement or a citation, as the
+        model gives it after the word -- is the sub-row; the row keeps the word."""
+        def ready(run_id):
+            job = settled_run(run_id)
+            job.pop('cancellation')
+            job['stages'][0]['state'] = 'completed'
+            return job
+        for kind, reference, said in (('owner-statement', 'baton.slaw', 'owner statement (baton.slaw)'),
+                                      ('citation', 'see the pilot thread, 2026-12-20', 'see the pilot thread, 2026-12-20'),
+                                      ('citation', 'SEE PR #42', 'SEE PR #42')):
+            for columns in (60, 100):
+                with self.subTest(kind=kind, columns=columns):
+                    doc = self.doc(('run-1', NOW), outcome='satisfied-elsewhere', shape=ready)
+                    doc['works'][0]['delivery_evidence'] = dict(kind=kind, reference=reference)
+                    session = self.session(doc)
+                    self.addCleanup(session.close)
+                    read(session)
+                    row, under = self.selected_rows(session, columns=columns)
+                    self.assertTrue(row.rstrip().endswith('  SATISFIED'), row)
+                    self.assertNotIn(said[:10], row)
+                    self.assertEqual(under, job_tui.fit_cells(' ' * 6 + said, columns))
+        # Review r3: a Job closed with no Run says SATISFIED in the column and its upper-case evidence on the sub-row.
+        doc = self.doc(outcome='satisfied-elsewhere')
+        doc['works'][0]['delivery_evidence'] = dict(kind='citation', reference='SEE PR #42')
+        session = self.session(doc)
+        self.addCleanup(session.close)
+        read(session)
+        for columns in (60, 100):
+            with self.subTest(runless=True, columns=columns):
+                row, under = self.selected_rows(session, columns=columns)
+                self.assertTrue(row.rstrip().endswith('  SATISFIED'), row)
+                self.assertNotIn('SEE PR', row)
+                self.assertEqual(under, job_tui.fit_cells(' ' * 6 + 'SEE PR #42', columns))
+
     def test_each_job_is_listed_once_and_runs_only_in_detail(self):
         session = self.session(self.doc(('run-1', NOW)))
         self.addCleanup(session.close)
@@ -4967,8 +5021,10 @@ class JobRunWording(Case):
                     session = self.session(doc)
                     self.addCleanup(session.close)
                     read(session)
-                    line = self.selected_line(session, columns=columns)
-                    self.assertTrue(line.rstrip().endswith('  ' + word + ' · ' + (evidence or landed)[:8]), line)
+                    # 0AF review r2: the row says the word alone; the evidence (a commit too) is its sub-row.
+                    line, under = self.selected_rows(session, columns=columns)
+                    self.assertTrue(line.rstrip().endswith('  ' + word), line)
+                    self.assertEqual(under, ' ' * 6 + (evidence or landed)[:8])
                     self.assertNotIn('NOT INTEGRATED', line)
                     session.key('open')
                     detail = self.text(session, rows=40, columns=200)
@@ -5004,8 +5060,10 @@ class JobRunWording(Case):
                 session = self.session(doc)
                 self.addCleanup(session.close)
                 read(session)
-                line = self.selected_line(session, columns=200).rstrip()
-                self.assertEqual(line.endswith('  SATISFIED · ' + commit[:8]), settled, line)
+                line, under = self.selected_rows(session, columns=200)
+                line = line.rstrip()
+                self.assertEqual(line.endswith('  SATISFIED'), settled, line)
+                self.assertEqual(under == ' ' * 6 + commit[:8], settled, under)   # 0AF: the evidence is the sub-row
                 if not settled:
                     self.assertIn('SATISFIED · ', line)
 
@@ -5393,10 +5451,12 @@ class ProgressStatusAndLabels(Case):
         session = self.session(document(noted, finished, planned))
         read(session)
         lines = self.text(session, columns=200).splitlines()
-        row = lambda key: next(line for line in lines if " " + key + " " in line)
-        self.assertTrue(row("host-noted").rstrip().endswith("host/impl  M HOST · Halfway"), row("host-noted"))
-        self.assertIn("M HOST · implementation (host) finished success", row("host-finished"))
-        self.assertIn("M HOST · planned: implementation (host)", row("host-planned"))
+        at = lambda key: next(index for index, line in enumerate(lines) if " " + key + " " in line)
+        # 0AF (owner 2026-12-24): the row ends at its status word; the note, outcome or plan is its sub-row.
+        for key, detail in (("host-noted", "Halfway"), ("host-finished", "implementation (host) finished success"),
+                            ("host-planned", "planned: implementation (host)")):
+            self.assertTrue(lines[at(key)].rstrip().endswith("host/impl  M HOST" if key == "host-noted" else "M HOST"), lines[at(key)])
+            self.assertEqual(lines[at(key) + 1], " " * 6 + detail)
 
     def test_details_show_the_latest_status_wrapped_with_author_and_age_and_the_labels(self):
         work = progress_work("work-1", labels=["pushcoin", "now"], progress=STATUS)
@@ -5495,10 +5555,85 @@ class ProgressStatusAndLabels(Case):
             "worker-run", dict(work_labels=[]), worker),)), "rc.11")
         self.assertEqual(stale.jobs, ())
 
+    def test_the_row_keeps_the_word_and_the_rest_moves_to_the_sub_row(self):
+        """0AF (owner 2026-12-24, a view change): the text a row showed after its status word -- the model's
+        `index_status` words and " · " `index_reason`, unchanged -- is ONE indented sub-row cut with `fit_cells`;
+        the column keeps the word; nothing after it, no sub-row. The cursor and search move by Job."""
+        note = "Halfway through the port, the verify gate is next, then the docs and a long tail of free text"
+        noted = host_job("host-noted")
+        noted["host"]["latest_note"] = dict(kind="note", author="baton.slaw", recorded_at=NOW, body=note + "\nsecond line")
+        session = self.session(document(noted, queued_job("plain-a"), queued_job("plain-b")))
+        read(session)
+        for columns in (60, 100):
+            with self.subTest(columns=columns):
+                _, prefix, _, _, _, _ = job_tui._list_layout(session.view, columns)
+                blocks, _, _ = job_tui._list_blocks(session.state, session.view, columns)
+                for block, (key, seen_row, record) in zip(blocks, session.view.jobs):
+                    # What the row said until now, from the model alone.
+                    said = job_observation.tui_job_headline(job_observation.index_status(record, seen_row)[0])
+                    reason = job_observation.index_reason(seen_row)
+                    said += " · " + reason if reason else ""
+                    word, rest = job_tui._row_status(record, seen_row)
+                    self.assertEqual(word + (" · " + rest if rest else ""), said, "the same text, moved")
+                    self.assertTrue(block[0].rstrip().endswith(" " + word), block)
+                    self.assertNotIn(" · ", block[0][-len(word) - 3:])
+                    self.assertEqual(block[1:], [job_tui.fit_cells(" " * (2 + prefix + 1) + rest, columns)] if rest else [])
+                    self.assertEqual(bool(rest), key == "host-noted")
+                host = blocks[[one[0] for one in session.view.jobs].index("host-noted")]
+                self.assertNotIn("Halfway", host[0])
+                self.assertIn("Halfway", host[1])
+        # The cursor moves Job by Job: the selected line is always a Job's row, never its sub-row.
+        order = [one[0] for one in session.view.jobs]
+        start = order.index(session.state.job_id)
+        for step in range(1, len(order)):
+            session.key("down")
+            self.assertEqual(session.state.job_id, order[min(start + step, len(order) - 1)])
+            row, _ = self.selected_rows(session, columns=100)
+            self.assertTrue(row.startswith("> "), row)
+        # Search matches names and ids, never the sub-row's text.
+        self.assertEqual(job_tui.search_hits(session.view, "verify gate"), [])
+
+    def test_a_compound_status_stays_whole_in_the_column(self):
+        """Review r3 (owner round 4): the model's headline is the column, whole -- a compound status such as
+        `HOST · QA OK` included; the Run's short reason (`index_reason`) is the sub-row. Nothing is re-split."""
+        noted = host_job("host-qa")
+        noted["host"]["latest_note"] = dict(kind="note", author="baton.slaw", recorded_at=NOW, body="Halfway")
+        session = self.session(document(noted))
+        read(session)
+        (key, seen_row, record), = session.view.jobs
+        seen_row = dict(seen_row, headline="HOST · QA OK")
+        view = dataclasses.replace(session.view, jobs=((key, seen_row, record),))
+        reason = job_observation.index_reason(seen_row)
+        self.assertTrue(reason)
+        for columns in (60, 100):
+            with self.subTest(columns=columns):
+                _, prefix, _, _, _, _ = job_tui._list_layout(view, columns)
+                (block,), _, _ = job_tui._list_blocks(dataclasses.replace(session.state, job_id=key), view, columns)
+                self.assertTrue(block[0].rstrip().endswith(" HOST · QA OK"), block)
+                self.assertEqual(block[1:], [job_tui.fit_cells(" " * (2 + prefix + 1) + reason, columns)])
+
+    def test_a_scrolled_window_never_orphans_a_sub_row(self):
+        """0AF review r1 EDGE: on an 80x11 screen, scrolling through two-line Jobs never shows a sub-row without its
+        row at the top."""
+        jobs = []
+        for index in range(4):
+            job = host_job("host-%d" % index)
+            job["host"]["latest_note"] = dict(kind="note", author="baton.slaw", recorded_at=NOW, body="note of %d" % index)
+            jobs.append(job)
+        session = self.session(document(*jobs))
+        read(session)
+        for _ in range(4):
+            painted = self.painted(session, 11, 80)
+            body = [line for line in painted.lines[5:-1] if line.strip()]
+            self.assertFalse(body[0].startswith("    "), painted.lines)
+            session.key("down")
+
     def test_the_title_keeps_two_columns_whatever_the_row_carries(self):
         # Review r3: a long host note at 60 columns cut the title to "…".
         # The title keeps its first character and its "…" unconditionally --
-        # with labels and without, on every row -- and the row wraps.
+        # with labels and without, on every row. 0AF (owner 2026-12-24): the
+        # note is never inline: it is the row's indented sub-row, cut to the
+        # width, and the title takes the width it freed.
         note = "Halfway through the port, the verify gate is next"
         for labelled in (False, True):
             noted = host_job("host-noted-run", work_id="work-h")
@@ -5523,14 +5658,16 @@ class ProgressStatusAndLabels(Case):
                                                            and title.startswith(shown[:-1])), (shown, block))
                         self.assertNotEqual(shown, "…")
                     host = next(block for block, (key, _, _) in zip(blocks, session.view.jobs) if key == "host-noted-run")
+                    self.assertEqual(len(host), 2, host)
+                    self.assertTrue(host[0].rstrip().endswith(" M HOST"), host)
+                    self.assertNotIn("Halfway", host[0])
+                    self.assertEqual(host[1], job_tui.fit_cells(" " * (2 + prefix + 1) + job_observation.index_reason(session.view.job("host-noted-run")[1]), columns))
                     joined = " ".join(" ".join(host).split())
-                    self.assertIn("M HOST · " + note[:47] + "…", joined)
                     if labelled:
                         self.assertTrue("rc.10 pushcoin" in joined or "rc.10 +1" in joined or "+2" in joined, joined)
             if not labelled:
-                # The case the review named: at 60 columns the note takes the room.
-                self.assertEqual(job_tui._list_layout(session.view, 60)[2], 2)
-                self.assertGreater(len(job_tui._list_blocks(session.state, session.view, 60)[0][0]), 1)
+                # The case the review named: at 60 columns the note no longer takes the title's room.
+                self.assertGreater(job_tui._list_layout(session.view, 60)[2], len("Host fixed Job"))
 
     def every_frame(self, session, rows, columns, keys=("up", "down")):
         """Every line the movement keys can bring on screen: up until nothing
@@ -6064,3 +6201,174 @@ class TeamAndProjectHeader(Case):
         lines = self.painted(session, columns=60).lines
         self.assertTrue(lines[0].startswith(bar), lines[0])
         self.assertEqual(lines[1], justified("", "1 Job · 0 need a decision | PushCoin · pc-app", 60))   # row 2 has room for both
+
+
+class MailColumn(Case):
+    """09W (owner 2026-12-23): the Jobs list's MAIL column, `total/new` (e.g. 3/1) in the cells the
+    team and project gave back (098): total every mail message of the Job, in and out; new the incoming ones no reply
+    of ours answers. Blank without mail; the cell blinks while new > 0 and stops once answered. `f` lists only the
+    Jobs with new mail, whatever the label filter; the header says "N for us"."""
+
+    def doc(self, new=1):
+        run = running_job("run-r")
+        run["stages"][0]["work_id"] = "work-r"
+        asked = dict(progress_work("work-a", labels=("later",), name="Asked"), display_id="0AA", mail=dict(total=3, new=new, waiting=0))
+        quiet = dict(progress_work("work-q", labels=("later",), name="Quiet"), display_id="0QQ")
+        running = dict(progress_work("work-r", labels=("14.6",), name="Running"), phase="active", job_id="run-r",
+                       display_id="0RR", mail=dict(total=2, new=0, waiting=1))
+        return self.composed(with_works(document(run), asked, quiet, running))
+
+    @staticmethod
+    def composed(doc, mailbox=None):
+        """The snapshot as the shared status read publishes it: with its one instance `mail` member."""
+        from baton_v12.job_manager import work_views
+        member = work_views.mail_member(doc, mailbox)
+        return dict(doc, mail=member) if member is not None else doc
+
+    def row(self, lines, name):
+        return next(line for line in lines if name in line and not line.startswith("  ID "))
+
+    def test_the_mail_column_counts_total_and_new_and_blinks_only_while_mail_is_new(self):
+        session = self.session(self.doc())
+        read(session)
+        painted = self.painted(session, columns=160)
+        header = next(line for line in painted.lines if line.startswith("  ID "))
+        at = header.index("MAIL")
+        self.assertLess(header.index("JOB"), at)
+        asked, quiet, running = (self.row(painted.lines, name) for name in ("Asked", "Quiet", "Running"))
+        self.assertEqual(asked[at:at + 4], "3/1 ")
+        self.assertEqual(running[at:at + 4], "2/0 ")
+        self.assertEqual(quiet[at:at + 4], "    ")
+        row = painted.lines.index(asked)
+        self.assertEqual(painted.pulse, ((row, at, at + 3),))
+        self.assertTrue(painted.lines[1].strip().startswith("3 Jobs · 0 need a decision · 2 without a Run · 1 for us"), painted.lines[1])
+        # Answered: the same counts' cell stays, and nothing blinks or is for us.
+        self.fed.next = self.doc(new=0)
+        read(session)
+        painted = self.painted(session, columns=160)
+        self.assertIn("3/0", self.row(painted.lines, "Asked"))
+        self.assertEqual(painted.pulse, ())
+        self.assertNotIn("for us", painted.lines[1])
+        # No Job with mail: no column.
+        plain = self.doc()
+        for work in plain["works"]:
+            work.pop("mail", None)
+        plain.pop("mail")
+        self.fed.next = self.composed(plain)
+        read(session)
+        self.assertFalse(any("MAIL" in line for line in self.painted(session, columns=160).lines))
+
+    def test_the_header_reads_the_one_member_and_its_unavailable_form_shows_no_count(self):
+        """Review r3 C-b: the header reads the snapshot's one instance `mail` member as the shared read composed it,
+        never recounting; a replayed snapshot whose member says `unavailable` renders "mail unknown", no count."""
+        mailbox = dict(team="ours", waiting_intake=1, bad=0, unconfirmed=0)
+        doc = self.composed(with_works(document(), dict(progress_work("work-q", name="Quiet"), display_id="0QQ")), mailbox)
+        self.assertEqual(doc["mail"], dict(mailbox, for_us=0, jobs=0, waiting=0, held_unhandled=0))
+        session = self.session(doc)
+        read(session)
+        head = self.painted(session, columns=160).lines[1]
+        self.assertNotIn("for us", head)
+        self.assertIn("· 1 waiting intake", head)
+        unknown = self.doc()
+        unknown["mail"] = dict(team="ours", unavailable="mailbox unreadable: bad configuration")
+        self.fed.next = json.loads(json.dumps(unknown))
+        read(session)
+        head = self.painted(session, columns=160).lines[1]
+        self.assertIn("mail unknown", head)
+        self.assertNotIn("for us", head)
+        # Review r4: `f` with mail unknown says so, never "no Jobs with new mail".
+        quiet = self.doc(new=0)
+        quiet["mail"] = dict(unknown["mail"])
+        self.fed.next = quiet
+        read(session)
+        session.key("for-us")
+        shown = "\n".join(self.painted(session, columns=160).lines)
+        self.assertIn("mail unknown: mailbox unreadable: bad configuration (f shows every Job)", shown)
+        self.assertNotIn("no Jobs with new mail", shown)
+        # Review r5: nor before a snapshot is read, nor when reading it fails (an unavailable source, bytes that are
+        # not JSON): the mail state is not known, and `f` says so.
+        for failing in (OSError("publisher unavailable"), b"not json"):
+            with self.subTest(failing=failing):
+                blind = self.session(failing)
+                blind.key("for-us")
+                shown = "\n".join(self.painted(blind, columns=160).lines)
+                self.assertIn("Loading first snapshot", shown)
+                self.assertNotIn("no Jobs with new mail", shown)
+                read(blind)
+                shown = "\n".join(self.painted(blind, columns=160).lines)
+                self.assertIn("mail unknown: no snapshot has been read: ", shown)
+                self.assertNotIn("no Jobs with new mail", shown)
+        # Without its member a snapshot says nothing of mail: no surface counts it again.
+        unknown.pop("mail")
+        self.assertEqual(job_tui.mail_words(unknown), "")
+
+    def test_f_lists_the_jobs_with_new_mail_whatever_the_label_filter(self):
+        session = self.session(self.doc())
+        read(session)
+        session.state = dataclasses.replace(session.state, labels="14.6")
+        names = lambda: [name for name in ("Asked", "Quiet", "Running") if any(name in line for line in self.painted(session, columns=160).lines)]
+        self.assertEqual(names(), ["Running"])
+        session.key("for-us")
+        self.assertEqual((session.state.for_us, session.state.job_id), (True, None))
+        self.assertEqual(names(), ["Asked"])
+        self.assertIn("Mail: only the Jobs with new mail for us, whatever the labels (f shows every Job)", self.painted(session, columns=160).lines)
+        # Its Details stay open after the mail is answered; back on the list, it is gone from the filter.
+        session.key("open")
+        self.fed.next = self.doc(new=0)
+        read(session)
+        self.assertEqual(session.state.screen, job_tui.DETAIL)
+        self.assertIsNotNone(session.view.job(session.state.job_id))
+        session.key("back")
+        shown = "\n".join(self.painted(session, columns=160).lines)
+        self.assertNotIn(job_tui.ABSENT, shown, "an answered Job leaves the list; it is no vanished selection")
+        self.assertIn("no Jobs with new mail for us (f shows every Job)", shown)
+        self.assertIsNone(session.state.job_id)
+        session.key("for-us")
+        self.assertEqual(names(), ["Running"])
+        self.assertEqual(job_tui.key_name(ord("f")), "for-us")
+        self.assertIn("f for us", job_tui.LIST_KEYS)
+        self.assertIn("MAIL total/new", job_tui.HELP)
+
+    def test_a_run_known_only_by_its_receipt_counts_and_filters_as_status_does(self):
+        """Review r1 K: the row's Job is `job_identity` (the Run's receipt, superseded, host or stage Work), the same
+        Job `work_views.for_us` and so `status --for-us` select."""
+        from baton_v12.job_manager import work_views
+        run = queued_job("run-x")
+        from baton_v12.job_manager import project_views
+        run["project_binding"] = dict(schema=project_views.SCHEMA, state="unassigned", project_id=None, receipt=dict(work_id="work-x"))
+        doc = self.composed(with_works(document(run), dict(progress_work("work-x", name="Receipt"), phase="active", job_id="run-x",
+                                                           display_id="0XX", mail=dict(total=2, new=2, waiting=0))))
+        session = self.session(doc)
+        read(session)
+        self.assertIn("2/2", self.row(self.painted(session, columns=160).lines, "run-x"))
+        session.key("for-us")
+        self.assertEqual([job_tui.job_identity(one) for one in session.view.jobs], sorted(work_views.for_us(doc)))
+
+    def test_the_blinking_cell_is_painted_where_it_is_shown_after_wide_characters(self):
+        """Review r1 C-e: a row's MAIL cell after a name of wide characters blinks at its display column."""
+        doc = self.doc()
+        doc["works"][0]["display_name"] = "包丁Job"
+        session = self.session(doc)
+        read(session)
+        painted = self.painted(session, columns=80)
+        (row, start, end), = painted.pulse
+        self.assertEqual(painted.lines[row][start:end], "3/1")
+        window = TabBar.Window(24)
+        job_tui.paint(window, painted, 80, TabBar.Terminal)
+        [(column, text)] = [(column, text) for one, column, text, attribute in window.overpainted
+                            if one == row and attribute & TabBar.Terminal.A_BLINK]
+        self.assertEqual((column, text), (job_tui.cells(painted.lines[row][:start]), "3/1"))
+        self.assertEqual(column, start + 2, "two wide characters before it")
+
+    def test_the_count_is_mail_counts_the_messages_tab_reads(self):
+        from baton_v12 import mail
+        from tests.tools import test_job_rounds
+        asked = test_job_rounds._mail(test_job_rounds.ASKED_ID, "2026-11-26T10:17:00.000Z", "in", "Q?")
+        answer = test_job_rounds._mail(test_job_rounds.ANSWER_ID, "2026-11-26T10:18:00.000Z", "out", "A.", [test_job_rounds.ASKED_ID])
+        owner = dict(seq=3, thread="main", author="baton.slaw", body="a note", recorded_at="2026-11-26T10:19:00.000Z")
+        self.assertEqual(mail.counts(dict(posts=[asked, owner])), dict(total=1, new=[test_job_rounds.ASKED_ID], waiting=[]))
+        self.assertEqual(mail.counts(dict(posts=[asked, answer, owner])), dict(total=2, new=[], waiting=[test_job_rounds.ANSWER_ID]))
+        self.assertEqual(mail.summary(dict(posts=[asked])), dict(total=1, new=1, waiting=0))
+        self.assertIsNone(mail.summary(dict(posts=[owner])))
+        self.assertFalse(hasattr(job_tui, "new_mail"), "0AF: the TUI counts no mail of its own; it reads the published member")
+        self.assertEqual(mail.counts(None), dict(total=0, new=[], waiting=[]))

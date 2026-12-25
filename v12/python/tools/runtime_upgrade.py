@@ -315,8 +315,46 @@ def _held_digest(place):
         return None
 
 
-def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, worker_images=None, prior_reader=None):
-    """Replace the runtime under `place`'s destination with `distro`."""
+def _current_images(document, place, distro, read, deployment=None):
+    """0AD: EVERY WORKER IMAGE THE UPGRADE LEAVES CONFIGURED CARRIES THE TARGET RUNTIME'S WORKER CODE: its pins
+    (`installed_worker.runtime_pins`), or the worker-context unpacked beside `distro`. Without replacement images
+    that is the current deployment's; with them (`deployment`, the prepared one) it is the images they select, so a
+    plan whose own source is an older release is refused too. Any stale image refuses, before anything changes,
+    carrying the steps that replace it in this upgrade as exits."""
+    from baton_v12 import exits
+    from tools import installed_worker, pool, worker_image_install, worker_image_upgrade
+    context = Path(distro).parent / "worker-context"
+    try:
+        source = installed_worker.runtime_pins(distro)
+    except worker_image_install.InstallRefusal as refusal:
+        raise UpgradeRefusal(str(refusal) + "; nothing was changed. Rebuild that runtime.") from refusal
+    if source is None and (context / "CONTEXT.json").is_file():
+        source = context
+    if source is None or (deployment is None and not os.path.isfile(document["deployment"])):
+        return
+    current = pool.read_configuration(document["deployment"]) if deployment is None else deployment
+    try:
+        rows = installed_worker.stale(current, source, read=read)
+    except installed_worker.Unreadable as failure:
+        raise UpgradeRefusal("a worker image cannot be read to compare its worker code with this runtime's ("
+                             + str(failure)[:300] + "); nothing was changed. Restore the image, or replace it in "
+                             "this upgrade with --worker-images") from failure
+    if rows:
+        raise exits.attach(UpgradeRefusal(
+            ("the selected replacement images" if deployment is not None else "stale worker images") + ": "
+            + worker_image_upgrade.stale_named(rows) + " -- each image's worker code is not this runtime's"
+            + (", whatever source the selection names" if deployment is not None else
+               ", and this upgrade selects no replacement images (--worker-images)")
+            + "; nothing was changed. Replace them in this upgrade (the commands below)."),
+            worker_image_upgrade.stale_exits(place, current, rows, distro=distro,
+                                             installed=pool.read_configuration(document["deployment"])
+                                             if deployment is not None else None))
+
+
+def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, worker_images=None, prior_reader=None,
+            image_reader=None):
+    """Replace the runtime under `place`'s destination with `distro`. `image_reader` reads one worker image's
+    Baton files (`installed_worker.installed` from the engine by default)."""
     from tools import bootstrap, job_status
 
     reader = reader or job_status.read
@@ -388,7 +426,11 @@ def upgrade(place, distro, *, stream, reader=None, identity_of=None, now=_now, w
             except bootstrap.BootstrapRefusal as refusal:
                 raise UpgradeRefusal(str(refusal)) from refusal
             _stopped(Path(document["state"]))
+            if not wanted:
+                _current_images(document, place, distro, image_reader)
             batch = policy.prepare(document, place, wanted, prior_reader=prior_reader) if wanted else None
+            if batch:
+                _current_images(document, place, distro, image_reader, deployment=batch["after"][1])
             if batch:
                 policy.validate(document, batch, reader)
             else:

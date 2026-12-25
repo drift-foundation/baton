@@ -3764,7 +3764,11 @@ proved through the accepted settlement owners; a retry held on that proof MUST
 name the specific outstanding settlement to the operator. Committed and mid-write
 progress are preserved without treating either as acceptance: an interrupted
 never-released writer's retained head is frozen as its recovery checkpoint, never
-as a reviewed result. Implementation resumes its edits against the original base;
+as a reviewed result. The owner may instead hand a settled writer that never
+published in to review: a review Start naming its exact retained candidate with an
+owner-verification document publishes that checkpoint through the same freeze and
+opens review on it, the verification being review input, never a verdict (Drift
+00J, owner 2026-12-24). Implementation resumes its edits against the original base;
 review stays pinned to the exact candidate and can resume notes or test evidence;
 design resumes its draft against the original brief, and is served by Start until
 owner approval — an approved design is final for its Run. Replaying the same
@@ -4400,7 +4404,7 @@ participant the installed owner binding, the request id is generated (and
 printed) when omitted, and the rationale is defaulted; reruns report
 `already ...` and exit 0. `job finish J` records what main proves, then
 archives: an accepted Baton candidate (the same accepted state the status
-headline READY FOR INTEGRATION reads) found on the Job's source branch, also
+headline INTEGRATE reads) found on the Job's source branch, also
 inside a batch commit (04D), is recorded integrated; a host-fixed Job closes
 satisfied-elsewhere with the commit its host phase recorded, or else the newest
 commit on the branch whose subject ends with a parenthesized Job list naming
@@ -4448,7 +4452,7 @@ terminal). **live**: otherwise, a worker executes R
 (an unreleased allocation, a pending dispatch intent or episode ending of an
 attempt whose allocation is not released, an executing stage whose observed
 runtime has not ceased) or execution is still owed (a stage not ended, not
-held and not failed). Anything else is neither (READY FOR INTEGRATION, an owner
+held and not failed). Anything else is neither (INTEGRATE, an owner
 hold, an identical-resubmission hold, an offer that lapsed before claim with
 nothing owed). The disposition names a terminal Run's final disposition
 (`completed`, `closed`, `integrated`, `declined`, `done`, `superseded`,
@@ -4484,7 +4488,7 @@ answers `already completed`. Status, `job status`, the TUI and the viewer show
 the Run COMPLETED with its message, and `job decisions` reads the Run's
 disposition from `run_states`: a terminal Run (completed, cancelled -- even
 with an older accepted verdict -- or any other) makes closure due, never
-READY FOR INTEGRATION. `job record-integration` refusing because the kept
+INTEGRATE. `job record-integration` refusing because the kept
 candidate is gone names `job complete-run`. With every Run terminal, `job
 finish J` succeeds in one command and never goes through candidate proof: a
 closed Job archives; an open Job closes satisfied-elsewhere citing the
@@ -4665,6 +4669,14 @@ Start after an answered request on a MANUAL Run. Outstanding deferrals MUST
 show their act and message in Run detail and a short reason on the index line.
 These are read-only observations, not scheduling authority.
 
+Owner ruling 2026-12-24 (Job 0AN): an observed agent exit with no recorded
+refusal is HANDOFF, `<phase name>: agent exited N min ago; recording its
+hand-in`, the normal gap while Baton records the phase's end. N runs from the
+exit as first observed to the snapshot's one instant and is left out when not
+known. No timer changes the word: a HANDOFF that stays is itself the alarm. A
+recorded refusal of the owed act is BLOCKED naming it. The rule is the model's;
+the TUI shows its word and detail.
+
 Owner ruling 2026-12-16 (Job 05B): QUEUED means one thing, waiting for a
 resource (a worker, account or capacity) that exists and can free up. A Run
 whose phase can never be admitted with its frozen inputs is not QUEUED: it is a
@@ -4695,7 +4707,9 @@ example ALL PHASES COMPLETE · REVIEW ACCEPTED. A missing, ambiguous or unreadab
 verdict, or one for another attempt or checkpoint, shows no verdict and never
 yields REVIEW ACCEPTED. The [M386422 headline ruling](../../work/records/2026/11/finding-v12-shared-work-liveness/FINDING.md) (owner 2026-11-26) adds two headlines
 for an ordinary implementation and review delivery:
-- READY FOR INTEGRATION applies when all required phases have finished, the
+- INTEGRATE (owner 2026-12-24: the status word formerly READY FOR
+  INTEGRATION; its detail, the accepted candidate and the command that writes
+  its diff, is unchanged) applies when all required phases have finished, the
   exact current candidate is retained and importable (the line's
   integration-eligible accepted checkpoint), its matching verdict is accepted,
   no blocking hold remains, and no integration disposition has been recorded.
@@ -4704,8 +4718,8 @@ for an ordinary implementation and review delivery:
 - DONE applies once the owner records integration of the Run's accepted
   candidate through the shared API or CLI (`job record-integration J`).
   REV-9 defines the adapter proof for the selected target revision. An exact
-  retry returns the original receipt. The recorded disposition replaces READY
-  FOR INTEGRATION with DONE for an integration receipt or NOT INTEGRATED for
+  retry returns the original receipt. The recorded disposition replaces
+  INTEGRATE with DONE for an integration receipt or NOT INTEGRATED for
   a decline. REV-8 governs conflicting dispositions.
   The verdict and phase evidence stay readable.
 
@@ -5081,7 +5095,19 @@ installed commands only, and every refusal names its fix.
   no further operand; a Job parked earlier (`job create` without `--schedule` pins no commit) is
   scheduled from C with `job schedule J --source-commit C`; a MANUAL Run (`job create --schedule --mode manual`) names
   `--source-commit C` (admitted because the registered source now holds C); Jobs already bound keep
-  their own bases.
+  their own bases. *A serial lane (owner, Drift 2026-12-25, Job 0AK):* `job schedule J --source-base
+  ready` is the explicit alternative to `--source-commit` (exclusive with it, never a default). J is
+  nominated now (its Run selected, so it can no longer be revised) and waits on its prerequisites,
+  reserving nothing; only the source and the rest of the Run's creation wait, its creation request
+  pending. When the prerequisites are met (`work_dependencies.evaluate`), its first Run
+  takes the instance's declared base at that moment, checked as any nomination commit, and freezes it
+  in the request exactly once: a replay or a later `instance repository update` never moves it. Status
+  and rounds say `source <8 hex>, taken when prerequisites were met`. A base that cannot be taken (none
+  declared, or not a commit in the registered source) holds the request, never refuses it, naming the
+  `instance repository update` command that fixes it. What satisfies a prerequisite is unchanged
+  (integration receipt or `job mark-done`); `job finish J` that leaves dependents waiting names the step
+  that releases them: `job mark-done J --run R ...`, or for a Job with host Runs only each dependent's
+  `job prerequisite remove D --edge E ...`.
   `instance repository` lists C. No stop is needed: no ref a serving manager reads moves, and the
   base is read only when a Job is created. The same C again is the same answer with no new effect
   (`unchanged`). It prints the commit, both next steps and the `instance repository` line. Only the
@@ -5206,7 +5232,20 @@ messages. [MAIL.md](MAIL.md) is the reference. The format has one owner, `baton_
     of mail, naming the replacement with `job withdraw-replacement` while it is not admitted, until it supersedes the
     Run (09T). Exits are offered only while their command accepts them: `mail settle`, and `job
     replace-run` only where `run_replacement.acceptance` admits the Run now and no replacement is in progress.
-  - Display (M4), transition receipts and the worker outbox come later (092 plan, round 3, section 6).
+  - Display (M4, owner 2026-12-23). One count, `mail.counts`, over a Job's records: total every mail post in and
+    out, new the incoming ones no reply of ours answers. The status snapshot copies line 1 of each mail post only and
+    publishes `mail = {total, new, waiting}` on each Job with mail. The TUI Jobs list shows `MAIL total/new`, blank
+    without mail, blinking while new > 0; its header says `· N for us`; key `f` and `status --for-us` list only the
+    Jobs with new mail, whatever the label filter. `status` prints one `mail` line (for us, waiting, this mailbox's
+    waiting intake, bad and unconfirmed entries, Runs held by unhandled mail), also the `status --json` instance
+    member `mail`; the mailbox is read only live and only by its owning instance. A closed Job counts nothing new or
+    waiting (its continuation does), in every view (`mail.owes`). The shared status read composes the instance `mail`
+    member `{team, waiting_intake, bad, unconfirmed, for_us, jobs, waiting, held_unhandled}` once, before any filter,
+    and every surface reads it; unreadable mail is `{team?, unavailable}` with no count. The Messages tab tags each message with its id, its thread, its
+    turn and each attempt it
+    reached (delivered at launch, published during a turn, handled by a catch-up); `mail show --job J` prints the
+    conversation (`mail.threads`). MAIL.md, "Seeing the mail".
+  - Transition receipts and the worker outbox come later (092 plan, round 3, section 6).
 
 ## 16. Deployment and compatibility
 
@@ -5251,7 +5290,7 @@ words are never dropped. Everything beneath starts one row lower; page sizes and
 limits count the header through one shared height. The tabs come from the TUI's one list
 of views, so a later view gets its tab by being added there (owner 2026-12-20, Job 083).
 **A Job's Details (owner 2026-12-23, Job 09R).** Under the header, a Job's Details have two
-tabs, `[1 Phases]` and `[2 Messages N/M]`, opened by `1` and `2` (and `m` on the Jobs list
+tabs, `[1 Phases]` and `[2 Messages T/N]` (the Job's published MAIL total/new, owner 2026-12-24, Job 0AF), opened by `1` and `2` (and `m` on the Jobs list
 opens the selected Job on Messages); their keys lead the bottom key line. Phases is two panes
 stacked full width: a compact list, one row per attempt of each phase in the order they
 opened (number, phase, worker, started, took, status,
@@ -5271,9 +5310,9 @@ attempt's execution (its attributed provider invocation's start to that invocati
 without one, the attempt's terminal record; only an attempt without a terminal record is
 running), `delivered to 3` when that attempt's launch delivery carried it, else `between
 phases`; mail
-addresses the Job. `N` is the new mail (incoming mail no reply answers yet), counted by one
-shared function that the Jobs list's MAIL column reuses, and `M` every message; the label
-blinks while `N` is above zero. A focused pane takes vim's keys (`j`/`k`, `Ctrl-d`/`Ctrl-u`,
+addresses the Job. `T/N` is the Job's published mail member, the Jobs list's MAIL cell: `T`
+every mail message of the Job, in and out, and `N` the new mail (incoming mail no reply
+answers yet); the TUI counts none of its own (Job 0AF). The label blinks while `N` is above zero. A focused pane takes vim's keys (`j`/`k`, `Ctrl-d`/`Ctrl-u`,
 `Ctrl-f`/`Ctrl-b`, `gg`/`G`, `]`/`[` between sections; `/` searches, `n`/`N` go on from the
 last match, matches are highlighted and a search round an end says so); lists keep their own
 `n`, `g` and `G`. `?` is Help on every page, focused panes included, so there is no `?`

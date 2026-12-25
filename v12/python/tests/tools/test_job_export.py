@@ -1159,6 +1159,57 @@ class ExportAndLoad(test_connected_creation.ConnectedCreationCase):
         carried = next(job for job in again['jobs'] if job['job_id'] == self.first)
         self.assertEqual((carried['state'], carried['archived_at']), ('open', '2026-12-21T00:00:00.000Z'))
 
+    # -- 092 M6 (Job 0AA): conversation Jobs carry their mail ------------------------------------------------------
+
+    def test_092_a_parked_conversation_job_carries_its_mail_and_loads_with_template(self):
+        """A parked conversation Job (never had a Run) exports a null template and its `mail-<thread>` thread with
+        each post's record line; the load needs `--template` for it, and on the new instance the records are where
+        `mail receive` and `mail send` look for them, so a message already recorded is never recorded twice."""
+        from baton_v12 import mail
+        work = self.create('Export format', 'Subject: Export format', '--label', 'mail', '--label', 'later')
+        sent = mail_conversation(self, work, self.owner, ('parked-q1', 'in'), ('parked-q2', 'in'), ('parked-a1', 'out'))
+        name = mail.thread_name(sent[0]['thread_id'])
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            before = mail.records(authority.work_discussion(work))[name]
+        # The reply answers the second question only (`in_reply_to` names the message before it): one is for us.
+        self.assertEqual(mail.turn(before)['for_us'], [sent[0]['message_id']])
+        path, exported = self.export(self.selector, 'conversation.json', fill=False)
+        (job,) = [one for one in exported['jobs'] if one['job_id'] == work]
+        self.assertEqual((job['state'], job['template'], job['labels']), ('open', None, ['later', 'mail']))
+        self.assertEqual([one['name'] for one in job['threads']], [name])
+        self.assertEqual([mail.post_record(one['thread'], one['body']) for one in job['messages']], before)
+        # Each post whole: its record line, header and body, exactly as `mail receive` / `mail send` wrote it.
+        texts = [mail.post_text(one, direction) for one, direction in zip(sent, ('in', 'in', 'out'))]
+        self.assertEqual([one['body'] for one in job['messages']], texts)
+        fresh = self.fresh_instance()
+        _, err = self.load(fresh, path, expected=2)
+        self.assertIn(work, err.split(' names no template for open Job ', 1)[1].split(' (', 1)[0])
+        self.assertEqual(self.works(fresh), {})
+        self.load(fresh, path, None, '--template', self.NAMED)
+        self.assertEqual((self.works(fresh)[work]['status'], self.works(fresh)[work]['phase']), ('open', 'parked'))
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertEqual(authority.work_of_thread(name), [work])
+            self.assertEqual(mail.records(authority.work_discussion(work))[name], before)
+            self.assertEqual([one['body'] for one in authority.work_discussion(work, name)['posts']], texts)
+            for one, direction in zip(sent, ('in', 'in', 'out')):
+                self.assertEqual(mail.recorded(authority, one['thread_id'], one['message_id'], direction)[0], work)
+        _, again = self.export(fresh, 'again.json', fill=False)
+        self.assertEqual(next(one for one in again['jobs'] if one['job_id'] == work)['template'], self.NAMED)
+
+
+def mail_conversation(case, work, owner, *messages):
+    """One mail thread on WORK, each (seed, direction) recorded as `mail receive` (in) and `mail send` (out) record
+    it (`test_mail_running_job.Posting`); each message answers the one before it. The envelopes."""
+    from tests.tools import test_mail_running_job as running
+    held = []
+    with Authority.open(case.owned['authority_store']) as authority:
+        for seed, direction in messages:
+            document = running.message(seed, 'Body of ' + seed, direction=direction,
+                                       replies=[one['message_id'] for one in held[-1:]])
+            running.Posting.record_mail(case, authority, work, document, direction, owner=owner)
+            held.append(document)
+    return held
+
 
 class ManualRunTemplate(job_manager_fixtures.JobManagerCase):
     """084S review r2 #5: a MANUAL Run's template, with the request id (its Authority Run) distinct from the MANUAL
@@ -1284,3 +1335,45 @@ class LoadedJobsSchedule(test_connected_creation.ConnectedCreationCase):
             here = authority.authority_uuid
         self.assertEqual(str(refused.exception), "a Job's input manifest on its own Work Work reference names Work '"
                          + self.first + "', which does not carry the prefix of authority '" + here + "'")
+
+    fresh_instance = ExportAndLoad.fresh_instance
+    works = ExportAndLoad.works
+
+    def test_092_a_scheduled_conversation_job_carries_its_runs_template_and_its_mail(self):
+        """092 M6 (Job 0AA): a conversation Job that was scheduled exports its Run's template beside its mail, so the
+        load needs no `--template` for it, and its records arrive intact."""
+        from baton_v12 import mail
+        from baton_v12.job_manager import templates
+        first, second = self.loaded()
+        owner = project_catalog._authenticate(instance.read(self.selector), self.selector)
+        sent = mail_conversation(self, first, owner, ('scheduled-q1', 'in'), ('scheduled-a1', 'out'))
+        name = mail.thread_name(sent[0]['thread_id'])
+        argv = self.schedule_argv(self.display(first))
+        named = templates.short_name(templates.version_named(argv[argv.index('--template') + 1]))
+        self.assertEqual(self.schedule(first)['job_id'], self.job)
+        path, exported = self.export(self.selector, 'scheduled-conversation.json', fill=False)
+        by_id = {job['job_id']: job for job in exported['jobs']}
+        # The never-scheduled Job keeps the template its own load recorded; the scheduled one carries its Run's.
+        self.assertEqual((by_id[first]['template'], by_id[second]['template']), (named, ExportAndLoad.NAMED))
+        self.assertEqual([one['name'] for one in by_id[first]['threads']], [name])
+        texts = [mail.post_text(one, direction) for one, direction in zip(sent, ('in', 'out'))]
+        self.assertEqual([one['body'] for one in by_id[first]['messages']], texts)
+        # This fixture keeps its Run id as `self.job`, over the installer fixture's `job()` that an install calls.
+        self.__dict__.pop('job')
+        fresh = self.fresh_instance()
+        # Only the never-scheduled Jobs this instance captured (`capture_pair`) need --template; the conversation Job
+        # names its own.
+        _, err = self.load(fresh, path, expected=2)
+        unnamed = err.split(' names no template for open Job ', 1)[1].split(' (', 1)[0].split(', ')
+        self.assertEqual(sorted(unnamed), sorted(job['job_id'] for job in exported['jobs'] if job['template'] is None))
+        self.assertNotIn(first, unnamed)
+        out, _ = self.load(fresh, path, None, '--template', ExportAndLoad.NAMED)
+        self.assertIn(str(len(exported['jobs'])) + ' loaded, 0 unchanged', out)
+        self.assertEqual(self.works(fresh)[first]['phase'], 'parked')
+        _, again = self.export(fresh, 'again.json', fill=False)
+        carried = {job['job_id']: job['template'] for job in again['jobs']}
+        self.assertEqual((carried[first], carried[second]), (named, ExportAndLoad.NAMED))
+        with Authority.open_readonly(self.owned['authority_store']) as authority:
+            self.assertEqual(authority.work_of_thread(name), [first])
+            self.assertEqual([one['body'] for one in authority.work_discussion(first, name)['posts']], texts)
+            self.assertEqual(mail.recorded(authority, sent[0]['thread_id'], sent[0]['message_id'], 'in')[0], first)

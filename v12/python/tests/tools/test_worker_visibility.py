@@ -549,18 +549,22 @@ class TheRuntimeEntryInstantsAreRecordedTransitions(VisibilityCase):
         attempt_id, control, runtime, moved = self.moving()
         self.assertNotIn("running_since", runtime)       # the hot read is unchanged
         self.assertEqual(attempts.execution_entry_instants(control, attempt_id),
-                         {"execution_runtime_since": None, "running_since": None})
+                         {"execution_runtime_since": None, "running_since": None, "exited_since": None})
         moved("start-requested", "2026-11-26T11:00:00.000Z")
         running = moved("running", "2026-11-26T11:10:00.000Z")
         stopping = moved("stopping", "2026-11-26T11:20:00.000Z")
         stopped = moved("quiescent", "2026-11-26T11:30:00.000Z")
         self.assertEqual(running, {"execution_runtime_since": "2026-11-26T11:10:00.000Z",
-                                   "running_since": "2026-11-26T11:10:00.000Z"})
+                                   "running_since": "2026-11-26T11:10:00.000Z", "exited_since": None})
         # Stopping is still busy: the running stretch keeps its first instant.
         self.assertEqual(stopping, {"execution_runtime_since": "2026-11-26T11:20:00.000Z",
-                                    "running_since": "2026-11-26T11:10:00.000Z"})
+                                    "running_since": "2026-11-26T11:10:00.000Z", "exited_since": None})
         self.assertEqual(stopped, {"execution_runtime_since": "2026-11-26T11:30:00.000Z",
-                                   "running_since": None})
+                                   "running_since": None, "exited_since": "2026-11-26T11:30:00.000Z"})
+        # 0AN: the exit as first observed survives its runtime's destruction.
+        destroyed = moved("destroyed", "2026-11-26T11:35:00.000Z")
+        self.assertEqual(destroyed, {"execution_runtime_since": "2026-11-26T11:35:00.000Z",
+                                     "running_since": None, "exited_since": "2026-11-26T11:30:00.000Z"})
 
     def test_a_run_older_than_the_window_is_unknown_not_truncated(self):
         attempt_id, control, _runtime, moved = self.moving()

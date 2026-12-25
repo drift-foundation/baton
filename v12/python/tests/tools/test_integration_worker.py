@@ -1712,7 +1712,7 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
             def __call__(self, name, reference):
                 raise AssertionError("the unbound provider was read for a delivery")
 
-            def for_attempt(self, attempt_id):
+            def for_attempt(self, attempt_id, ceiling):
                 asked.append(attempt_id)
                 if waits[0]:
                     raise account_pause.Held("refused", "precondition", "this delivery waits on its account selection")
@@ -1736,6 +1736,30 @@ class TheWholeIntegrationRunsThroughThisPort(PortCase):
         self.assertEqual(self.admit(held)["outcome"], "running")
         held.prepare(self.stage(), None)  # the capability this execution holds is reused: nothing is minted twice
         self.assertEqual(asked, [ATTEMPT, ATTEMPT])
+
+    def test_a_14400_second_run_is_delivered_for_its_ceiling_by_the_integration_worker(self):
+        """Job 0A9 (owner rule, round 4), the integration path: the credential is delivered for the stage's Run's own
+        ceiling, read through its Job owner (`submission.boundary_seconds`), so a 14400-second Run is never delivered
+        a token that cannot outlive 14400 seconds (the broker adds its margin)."""
+        from tests.job_manager import fixtures
+        from tools import user_credentials
+        seen, case = [], self
+        document = fixtures.submission(submission_id="submission-long", jobs=[fixtures.job("job-long")])
+        document["schema"] = "baton.v12.job-submission/2"
+        document["jobs"][0]["execution_limits"] = {"provider_turn_seconds": 14400}
+        fixtures.admitted_submit(self.world.jobs, document)
+
+        class Reader(user_credentials.UserCredentialSources):
+            def __init__(self):
+                pass
+
+            def resolve(self, provider, reference, *, ceiling, **given):
+                seen.append(user_credentials.delivery_validity_seconds(ceiling))
+                return case.credential_provider(provider, reference)
+
+        self.port(credential_provider=Reader()).prepare(self.stage(job_id="job-long"), None)
+        self.assertEqual(len(seen), len(self.credential_resolution))
+        self.assertEqual(set(seen), {14400})
 
     def test_a_failed_preparation_leaves_the_successor_boundary_intact(self):
         """The other half of acceptance matrix item 6: a pre-mutation refusal

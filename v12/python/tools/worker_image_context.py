@@ -46,6 +46,12 @@ def copy_sources(text):
     Shell and JSON forms, continuations and ordinary COPY flags are supported.
     Stage/external COPY is refused: it cannot be resolved against this context.
     """
+    for sources, _ in copy_instructions(text):
+        yield from sources
+
+
+def copy_instructions(text):
+    """`copy_sources`' one parser: (sources, destination) of each logical COPY instruction."""
     held = ''
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith('#'):
@@ -71,9 +77,32 @@ def copy_sources(text):
         for word in words[:-1]:
             if '$' in word or any(c in word for c in '*?['):
                 raise ContextRefusal('dynamic COPY source: ' + word)
-            yield relative(word.rstrip('/'))
+        yield [relative(word.rstrip('/')) for word in words[:-1]], words[-1]
     if held:
         raise ContextRefusal('unfinished Dockerfile continuation')
+
+
+def installed_layout(names, text, root, patterns=''):
+    """0AD: {path under `root`: context path} of every file a recipe (`text`) COPYs under `root` from a context whose
+    files are `names` (context paths; a directory source is each file under it that `patterns`, Docker ignore
+    rules, keeps, caches never)."""
+    names = sorted(names)
+    layout = {}
+    for sources, destination in copy_instructions(text):
+        if destination != root and not destination.startswith(root + '/'):
+            continue
+        place = destination[len(root):].strip('/')
+        for source in sources:
+            below = [n for n in names if n.startswith(source + '/') and included(n, patterns)
+                     and '__pycache__' not in PurePosixPath(n).parts and not n.endswith(('.pyc', '.pyo'))]
+            if below:
+                for name in below:
+                    layout['/'.join(filter(None, (place, name[len(source) + 1:])))] = name
+            elif destination.endswith('/') or len(sources) > 1:
+                layout['/'.join(filter(None, (place, PurePosixPath(source).name)))] = source
+            else:
+                layout[place] = source
+    return layout
 
 
 def included(name, patterns):

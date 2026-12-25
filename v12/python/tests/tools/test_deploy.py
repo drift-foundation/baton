@@ -46,7 +46,8 @@ class DeployFixture(release_fixture.Fixture):
         """061 rule B: an instance is named by its project and by nothing else. A fixture's instance.json stands
         for the project it was installed as, <instances root>/<project>/instance/instance.json."""
         chosen = place if type(place) is str else Path(place).parent.parent.name
-        return release.deploy(chosen, target, base=self.base, stream=self.stream, run=self.run, environ=self.environ)
+        return release.deploy(chosen, target, base=self.base, stream=self.stream, run=self.run, environ=self.environ,
+                              read_image=self.run.read_image)
 
     def just(self, *words):
         """061 (review r2, R3): a printed source recipe names this checkout's v12 justfile by absolute path.
@@ -1996,6 +1997,7 @@ class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
                                                           "image_digest": self.PIN[provider], "cli_build": build}}}})
         # A worker without a provider contract is not part of the plan.
         rows.append({"worker_id": "verifier", "role": "verification", "deployment": {"network": "baton-net"}})
+        self.run.image_providers[self.PIN["codex"]] = "codex"
         Path(instance.read(place)["deployment"]).write_text(json.dumps({"workers": rows}))
         return rows
 
@@ -2069,7 +2071,77 @@ class AnAdapterChangeDeploysTheReleaseImages(DeployFixture):
                                         "identity"])
         self.assertNotIn("--worker-images", [c for c in self.run.calls if "upgrade-runtime" in c][0])
         self.assertEqual(self.run.plans, [])
-        self.assertIn("adapters unchanged for every worker", self.stream.getvalue())
+        self.assertIn("adapters unchanged for every worker under " + VERSION + "; every worker image carries its "
+                      "worker code", self.stream.getvalue())
+        # 0AD: what each image carries was read and compared, by deploy before the stop and by upgrade-runtime.
+        self.assertEqual(self.run.images_read, [self.PIN["codex"], self.PIN["claude"]] * 2)
+
+    def test_0AD_a_stale_worker_image_deploys_the_release_images_with_every_adapter_unchanged(self):
+        """0AD (field defect 2026-12-24): a release changed worker code its images COPY with every adapter
+        unchanged, and deploy printed "adapters unchanged" and kept the previous release's images. A worker image whose Baton
+        files are not the target's worker-context now moves every provider worker to the release's images, as a
+        changed adapter does: built, qualified and passed to upgrade-runtime before anything stops."""
+        place = self.instance()
+        rows = self.workers(place, changed=None)
+        self.run.stale_images.add(self.PIN["claude"])
+        self.run.calls.clear()
+        self.assertEqual(self.deploy(place, VERSION), 0)
+        self.assertEqual(self.kinds(), ["status", "identity", "probe", "probe", "install-images", "docker", "docker",
+                                        "stop", "upgrade-runtime", "start", "identity"])
+        said = self.stream.getvalue()
+        self.assertIn("stale worker images under " + VERSION + ": claude-worker (image " + self.PIN["claude"]
+                      + ": claude_agent.py differs from worker/claude_agent.py)", said)
+        self.assertIn("building " + VERSION + "'s worker images for claude-worker; every provider worker (codex-worker, "
+                      "claude-worker) moves to them, a worker on a team image too", said)
+        self.assertNotIn("adapters change", said)
+        (plan,) = self.run.plans
+        self.assertEqual(plan["workers"], [
+            {"worker": row["worker_id"], "from_image": self.PIN[p], "image": self.BUILT[p],
+             "cli_build": row["deployment"]["provider_contract"]["selection"]["cli_build"]}
+            for row, p in zip(rows, ("codex", "claude"))])
+        self.assertIn("upgraded   all selected worker policies and images", said)
+
+    def test_0AD_an_upgrade_runtime_without_replacement_images_refuses_a_stale_image(self):
+        # By hand, `instance upgrade-runtime` with no --worker-images over a stale image: refused before any
+        # change, naming the steps that replace it in that upgrade (this fixture runs the real upgrade).
+        place = self.instance()
+        self.workers(place, changed=None)
+        distro = self.staged / "distro"
+        self.run.stale_images.add(self.PIN["claude"])
+        done = self.run([str(distro / release.COMMAND), "instance", "upgrade-runtime", "--instance", str(place),
+                         "--distro", str(distro)])
+        self.assertEqual(done.returncode, 1, done.stdout)
+        said = done.stderr
+        self.assertIn("stale worker images: claude-worker (image " + self.PIN["claude"] + ": claude_agent.py differs "
+                      "from worker/claude_agent.py)", said)
+        self.assertIn("nothing was changed", said)
+        # Review r1: the steps travel as exits, each command whole on its own line (never cut with the prose).
+        lines = said.splitlines()
+        self.assertIn(": " + str(distro / release.COMMAND) + " pool install-images --request-id '<new-uuid>' --state "
+                      "'<new state directory>' --context '<release>/worker-context'", lines[2])
+        self.assertTrue(lines[3].startswith("Team image: a team image (a toolchain layer on a release image) is "
+                                            "rebuilt on that reference"), lines[3])
+        self.assertTrue(lines[4].startswith("Plan: write <plan.json>"), lines[4])
+        self.assertIn('"cli_build": "<its CLI build>", "from_image": "' + self.PIN["claude"]
+                      + '", "image": "<new image ID>"', lines[5])
+        self.assertIn('"from_image": "' + self.PIN["codex"] + '", "image": "' + self.PIN["codex"] + '"', lines[5])
+        self.assertIn("first replace <new-uuid> and <new state directory> and <release>/worker-context:", lines[2])
+        self.assertTrue(lines[7].endswith(": " + str(distro / release.COMMAND) + " instance upgrade-runtime --instance "
+                                          + str(place) + " --distro " + str(distro) + " --worker-images '<plan.json>'"),
+                        lines[7])
+        self.assertEqual(instance.read(place)["runtime"]["digest"], instance.manifest(place.parent / "distro")["digest"])
+        self.assertFalse((place.parent / "runtime-upgrade.json").exists())
+
+    def test_0AD_a_worker_image_that_cannot_be_read_is_refused_before_stopping(self):
+        place = self.instance()
+        self.workers(place, changed=None)
+        self.run.unreadable_images.add(self.PIN["claude"])
+        said = self.refused(place, VERSION)
+        self.assertIn("a worker image cannot be read to compare its worker code with " + VERSION, said)
+        self.assertIn("No such image: " + self.PIN["claude"], said)
+        self.assertIn("nothing was stopped", said)
+        self.assertIn("pool upgrade-image", said)
+        self.assertIn(self.just("deploy", "<project>", "<version|staged-id>"), said)
 
     def test_a_failed_image_build_is_refused_before_stopping_naming_the_commands(self):
         place = self.instance()

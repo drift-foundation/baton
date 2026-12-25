@@ -2409,7 +2409,7 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
     """W385263, M386429: with every service stopped, status, monitor and TUI all
     read the shared durable reader for an instance, so the owner's integration
     receipt reads DONE everywhere -- when no snapshot file exists, and when a
-    retained pre-receipt export still says READY FOR INTEGRATION. Explicit file
+    retained pre-receipt export still says INTEGRATE. Explicit file
     replay (`--snapshot`, or a `--root` with no instance configuration) and the
     MANUAL to-do filter are preserved.
 
@@ -2505,11 +2505,11 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
                 code, text = self.run_stack(*argv)
                 self.assertEqual(code, 0, text)
                 self.assertIn("Job Unnamed (" + self.JOB + ") | Binding unavailable | Unknown: DONE", text) if argv[0] == "status" else self.assertIn("DONE", text)
-                self.assertNotIn("READY FOR INTEGRATION", text)
+                self.assertNotRegex(text, r"\bINTEGRATE\b")
                 self.assertNotIn("refused", text)
         frame = self.tui_frame()
         self.assertIn("DONE", frame)
-        self.assertNotIn("READY FOR INTEGRATION", frame)
+        self.assertNotRegex(frame, r"\bINTEGRATE\b")
 
     def test_DONE_everywhere_while_a_retained_export_still_says_READY(self):
         self.retain_ready_export()
@@ -2518,10 +2518,10 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
                 code, text = self.run_stack(*argv)
                 self.assertEqual(code, 0, text)
                 self.assertIn("DONE", text)
-                self.assertNotIn("READY FOR INTEGRATION", text)
+                self.assertNotRegex(text, r"\bINTEGRATE\b")
         frame = self.tui_frame()
         self.assertIn("DONE", frame)
-        self.assertNotIn("READY FOR INTEGRATION", frame)
+        self.assertNotRegex(frame, r"\bINTEGRATE\b")
 
     def test_EXPLICIT_replay_still_shows_the_file_it_names(self):
         self.retain_ready_export()
@@ -2529,13 +2529,13 @@ class AnInstanceIsWatchedThroughTheSharedDurableReader(unittest.TestCase):
             with self.subTest(argv=argv):
                 code, text = self.run_stack(*argv)
                 self.assertEqual(code, 0, text)
-                self.assertIn("READY FOR INTEGRATION", text)
+                self.assertRegex(text, r"\bINTEGRATE\b")
                 self.assertNotIn("DONE", text)
         for environ in ({}, dict(self.ENVIRON)):
             with self.subTest(root_monitor_environment=bool(environ)):
                 out = io.StringIO()
                 self.assertEqual(stack.main(["--root", str(self.root), "monitor", "--ticks", "1"], stream=out, environ=environ), 0)
-                self.assertIn("READY FOR INTEGRATION", out.getvalue(), "a --root monitor replays its file as before")
+                self.assertRegex(out.getvalue(), r"\bINTEGRATE\b", "a --root monitor replays its file as before")
 
     def test_the_TODO_filter_still_reaches_the_durable_monitor(self):
         from tools import job_viewer
@@ -2639,7 +2639,7 @@ class AnInstanceViewReadsThePublishersFile(unittest.TestCase):
         frame = self.tui_frame()
         self.assertEqual(self.reads, [], "no in-process read while a publisher runs")
         for said in (text, frame):
-            self.assertIn("READY FOR INTEGRATION", said)
+            self.assertRegex(said, r"\bINTEGRATE\b")
             self.assertNotIn("in-process read", said)
             self.assertNotIn("STALE", said)
         # 046: the archive beside it is merged back in file mode.
@@ -2654,7 +2654,7 @@ class AnInstanceViewReadsThePublishersFile(unittest.TestCase):
         self.assertEqual(self.reads, [])
         for said in (text, frame):
             self.assertIn("STALE", said)
-            self.assertIn("READY FOR INTEGRATION", said)
+            self.assertRegex(said, r"\bINTEGRATE\b")
             self.assertNotIn("in-process read", said)
 
     def test_with_a_publisher_and_no_file_yet_nothing_is_read_in_process(self):
@@ -3424,6 +3424,55 @@ class NoReleaseIsHandedAJustLine(unittest.TestCase):
             head, rest = stack.selection(argv)   # as the installed dispatcher hands it on (`stack_command._stack`)
             self.assertEqual(stack.main(head + rest, stream=io.StringIO(), environ={}), 0)
         self.assertEqual(started.call_args.kwargs["selector"], str(typed / "instance.json"))
+
+
+class ThePublishedDocumentCarriesTheWorkers(unittest.TestCase):
+    """Job 0AL (PushCoin: the TUI Workers tab said "This snapshot publishes no worker state (no admission
+    control)"): the publisher's warm read (`job_manager status --serve-reads` with the argv `_status_command` builds
+    from the instance's own settings, `test_mail_intake.publisher_reads`) names the deployment, so the read knows its
+    instance and publishes `admission_control` with every configured worker; the TUI over that published file lists
+    them on its Workers page (`job_tui._worker_lines`). A real installed instance (`ConnectedCreationCase`, held as
+    `test_worker_lock` holds it: `test_bootstrap` imports this module); no Docker, no provider."""
+
+    def served(self, fixture):
+        """THE MANAGER'S POOL ACTIVATION, standing in (as `installed` stands in for its first control-store open): the
+        serving manager's own steps (`stage_execution._resolved`, `_pool_generation`, `scheduler.activate_pool`)
+        record the configured workers in the Job store, where the admission report reads them. The serving manager
+        activates only once a Job is bound or a research worker is configured (`stage_execution`, `idle`); this
+        stands in for that serving instance, not for a fresh idle one, whose pool is not yet recorded."""
+        from baton_v12.authority import Authority
+        from baton_v12.job_manager import JobStore, admission_drain, scheduler
+        from baton_v12.worker_manager import ControlStore
+        from tools import stage_execution
+        given, owned = fixture.configuration(), fixture.owned
+        with Authority.open(owned["authority_store"], expected_authority_uuid=owned["authority_uuid"]) as authority:
+            resolved = stage_execution._resolved(authority, given)
+        with JobStore.open(owned["job_store"], authority_uuid=owned["authority_uuid"], incarnation="manager-1",
+                           clock=lambda: "2026-09-02T00:00:01.000Z") as jobs, \
+                ControlStore.open(owned["control_store"], incarnation="manager-1", clock=lambda: "2026-09-02T00:00:01.000Z") as control:
+            scheduler.activate_pool(jobs, stage_execution._pool_generation(jobs, given, resolved), resolved, admission_drain.observer(control))
+
+    def test_the_publishers_read_publishes_every_configured_worker_and_the_tui_lists_them(self):
+        from tests.tools import test_connected_creation, test_mail_intake
+        from tools import instance, job_observation, job_tui
+        fixture = test_connected_creation.ConnectedCreationCase("setUp")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.installed(jobs=[])
+        self.served(fixture)
+        selector = instance.layout(fixture.state)["instance"]
+        settings = instance.settings(instance.read(selector))
+        place = os.path.join(instance.layout(fixture.state)["state"], "published-0AL.json")
+        published, session = test_mail_intake.published_session(self, settings, place)
+        held = published.get("admission_control")
+        self.assertIsInstance(held, dict, sorted(published))
+        self.assertNotIn("unavailable", held)
+        configured = sorted(one["worker_id"] for one in fixture.configuration()["workers"])
+        self.assertTrue(configured)
+        self.assertEqual(sorted(row["worker_id"] for row in job_observation.worker_rows(published)), configured)
+        lines = job_tui._worker_lines(session.snapshot.document, 120)
+        self.assertNotIn("no worker state", " ".join(lines))
+        self.assertEqual(sorted(one for one in configured if any(line.startswith(one + " ") for line in lines)), configured, lines)
 
 
 def job_observation_stale():

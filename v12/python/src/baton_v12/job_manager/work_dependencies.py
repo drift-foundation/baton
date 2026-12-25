@@ -211,7 +211,12 @@ def remove(store, authority, owner, *, edge_id, operation_id):
     job_id = binding['job_id']
     if edge['removal'] and not any(one['request_id'] == operation_id for one in pending(store, job_id)):
         return authority.remove_prerequisite(owner, edge_id=edge_id, operation_id=operation_id)
-    if creation.project_binding_of(store, job_id) != binding or selected['activation'] is None:
+    # 0AK (review r2 1): a `--source-base ready` nomination waits UNACTIVATED for its prerequisites; with no admission
+    # and no allocation yet it is fenced like an activated one (below), never told to resume first.
+    from . import creation_requests
+    scheduled = creation_requests.scheduled_for(store, edge['work_id'])
+    waiting = scheduled is not None and scheduled['job_id'] == job_id
+    if creation.project_binding_of(store, job_id) != binding or (selected['activation'] is None and not waiting):
         raise ContractRefusal('refused', 'precondition', 'resume the retained nomination before removing its prerequisite')
     value = dict(job_id=job_id, edge_id=edge_id, request_id=operation_id, selection=binding, owner=dict(actor, sources=[]))
     def reserve(connection):

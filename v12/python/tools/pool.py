@@ -1851,6 +1851,16 @@ def command_line():
     capping.add_argument("size", nargs="?", default=None, type=int, metavar="SIZE",
                          help="the new cap in bytes, e.g. 209715200 (200 MiB); omit it to print the current one")
     capping.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
+    # 0A9: the instance's default provider-turn ceiling (`pool_apply.PROVIDER_TURN`).
+    turning = verbs.add_parser(
+        "set-provider-turn",
+        help="print the instance's default provider-turn ceiling, or set it to SECONDS: every Run created afterwards "
+             "without --provider-turn-seconds (or a control profile) takes it and records it; Runs created earlier "
+             "keep theirs; each delivered credential must outlive it; safe while the stack is serving",
+        usage="%(prog)s --instance I [SECONDS]")
+    turning.add_argument("seconds", nargs="?", default=None, type=int, metavar="SECONDS",
+                         help="the new default in seconds, e.g. 14400; omit it to print the current one")
+    turning.add_argument("--instance", required=True, metavar="I", help="the instance's instance.json")
     # 084 (O6, O11): the instance's tier map (`pool_apply.tier_map_of`), one entry per command.
     tiering = verbs.add_parser(
         "set-tier",
@@ -2057,6 +2067,11 @@ def main(argv=None, *, stream=None, runner=None):
             if taken.size is None:
                 return pool_apply.show_candidate_cap(taken.instance, stream=stream)
             return pool_apply.set_candidate_cap(taken.instance, taken.size, stream=stream)
+        if taken.verb == "set-provider-turn":
+            from tools import pool_apply
+            if taken.seconds is None:
+                return pool_apply.show_provider_turn(taken.instance, stream=stream)
+            return pool_apply.set_provider_turn(taken.instance, taken.seconds, stream=stream)
         if taken.verb == "set-tier":
             from tools import pool_apply
             if (taken.provider, taken.tier, taken.pair, taken.reported_identity, taken.remove) == (None,) * 4 + (False,):

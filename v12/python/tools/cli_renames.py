@@ -145,7 +145,7 @@ _JOB_WORK = (
     (("disposition", "deny"), ("job", "reject"), "Reject the exact reviewed candidate.", "tools.disposition_command:main",
      _words("deny"), "work"),
     (("disposition", "integrated"), ("job", "integrated"), "Low-level: record the human integration of approved bytes; "
-     "use `job record-integration`, then `job finish`.",
+     "use `job record-integration`, which closes and archives the Job.",
      "tools.disposition_command:main", _words("integrated"), "work"),
     (("disposition", "satisfied-elsewhere"), ("job", "satisfied-elsewhere"),
      "Close a Job already delivered elsewhere, with owner-attested evidence.", "tools.disposition_command:main",
@@ -173,7 +173,7 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
     Rename(("manager", "start-work"), ("job", "schedule"), "Schedule a captured Job's first Run; exact replay keeps that Run.",
            "tools.start_work:main", (), "work", "--work"),
     Rename(("manager", "mark-done"), ("job", "mark-done"), "Low-level: record the Job's current Run as successfully DONE "
-           "(manual recovery); an integrated candidate uses `job record-integration`, then `job finish`.",
+           "(manual recovery); an integrated candidate uses `job record-integration`, which closes and archives the Job.",
            "tools.prerequisite_command:main", _words("mark-done"), "run", "--job"),
     Rename(("manager", "cancel-job"), ("job", "cancel"), "Cancel the Job's current Run.",
            "tools.job_cancellation:main", _words("cancel-job"), "run", "--job"),
@@ -183,7 +183,7 @@ _JOB = tuple(Rename(old, new, purpose, handler, extra, slot, "--work" if slot el
            "Pin the current Run under owner control and fence automatic admission.",
            "tools.manual_takeover:main", (), "run", "--job"),
     Rename(("manager", "record-integration"), ("job", "record-integration"),
-           "Record that the current Run's accepted candidate was integrated.",
+           "Record that the current Run's accepted candidate was integrated, then close and archive the Job.",
            "tools.job_integration_command:main", _words("record-integration"), "run", "--job"),
     Rename(("manager", "decline-integration"), ("job", "decline-integration"),
            "Record that the current Run's accepted candidate will not be integrated.",

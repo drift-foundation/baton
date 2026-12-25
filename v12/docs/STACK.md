@@ -229,7 +229,7 @@ DONE, superseded, closed, or -- once nothing executes -- cancelled or failed.
 Otherwise each of these commands refuses, does nothing, and prints per Run
 `job cancel <J> --run <R> --reason <text>` for a live Run (a worker executes it
 or execution is still owed) and `job complete-run <J> --run <R> --message
-<text>` for any other (READY FOR INTEGRATION, a Run you hold after `job
+<text>` for any other (INTEGRATE, a Run you hold after `job
 take-manual-control`, or one held after an identical resubmission; `job
 record-integration` names it too when the kept candidate is gone). No command
 closes such a Run for you. The one exception is a MANUAL host Run: closing or
@@ -239,7 +239,7 @@ to you, on an open or closed Job; it needs no commit proof or kept candidate. A
 FAILED Run may be completed the same way when its work was done elsewhere.
 Status, `job status`, the TUI and the viewer show COMPLETED with the message,
 and `job decisions` shows closure due for every terminal Run (a cancelled one
-too, whatever verdict it had), never READY FOR INTEGRATION. A live Run refuses
+too, whatever verdict it had), never INTEGRATE. A live Run refuses
 naming `job cancel`; the same `--request-id` replays the original receipt, even
 after you opened another Run, and a rerun with the same message answers
 `already completed`. A Job that was closed -- or closed and archived -- before
@@ -262,7 +262,7 @@ baton-v12-stack job finish <J>
 baton-v12-stack job finish <J> --message "Not needed: superseded by <other Job>"
 ```
 
-A Job READY FOR INTEGRATION has an accepted candidate; status, the TUI and
+A Job at INTEGRATE has an accepted candidate; status, the TUI and
 `job status <J>` (its `runs` member) name the command that hands over its bytes.
 `job candidate <J> --diff <file>` is read-only: it finds the candidate from the
 Job's records (the accepted review verdict and the line repository its
@@ -316,8 +316,8 @@ baton-v12-stack job finish <J> --repository <path-to-the-repository-holding-main
 instance to the command's own installed instance, the participant to the
 installed owner binding, the request id to a new one (printed on stderr) and
 the rationale. Reruns answer `already ...` and exit 0. `job decisions J`
-names the owner act due on one Job and agrees with its status: a Run READY FOR
-INTEGRATION is `integration-due`. `job create` takes its control and Authority stores from its
+names the owner act due on one Job and agrees with its status: a Run at
+INTEGRATE is `integration-due`. `job create` takes its control and Authority stores from its
 instance (the command's own by default); `--control` and `--authority` are
 optional, and a value naming another store refuses.
 
@@ -1876,7 +1876,9 @@ CLI version, and the replacement image's matching v12 source directory.
 
 The command compares the installed adapter and entrypoint with the selected
 source, then runs the provider's version command in the replacement image with
-networking disabled. It records the measurement under the instance and updates
+networking disabled. `pool check` compares each configured image's Baton files
+with the worker code the installed runtime was released with and names a
+worker whose image differs (`stale worker image`) with this command filled in. It records the measurement under the instance and updates
 both the installation inputs and the active configuration. The next service
 start activates the new pool generation. Prior attempts keep their evidence.
 If publication is interrupted, retry the same command. An unresolved intent
@@ -1955,6 +1957,24 @@ that is set but not exported reaches neither step, and both use the default.
    starts the stack, and checks `identity` against the release manifest. A rerun
    finishes an interrupted upgrade. [Releasing](RELEASING.md#recipes-job-04a)
    has the worker-image and channel rules.
+3. **Worker images are replaced when the worker code changed** (Job 0AD).
+   Before the stop, deploy reads each worker image's files under `/opt/baton`
+   (a team image too, by its files, never its name) and compares them with the
+   release's `worker-context/`. When any differs, or any adapter changes, it
+   builds the release's worker images (`pool install-images`) and passes
+   `instance upgrade-runtime --worker-images` the plan moving every provider
+   worker to them; it prints `stale worker images under <version>: ...`. An
+   `instance upgrade-runtime` run by hand without `--worker-images` over a
+   stale image is refused before anything changes, naming the steps:
+   `<distro>/baton-v12-stack pool install-images --request-id <new-uuid>
+   --state <new state directory> --context <release>/worker-context`, a team
+   image rebuilt on the new `reference`, then the `<plan.json>` and
+   `<distro>/baton-v12-stack instance upgrade-runtime --instance <instance.json>
+   --distro <distro> --worker-images <plan.json>`. A deploy moves a worker on a
+   team image to the release's image; rebuild the team image on it and switch
+   back with `pool upgrade-image`. `pool check` names every worker whose image
+   still carries other worker code than the installed runtime's
+   (`stale worker image`) with its exact `pool upgrade-image`.
 
 The layout is `baton-instances/<project>/{instance/, snapshots/<date>-pre-<version>/}`.
 Version, commit, runtime manifest and file checksums live in each snapshot's
@@ -2338,7 +2358,7 @@ To read what the held Run produced before choosing, `job candidate J --draft
 frozen checkpoint) to the new file `F`, read-only: nothing is recorded, the
 output is labelled `DRAFT -- NOT ACCEPTED, NOT IMPORTABLE`, and
 `job record-integration` still refuses it. Only an accepted candidate
-(READY FOR INTEGRATION, `job candidate J --diff F`) is importable.
+(INTEGRATE, `job candidate J --diff F`) is importable.
 
 An owner Start spends no automatic round, so if its candidate is rejected
 again the Run holds again: each continue admits exactly one round. A verdict

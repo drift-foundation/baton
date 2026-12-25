@@ -674,6 +674,35 @@ class TheHostPreparationIsAccountedForBeforeAnyTaskStart(SingleWorkerCase):
         self.assertNotEqual(recorded["inputs"], recorded["workspace"])
         operations.close()
 
+    def test_a_14400_second_run_is_delivered_for_its_ceiling_by_the_bootstrap_provider(self):
+        """Job 0A9 (owner rule, round 4), the direct-provider bootstrap factory (`operations_from`): the credential is
+        delivered for the Run's own ceiling, read through its Job owner, so a 14400-second Run is never delivered a
+        token that cannot outlive 14400 seconds (the broker adds its margin)."""
+        from tools import user_credentials
+        seen, case = [], self
+
+        class Reader(user_credentials.UserCredentialSources):
+            def __init__(self):
+                pass
+
+            def resolve(self, provider, reference, *, ceiling, **given):
+                seen.append(user_credentials.delivery_validity_seconds(ceiling))
+                return case.secret
+
+        longer = copy.deepcopy(self.submission)
+        longer["schema"] = "baton.v12.job-submission/2"
+        longer["jobs"][0]["execution_limits"] = {"provider_turn_seconds": 14400}
+        engine = Engine()
+        job, control = self.stores("turn-ceiling")
+        submit(job, longer)
+        operations = single_worker.operations_from(self.config, job, control, engine_run=engine,
+                                                   credential_provider=Reader(), clock=lambda: fixtures.NOW)
+        self.commanded(job, operations)
+        self.assertEqual(len(engine.starts), 1)
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {14400})
+        operations.close()
+
     def test_no_task_starts_while_a_host_writer_could_still_finish(self):
         """H6: an admitted allocation with no completion means somebody may still
         be writing, and a deadline says nothing about that.
@@ -8884,7 +8913,7 @@ class EveryDeliveryIsProvenAtTheLaunchPath(unittest.TestCase):
         def provider(provider, reference):
             return "unbound"
 
-        def for_attempt(attempt_id, holder=None):
+        def for_attempt(attempt_id, holder=None, ceiling=None):
             asked.append(attempt_id)
             provider.holders.append(holder)
             if isinstance(answer, Exception):
@@ -8930,7 +8959,7 @@ class EveryDeliveryIsProvenAtTheLaunchPath(unittest.TestCase):
     def test_a_provider_without_the_proof_is_used_as_it_is_and_a_path_that_starts_nothing_materializes_nothing(self):
         plain = lambda provider, reference: "plain"
         held = self.worker(plain)
-        self.assertIs(held._proved_provider(self.ATTEMPT), plain)
+        self.assertIs(held._proved_provider(self.ATTEMPT, None), plain)
         held._credential(self.ATTEMPT, {"execution_runtime": "not-started"}, {}, starting=True)
         provider, asked = self.proven(lambda provider, reference: "bound")
         other = self.worker(provider)

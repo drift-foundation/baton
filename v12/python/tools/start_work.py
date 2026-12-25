@@ -6,7 +6,36 @@ from baton_v12.contracts import ContractRefusal
 from tools import instance
 
 
-def _refuse_a_job_with_runs(runs, display, selector, rest, *, work, captured):
+def waiting(selector, work_id):
+    """0AK: the pending `job schedule J --source-base ready` request of Work WORK_ID on the instance of SELECTOR (a
+    path or its read document) -- its first Run nominated, not created yet, the hold saying why -- or None."""
+    from baton_v12.job_manager import creation_requests
+    document = instance.read(selector) if isinstance(selector, str) else selector
+    with instance.read_stores(document, incarnation="job-schedule-waiting") as (_authority, jobs):
+        return None if jobs is None else creation_requests.scheduled_for(jobs, work_id)
+
+
+def status_exit(job, selector_path):
+    """0AK: the `job status J` exit that reads a waiting schedule (`creation_requests` hold: reason and fix) -- the
+    command table's `view` step (`job_archive.STEPS`), as `job_words.word_exit` makes every such exit."""
+    from baton_v12 import command_line
+    from baton_v12.job_manager import job_archive, job_words
+    return job_words.word_exit("Status", command_line.filled(job_archive.STEPS["view"], job=job, instance=str(selector_path)),
+                               "says why its first Run waits and what releases it")
+
+
+def waiting_refusal(job, held, selector_path, tail):
+    """0AK (review r1): THE refusal of an act on a Job whose `--source-base ready` first Run waits to take its base:
+    what waits and why, then TAIL; its exits read the status and repeat the hold's own fixes."""
+    from baton_v12 import exits
+    hold = held.get("hold") or {}
+    return exits.refusal("refused", "precondition", "Job " + job + " is scheduled with --source-base ready: its first Run "
+                         + held["job_id"] + " is nominated and waits to take its base"
+                         + (" (" + hold["message"] + ")" if hold.get("message") else "") + "; " + tail,
+                         [status_exit(job, selector_path), *(hold.get("exits") or [])])
+
+
+def _refuse_a_job_with_runs(runs, display, selector, rest, *, work, captured, scheduled=None):
     """085 (owner 2026-12-20, D46): `job schedule` starts only a Job with no Run -- never one `job create --schedule`
     made, which has no capture. A request for a Job that already has a Run (its Run cancelled or failed: closure due)
     is refused with the supported paths as exits on this instance: rerun the CURRENT Run's text, or create a Job that
@@ -28,6 +57,9 @@ def _refuse_a_job_with_runs(runs, display, selector, rest, *, work, captured):
             request = creation_ports.retained_request(request_file).get("request") or {}
             if (request.get("capture") or {}).get("work_id") == work and request.get("task", {}).get("job_id") in known:
                 return
+    if captured and scheduled is not None and scheduled["job_id"] == runs["selected_job_id"]:
+        # 0AK: SCHEDULED, the selected Run waiting to take its base (`waiting`), is said as such.
+        raise waiting_refusal(display, scheduled, selector, "nothing was scheduled")
     raise _successor(runs, display, selector)
 
 
@@ -59,7 +91,8 @@ def main(argv, *, clock=None, stream=None):
         capture = authority.work_capture(work)
         runs = authority.job_runs(work)
         display = authority.work_display_id(work) or work
-    _refuse_a_job_with_runs(runs, display, args.instance, rest, work=work, captured=capture is not None)
+    scheduled = waiting(selector, work) if capture is not None and runs["selected_job_id"] is not None else None
+    _refuse_a_job_with_runs(runs, display, args.instance, rest, work=work, captured=capture is not None, scheduled=scheduled)
     if capture is None:
         raise ContractRefusal("refused", "precondition", "`job schedule` requires a captured, project-bound, parked Job")
     # The ordinary parser owns all executable operands. The objective is the

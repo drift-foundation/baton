@@ -1802,6 +1802,64 @@ case's root. It covers:
 
 No engine, provider or Docker. Changed registry: `tests/fixtures/command-entry-points.json` (`mail receive`).
 
+## Cross-team mail: two instances (Job 092 slice M6, first part; Job 0AA)
+
+**`tests.tools.test_mail_two_instances`** is in `tools-pure`, registered PARALLEL in `tools/parallel_test.py` beside
+`test_mail_running_job`. Team alpha sends with its real `mail send`, and team beta's real intake records the message,
+so both instances' stores hold the exchange. HOME and XDG_CONFIG_HOME are the case's own, so there is one registry
+for both teams, as on one host. It covers:
+- two really installed fixture instances, each with its own stores and `mail setup`:
+  - five questions answered by one reply, with both sides holding the whole exchange and agreeing on the turn;
+  - an idle team registered at serve start and then receiving;
+  - an interrupted send, stopped after and before recording, received once with the bytes it recorded;
+  - an interrupted receive across a move (real `job export`, a fresh install, `job load --template`, `mail setup`
+    there): one Job and one post per message, the old instance refused, and the reply from the loaded Job coming
+    back to alpha;
+- urgent cancel then `job replace-run` on the installed, serving receiver of `JoinedNomination`, through its own
+  `mail receive`: the replacement's first attempt is delivered the message;
+- a held phase receiving the message at its next launch, and mid-turn continuation (the same session resumed with the
+  message inline), on the composed deployment of `test_native_handoffs.HandoffJobCase` and its actual `claude_agent`
+  workload. That deployment is no installed instance, so its intake is `mail_intake.receive` over its Authority.
+
+SIMULATED: the providers (scripted workers, or the composed deployment's process seam; for the mid-turn case the seam's
+result record names its session, as a real provider's does). No engine, Docker or live provider. Transition receipts
+(M5) are deferred.
+
+The display (M4; Job 0AJ, slice M6 part 2). At each step of the installed-instance scenarios above (five questions,
+idle team, interrupted send, the move, urgent replacement), the module's `Display` reads each instance's mail through
+the product:
+- the installed `status --instance` and `status --json`, through `test_terminal_job_archive.installed_command`;
+- the publisher's warm reader, `test_mail_intake.publisher_reads`: `job_manager status --serve-reads` with the argv
+  the stack builds. `test_mail_intake` uses the same helper;
+- the TUI's `Session.frame` over that published file and the instance's discussion reader (`job_status.source`), with
+  no terminal: the Jobs list MAIL cell and its blinking, the header, the `f` filter and the Messages tab.
+
+It checks that the instance `mail` member and each Job's `mail` member are the same in `--json` and in the published
+document, and that both sides agree: the sender shows `waiting` where the receiver shows `waiting intake` and then
+`for us`. It also checks that the old instance after a move shows `mailbox not read here` with no count, and the TUI
+`mail unknown`, while its Jobs keep their own counts. Right after a reply, a TUI still on the earlier publication
+shows the published `5/5` in its list and on its Messages tab (0AF: the tab's count is the published member); the
+next publication says `6/0` on both. The composed `HeldAndMidTurn`
+receiver has no status or publisher of its own.
+
+`tests.tools.test_job_export` also covers conversation Jobs in the 084S/09J format:
+- `ExportAndLoad.test_092_a_parked_conversation_job_carries_its_mail_and_loads_with_template`: a parked one exports a
+  null template and needs `--template`;
+- `LoadedJobsSchedule.test_092_a_scheduled_conversation_job_carries_its_runs_template_and_its_mail`: a scheduled one
+  carries its Run's template.
+
+Both keep their `mail-<thread>` records, and each post's whole bytes, where `mail receive` and `mail send` look for
+them.
+
+Review r1 (0AA) changes:
+- One `mail` command runner is shared: `test_mail_send.run_mail`, which `MailCase.run_mail`, `IntakeCase.receive` and
+  the M2 move test call.
+- `test_mail_intake.mail_jobs|posts|rows` are module functions, which `IntakeCase` and the two-instance module use.
+- `test_mail_send`'s dispatch case still requires stderr to start with the refusal. A refused `mail send` leaks its
+  opened Authority (a product defect, reported), so the case collects garbage first and records ResourceWarnings
+  apart from stderr; any other warning fails it.
+
+
 ## Templates are files (Job 084A1)
 
 `tests.job_manager.test_template_files` (`job_manager`) and `tests.tools.test_template_command` (`tools-pure`),

@@ -55,6 +55,7 @@ from baton_v12.worker_manager.manifests import check_manifest_structure
 from baton_v12.worker_manager.workspaces import (assignment_workspace,
                                                  compose_input_root)
 from baton_v12.worker_manager.oci import ENGINES, OciAdapter
+from tools import user_credentials
 
 from . import integration_bundle
 
@@ -508,19 +509,28 @@ class IntegrationRuntimePort:
         # attempt satisfies some already-leased predecessor's quiescence gate
         # -- that gate is about a runtime that WAS started, and nothing here
         # answers it.
-        self._credentials[attempt_id] = self._materialized(attempt_id)
         # AND THE JOB THIS ATTEMPT SERVES, retained beside the credential and
         # for the same reason: `run` is handed a delivery and an assignment,
         # neither of which names a Job, and the stage that does is here. Only
         # the IDENTITY is kept -- the configuration itself is re-resolved
         # through the Job's own owner at the launch, so a document is never
-        # composed from a remembered answer.
+        # composed from a remembered answer. Job 0A9: the credential is
+        # delivered for the Job's own provider-turn ceiling (`RunCeiling`, read
+        # through its Job owner when a delivery needs it); with no Job, none,
+        # and a brokered or dedicated delivery refuses.
         if stage.get("job_id") is not None:
             self._jobs_bound[attempt_id] = stage["job_id"]
+        ceiling = None if stage.get("job_id") is None else user_credentials.RunCeiling.of_run(self.jobs, stage["job_id"])
+        try:
+            self._credentials[attempt_id] = self._materialized(attempt_id, ceiling)
+        except user_credentials.TooShortForTurn as short:
+            # The Run's ceiling outlives any token the provider issues: its exits, as data (`too_short_refusal`).
+            from tools import account_identities
+            raise account_identities.too_short_refusal(self.jobs, stage.get("job_id"), short) from None
         return {"attempt_id": attempt_id, "assignment": expect,
                 "inputs": roots["inputs"]}
 
-    def _materialized(self, attempt_id):
+    def _materialized(self, attempt_id, ceiling):
         """This attempt's private credential delivery, through its owner.
 
         THE ELIGIBILITY IS PROVED, NOT ASSUMED. Review 2026-09-08T02:29:59Z
@@ -569,7 +579,8 @@ class IntegrationRuntimePort:
         # journalled account selection against the mapping as it resolves now and answers a provider bound to
         # it, or raises the ordinary `account_pause.Held`: nothing is discarded, minted, leased or started.
         bound = getattr(self.credential_provider, "for_attempt", None)
-        credential_provider = self.credential_provider if bound is None else bound(attempt_id)
+        credential_provider = (user_credentials.for_run(self.credential_provider, ceiling) if bound is None
+                               else bound(attempt_id, ceiling=ceiling))
         if self.credential_home.read_state(attempt_id) is not None \
                 or os.path.lexists(
                     self.credential_home.volatile_root(attempt_id)):

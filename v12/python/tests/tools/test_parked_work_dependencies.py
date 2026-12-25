@@ -166,6 +166,146 @@ class Dependencies(nomination.NominationCase):
             self.add()
         self.assertEqual(self.remove(edge)['edge_id'], edge['edge_id'])
 
+    def lane(self, **changes):
+        """0AK: `job schedule B --source-base ready`; its JSON answer (waiting or created)."""
+        return self.start(source_commit=None, source_base='ready', **changes)
+
+    def status(self, index=1):
+        from contextlib import redirect_stdout
+        from tools import work_show
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(work_show.main(['--instance', self.selector, '--work', self.captures[index]['work_id']]), 0)
+        return json.loads(out.getvalue())
+
+    def declare(self, commit):
+        from tools.fresh_attempt_ports import DeploymentBinding
+        DeploymentBinding(self.state).declare_base(commit)
+
+    def test_0ak_source_base_ready_waits_then_takes_the_declared_base_once(self):
+        """0AK (owner 2026-12-25): a serial lane -- B waits on A reserving nothing; when A is DONE, B's first Run
+        takes the declared base at that moment, exactly once, and status/rounds say so."""
+        from types import SimpleNamespace
+        from baton_v12.job_manager import creation, creation_requests
+        from tests.tools.test_parked_work_nomination import commit
+        from tools import instance, job_rounds
+        self.add()
+        waiting = self.lane()
+        self.assertEqual((waiting['state'], waiting['job_id']), ('waiting', self.job))
+        self.assertIn('waits on its prerequisites', waiting['reason'])
+        self.assertEqual([one['command'][1:3] for one in waiting['exits']], [['job', 'status'], ['job', 'prerequisites']])
+        store, _ = self.rows()
+        held = creation_requests.status(store, self.job)
+        self.assertEqual((held['state'], held['source']), ('pending', None), 'a hold is not an answer; no base taken yet')
+        self.assertEqual(submission.job_rows(store), [])
+        # Review r1 (1): NOMINATED NOW -- selected for this Run, not activated, so it cannot be revised meanwhile.
+        with Authority.open(self.owned['authority_store']) as authority:
+            selected = authority.work_selection(self.captures[1]['work_id'])
+            self.assertEqual((selected['selection']['job_id'], selected['activation']), (self.job, None))
+            with self.assertRaisesRegex(Refusal, 'already has a nominated Run'):
+                authority.revise_work(self.owner, work=self.captures[1]['work_id'], operation_id=str(uuid4()), objective='Changed meanwhile')
+        shown = self.status()
+        self.assertEqual(shown['admission'], 'scheduled-waiting')
+        self.assertEqual((shown['scheduled']['job_id'], shown['scheduled']['source_base']), (self.job, 'ready'))
+        self.assertIn('waits on its prerequisites', shown['scheduled']['reason'])
+        # The exact repeat waits again; a second schedule of the waiting Job is refused naming its status.
+        self.assertEqual(self.lane()['state'], 'waiting')
+        for argv in (dict(source_commit=None, source_base='ready'), {}):
+            with self.assertRaisesRegex(ContractRefusal, 'is scheduled with --source-base ready: its first Run ' + self.job) as refused:
+                self.start(job_id=str(uuid4()), request_file=str(Path(self.root, str(uuid4()) + '.json')), **argv)
+            self.assertEqual(refused.exception.exits[0]['command'][1:3], ['job', 'status'])
+        # The installed `job schedule J` and `job rounds J` say the same, never "already has a Run" / "schedule it".
+        from tools import start_work, command_errors
+        from baton_v12.authority import Authority as Opened
+        with self.assertRaisesRegex(ContractRefusal, 'waits to take its base.*nothing was scheduled'):
+            start_work.main(['--instance', self.selector, '--work', self.captures[1]['work_id'], '--source-base', 'ready', '--template', 'implementation-review/1',
+                             '--task', 'Again', '--acceptance', 'x', '--work-scope', 'v12'])
+        with Opened.open_readonly(self.owned['authority_store']) as authority:
+            pin = SimpleNamespace(display_id=authority.work_display_id(self.captures[1]['work_id']), work_id=self.captures[1]['work_id'])
+        with mock.patch.object(job_rounds.job_command, 'current_run', return_value=self.job), \
+                self.assertRaisesRegex(ContractRefusal, 'it has no rounds yet'):
+            job_rounds.main(pin, [], authority=None, selector=dict(instance.read(self.selector), path=self.selector))
+        # The serving manager's pass holds it too: nothing created, nothing adopted, still pending.
+        from baton_v12.worker_manager import ControlStore
+        taken = SimpleNamespace(authority_uuid=self.owned['authority_uuid'], store=self.owned['job_store'], control=self.owned['control_store'])
+        def serve():
+            with ControlStore.open_readonly(self.owned['control_store'], incarnation='serving-0ak', clock=job_manager._utc_clock()) as control:
+                return job_manager._answer_requests(taken, store, control)
+        self.assertIsNone(serve())
+        self.assertEqual(creation_requests.status(store, self.job)['state'], 'pending')
+        # A is DONE; main moved on and was declared after A was scheduled: the serving pass creates B from THAT base.
+        self.mark(self.nominate_a()['job_id'])
+        later = commit(self.source, 'A integrated')
+        self.declare(later)
+        self.assertIsNotNone(serve())
+        self.assertEqual(creation_requests.status(store, self.job)['state'], 'created')
+        receipt = self.lane()
+        self.assertEqual(receipt['binding']['project_source']['revision'], later)
+        self.assertEqual(creation.run_source(store, self.job),
+                         dict(revision=later, source_base='ready', text='source ' + later[:8] + ', taken when prerequisites were met'))
+        self.assertEqual(self.status()['source']['text'], 'source ' + later[:8] + ', taken when prerequisites were met')
+        rounds = dict(run='r', job='0AB', phases=[], exchanges=[], unavailable=None, source=creation.run_source(store, self.job))
+        self.assertEqual(job_rounds.text_lines(rounds)[0], 'Job 0AB · Run r · source ' + later[:8] + ', taken when prerequisites were met')
+        # Exactly one binding: a later declared base never moves it, and a replay takes nothing again.
+        self.declare(commit(self.source, 'C integrated'))
+        with mock.patch.object(nomination.ProjectAdmission, 'ready_source', side_effect=AssertionError('replay takes no base')):
+            self.assertEqual(self.lane(), receipt)
+        self.assertEqual(creation_requests.status(store, self.job)['source']['revision'], later)
+
+    def test_0ak_a_base_that_cannot_be_taken_holds_naming_the_fix(self):
+        from baton_v12.job_manager import creation_requests
+        from tools.fresh_attempt_ports import BindingRefusal
+        # No prerequisites: ready at once, but the fixture's declared base (a*40) is no commit in the source.
+        waiting = self.lane()
+        self.assertEqual(waiting['state'], 'waiting')
+        self.assertIn('the declared base ' + 'a' * 40 + ' cannot be taken', waiting['reason'])
+        status, head, named = waiting['exits']
+        self.assertEqual(status['command'][1:3], ['job', 'status'])
+        # Review r1 (EDGE): never the commit the source lacks -- its HEAD, or a commit the owner names.
+        self.assertEqual(head['command'][1:], ['instance', 'repository', 'update', '--instance', str(self.selector)])
+        self.assertEqual((named['command'][1:], named['fill']),
+                         (['instance', 'repository', 'update', '--commit', '<commit>', '--instance', str(self.selector)], ['<commit>']))
+        with mock.patch('tools.creation_ports.NewJobBinding.source_binding', side_effect=BindingRefusal('no line_declared_base')):
+            waiting = self.lane()
+        self.assertIn('declares no base to take', waiting['reason'])
+        self.assertEqual(waiting['exits'][1]['command'][1:], ['instance', 'repository', 'update', '--instance', str(self.selector)])
+        store, _ = self.rows()
+        self.assertEqual(creation_requests.status(store, self.job)['state'], 'pending')
+        self.assertEqual(submission.job_rows(store), [])
+        self.declare(self.nomination_commit)
+        self.assertEqual(self.lane()['binding']['project_source']['revision'], self.nomination_commit)
+
+    def test_0ak_a_waiting_schedule_prerequisite_can_be_removed_and_then_it_starts(self):
+        """0AK (review r2 1): the waiting nomination is unactivated; the owner's removal of its prerequisite is fenced
+        like an activated one's, never told to resume (which waits on that very prerequisite)."""
+        from baton_v12.job_manager import creation_requests
+        edge = self.add()
+        self.declare(self.nomination_commit)
+        self.assertEqual(self.lane()['state'], 'waiting')
+        removed = self.remove(edge)
+        self.assertEqual(removed['edge_id'], edge['edge_id'])
+        store, _ = self.rows()
+        self.assertEqual(creation_requests.status(store, self.job)['state'], 'pending')
+        self.assertEqual(self.lane()['binding']['project_source']['revision'], self.nomination_commit)
+
+    def test_0ak_an_invalid_scope_refuses_before_the_selection_is_reserved(self):
+        """0AK (review r2 EDGE): the resolver's own scope rule refuses before nomination, so a corrected schedule runs."""
+        with self.assertRaises(ContractRefusal):
+            self.lane(work_scope='../src', job_id=str(uuid4()), request_file=str(Path(self.root, 'bad-scope.json')))
+        self.parked(1)
+        self.assertEqual(self.lane()['state'], 'waiting')
+
+    def test_0ak_source_base_is_explicit_and_exclusive(self):
+        with self.assertRaisesRegex(ContractRefusal, 'not both'):
+            self.start(source_base='ready')
+        with self.assertRaisesRegex(ContractRefusal, '--source-base ready'):
+            self.start(source_commit=None)
+        with self.assertRaises(SystemExit):
+            self.start(source_commit=None, source_base='later')
+        store, _ = self.rows()
+        self.assertEqual(submission.job_rows(store), [])
+        self.parked(1)
+
     def test_all_remaining_prerequisites_and_removal_import_restart(self):
         with Authority.open(self.owned['authority_store']) as authority:
             self.captures.append(authority.capture_work(self.owner, project_uuid=self.creation_project, source=self.source,

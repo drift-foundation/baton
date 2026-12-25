@@ -417,7 +417,7 @@ class Command(unittest.TestCase):
                 mock.patch.object(job_rounds, "rounds_of", return_value=rounds):
             job_rounds.main(mock.Mock(display_id="0AB", work_id="w"), ["--json"], authority=None, selector={"path": "p"}, stream=out)
         document = json.loads(out.getvalue())
-        self.assertEqual(set(document), {"schema", "run", "job", "phases", "exchanges", "unavailable"})
+        self.assertEqual(set(document), {"schema", "run", "job", "phases", "exchanges", "unavailable", "source"})
         self.assertEqual(document["schema"], "baton.job-rounds/1")
         self.assertEqual(set(document["phases"][0]), {"phase", "label", "kind", "state", "round", "elapsed", "worker", "exchange", "caps"})
         [exchange] = document["exchanges"]
@@ -426,7 +426,9 @@ class Command(unittest.TestCase):
         self.assertEqual([[one["attempt"] for one in round_["attempts"]] for round_ in exchange["rounds"]],
                          [["impl-1", "review-1"], ["impl-2", "review-2"]])
         # 09R: the attempt's own worker, execution and launch delivery, and whether it handed the phase off (additive).
+        # 09W: the mail published to it during its turn and handled by its catch-up (additive).
         common = {"round", "phase", "kind", "role", "attempt", "episode", "opened_at", "ended_at", "worker", "execution", "delivered", "yielded",
+                  "published", "handled",
                   "duration", "cost", "outcome", "problem", "report"}
         producer, reviewer = exchange["rounds"][0]["attempts"]
         self.assertEqual(set(producer), common)
@@ -495,7 +497,7 @@ class DetailsTabs(tui.Case):
     """09R (owner 2026-12-23): a Run's Details are two tabs: Phases (the list above, the selected phase below) and
     Messages (the Job's whole conversation in time order, each message whole, tagged with the phase it met)."""
 
-    def opened(self, discussion, thread, exchange=None, invoked=True, shaped=None):
+    def opened(self, discussion, thread, exchange=None, invoked=True, shaped=None, status="open", published=None):
         job = run_job()
         job["stages"][0]["work_id"] = "work-9"
         if invoked:
@@ -505,7 +507,10 @@ class DetailsTabs(tui.Case):
             ran(job["stages"][1], "2026-11-26T10:30:30.000Z", "2026-11-26T10:34:00.000Z")
         if shaped is not None:
             shaped(job)
-        doc = tui.with_works(tui.document(job), dict(tui.progress_work("work-9"), phase="active", job_id=RUN))
+        # 0AF: the Job's published mail member, as the status read composes it (`mail.summary`, a closed Job owing none).
+        from baton_v12 import mail
+        doc = tui.with_works(tui.document(job), dict(tui.progress_work("work-9"), phase="active", job_id=RUN, status=status,
+                                                     mail=mail.summary(discussion, owed=mail.owes(dict(status=status))) if published is None else published))
         self.clocks = tui.Clocks()
         self.fed = Source(doc, recorded() if exchange is None else exchange)
         session = job_tui.Session(self.fed, clock=lambda: self.clocks.now, wall=lambda: self.clocks.wall)
@@ -524,15 +529,16 @@ class DetailsTabs(tui.Case):
         self.assertEqual(self.posts_of[-1], ("work-9", RUN), "the Run's Job's posts are read, with the Run's own evidence")
         frame = session.frame(40, 120)
         tabs = frame.lines[frame.state.detail_tab and 2]
-        self.assertEqual(tabs, "[1 Phases][2 Messages 1/3]")
+        # 0AF (owner 2026-12-24): the tab's count is the Job's MAIL cell (total/new) from its published mail member.
+        self.assertEqual(tabs, "[1 Phases][2 Messages 1/1]")
         self.assertTrue(frame.pulse, "the Messages label blinks while it has new mail")
         row, start, end = frame.pulse[0]
-        self.assertEqual(frame.lines[row][start:end], "2 Messages 1/3")
+        self.assertEqual(frame.lines[row][start:end], "2 Messages 1/1")
         session.key("tab-2")
         self.assertEqual(session.state.detail_tab, job_tui.MESSAGES)
         flat = " ".join(" ".join(session.frame(40, 120).lines).split())
         said = ["#1 2026-11-26 10:05 · baton.slaw · post · main — between phases", "Mind the export path.",
-                "#2 2026-11-26 10:17 · baton.mail · mail from Drift — delivered to 3", "Subject: Export path",
+                "#2 2026-11-26 10:17 · baton.mail · mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us — delivered to 3", "Subject: Export path",
                 "Can you also cover the export path?",
                 "#3 2026-11-26 10:31 · baton.slaw · ruling — during 4 · review", "Keep the old flag."]
         at = 0
@@ -544,17 +550,68 @@ class DetailsTabs(tui.Case):
         discussion, thread = conversation(answered=True)
         session = self.opened(discussion, thread)
         frame = session.frame(40, 120)
-        self.assertEqual(frame.lines[2], "[1 Phases][2 Messages 0/4]")
+        self.assertEqual(frame.lines[2], "[1 Phases][2 Messages 2/0]")
         self.assertEqual(frame.pulse, ())
 
-    def test_the_new_count_is_one_shared_function_over_the_jobs_mail(self):
-        discussion, _ = conversation()
-        self.assertEqual(job_tui.new_mail(discussion), [ASKED_ID])
-        self.assertEqual(job_tui.new_mail(conversation(answered=True)[0]), [])
-        self.assertEqual(job_tui.new_mail(None), [])
+    def test_a_message_the_run_never_handled_says_so_on_its_messages_tab(self):
+        """09W: the per-message delivery the Messages tab lacked. A message carried by no launch, published to no
+        attempt's turn and handled by no catch-up is the one the Run's mail hold names (`mail_delivery.unhandled`),
+        and says so; the others keep their phase tags."""
+        exchange = recorded()
+        exchange["stages"][0]["attempts"][1]["delivered"] = []     # never carried, published or handled: unhandled
+        def shaped(job):
+            job["mail"] = dict(unhandled=[dict(message_id=ASKED_ID, team="Drift")], exits=[])
+        session = self.opened(*conversation(), exchange=exchange, shaped=shaped)
+        session.key("tab-2")
+        flat = " ".join(" ".join(session.frame(40, 160).lines).split())
+        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us · not handled by this Run (holds READY) — between phases", flat)
+        self.assertEqual(flat.count("not handled by this Run"), 1)
+        session = self.opened(*conversation())
+        session.key("tab-2")
+        self.assertNotIn("not handled", " ".join(session.frame(40, 160).lines))
+
+    def test_each_message_says_its_thread_its_turn_and_how_it_reached_each_attempt(self):
+        """09W: each mail message names its thread and its turn (for us, waiting for the other team, answered; closes
+        or reopens the thread, `mail.threads`), and each attempt it reached: carried at launch (delivered), published
+        into its exchange during its turn (published), marked handled by its catch-up (handled)."""
+        exchange = recorded()
+        exchange["stages"][0]["attempts"][1].update(delivered=[], published=[ASKED_ID], handled=[ASKED_ID])
+        session = self.opened(*conversation(answered=True), exchange=exchange)
+        session.key("tab-2")
+        flat = " ".join(" ".join(session.frame(40, 200).lines).split())
+        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · answered — published to 3, handled by 3", flat)
+        self.assertIn("mail to Drift · message " + ANSWER_ID + " · thread " + THREAD_ID + " · waiting for Drift", flat)
+        closing = _mail("44444444-4444-4444-8444-444444444444", "2026-11-26T10:19:00.000Z", "in", "Done, closing.")
+        closing["body"] = closing["body"].replace('"closes":false', '"closes":true')
+        reopen = _mail("55555555-5555-4555-8555-555555555555", "2026-11-26T10:40:00.000Z", "in", "One more thing.")
+        from baton_v12 import mail
+        self.assertIsNotNone(mail.post_record(closing["thread"], closing["body"]))
+        session = self.opened(*conversation(answered=True, posts=[closing, reopen]))
+        session.key("tab-2")
+        flat = " ".join(" ".join(session.frame(40, 200).lines).split())
+        self.assertIn("· for us · closes the thread", flat)
+        self.assertIn("· for us · reopens the thread", flat)
+
+    def test_the_count_is_the_published_mail_member(self):
+        """0AF (owner 2026-12-24): the TUI has no role in mail: its Messages tab count is the Job's published mail
+        member (`work_views.mail_of`), the one its Jobs list's MAIL column reads; it counts nothing of its own."""
+        self.assertFalse(hasattr(job_tui, "new_mail"), "no count of the TUI's own")
         session = self.opened(*conversation())
         held = session.view.job(session.state.job_id)
-        self.assertEqual(job_tui.message_counts(session.view, held), (1, 3))
+        self.assertEqual(job_tui.message_counts(session.view, held), dict(total=1, new=1, waiting=0))
+        self.assertEqual(job_tui.message_counts(session.view, held), job_tui._row_mail(session.view, held))
+        # A snapshot whose member says otherwise is what the tab says: the posts are never counted again.
+        session = self.opened(*conversation(), published=dict(total=7, new=2, waiting=1))
+        self.assertEqual(session.frame(40, 120).lines[2], "[1 Phases][2 Messages 7/2]")
+        # Review r2: one outstanding policy -- a closed Job owes nothing (`mail.owes`), on its Messages tab as in the
+        # Jobs list and `status`; each message still names its id (what `mail send --reply-to` takes) and thread.
+        session = self.opened(*conversation(), status="closed")
+        held = session.view.job(session.state.job_id)
+        self.assertEqual(job_tui.message_counts(session.view, held), dict(total=1, new=0, waiting=0))
+        session.key("tab-2")
+        flat = " ".join(" ".join(session.frame(40, 200).lines).split())
+        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " — delivered to 3", flat)
+        self.assertNotIn("for us", flat)
 
     def test_a_reader_that_cannot_read_posts_says_so_and_keeps_the_rest(self):
         discussion, thread = conversation()
@@ -575,7 +632,7 @@ class DetailsTabs(tui.Case):
                "body": "Standing guidance from the first Run."}
         discussion, thread = conversation(inherited=[old])
         session = self.opened(discussion, thread)
-        self.assertEqual(session.frame(40, 120).lines[2], "[1 Phases][2 Messages 1/4]")
+        self.assertEqual(session.frame(40, 120).lines[2], "[1 Phases][2 Messages 1/1]")
         session.key("tab-2")
         flat = " ".join(" ".join(session.frame(60, 160).lines).split())
         self.assertIn("#1 2026-11-26 09:00 · baton.slaw · inherited from an earlier Run · ruling — between phases", flat)
@@ -601,7 +658,7 @@ class DetailsTabs(tui.Case):
         self.assertEqual([cells[number][3] for number in (1, 2, 3, 4)], ["—"] * 4)
         session.key("tab-2")
         flat = " ".join(" ".join(session.frame(60, 160).lines).split())
-        self.assertIn("mail from Drift — delivered to 3", flat)
+        self.assertIn("mail from Drift · message " + ASKED_ID + " · thread " + THREAD_ID + " · for us — delivered to 3", flat)
         self.assertIn("ruling — between phases", flat)
         self.assertNotIn("during", flat)
         # No worker or time on record: "—"; a provider time the pane shows fills TOOK (`provider ran 3m30s`).

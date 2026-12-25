@@ -129,9 +129,64 @@ _BROKER_MEMBERS = ("token_endpoint", "client_id")
 WORKER_OAUTH_FORMAT = "claude-worker-oauth"
 # Job 049: the provider file of a brokered source, by broker format.
 BROKER_SOURCE_FILES = {credential_broker.CLAUDE_FORMAT: ".credentials.json", credential_broker.CODEX_FORMAT: "auth.json"}
-# A dedicated source must outlive the selected worker invocation. Operators
-# select a larger margin when their provider limit exceeds this minimum.
+# A dedicated or brokered source must outlive the delivering Run's own provider-turn ceiling, never less than this
+# floor (`delivery_validity_seconds`, Job 0A9). Only a floor: never a substitute for a ceiling nobody gave.
 MIN_WORKER_VALIDITY_SECONDS = 7200
+
+
+class RunCeiling:
+    """Job 0A9 (owner rule, round 4): THE provider-turn ceiling a credential delivery must outlive, handed to every
+    delivery path as one required parameter. `of_run(jobs, run)` is Run `run`'s, read through its Job owner's one
+    reader (`submission.boundary_seconds`, which refuses a Run its store does not hold) when a delivery first needs it;
+    `fixed(seconds)` a stated value (a manual refresh's)."""
+
+    def __init__(self, read, said):
+        self._read, self.said, self._seconds = read, said, None
+
+    @classmethod
+    def of_run(cls, jobs, run):
+        from baton_v12.job_manager import submission
+        return cls(lambda: submission.boundary_seconds(jobs, run, "provider_turn"), "Run " + str(run))
+
+    @classmethod
+    def fixed(cls, seconds):
+        return cls(lambda: seconds, "the stated ceiling")
+
+    def seconds(self):
+        if self._seconds is None:
+            self._seconds = self._read()
+        return self._seconds
+
+
+def delivery_validity_seconds(ceiling):
+    """Job 0A9: THE ONE VALUE every broker caller passes as `min_validity_seconds`: max(floor, the Run's ceiling); the
+    broker's `required_seconds` adds its margin. A delivery with no ceiling (`ceiling` None) is refused before
+    anything is read or delivered: there is no default."""
+    if ceiling is None:
+        raise SourceRefusal("this delivery names no Run provider-turn ceiling, and a brokered or dedicated credential "
+                            "is delivered only for a Run whose ceiling it must outlive; nothing was delivered")
+    return max(MIN_WORKER_VALIDITY_SECONDS, ceiling.seconds())
+
+
+def required_validity_seconds(ceiling):
+    """Job 0A9 (round 5): THE ONE FORMULA every check and every message uses -- the validity a delivered token needs
+    for `ceiling`: max(MIN_WORKER_VALIDITY_SECONDS, ceiling) + the broker's margin (`credential_broker.required_seconds`)."""
+    return credential_broker.required_seconds(delivery_validity_seconds(ceiling))
+
+
+def longest_turn(lifetime):
+    """Job 0A9 (round 5): the longest provider-turn ceiling a token living `lifetime` seconds outlives by
+    `required_validity_seconds`; None when no ceiling fits (it lives less than the floor plus the margin)."""
+    turn = lifetime - credential_broker.MIN_REFRESH_MARGIN_SECONDS
+    return turn if turn >= 1 and required_validity_seconds(RunCeiling.fixed(turn)) <= lifetime else None
+
+
+def for_run(provider, ceiling):
+    """`provider` bound to `ceiling` for one delivery (`UserCredentialSources.for_run`); an injected capability that
+    reads no registry (a deterministic fixture) is used as it is."""
+    bound = getattr(provider, "for_run", None)
+    return provider if bound is None else bound(ceiling)
+
 
 # NO GROUP AND NO OTHER PERMISSION. `credentials.VOLATILE_FILE` is 0640 because
 # the manager's slot is delivered to a runtime that already holds the
@@ -151,6 +206,24 @@ class SourceRefusal(Exception):
     private-file rules it is read under. The command translates it at its own
     boundary rather than this module reaching for a type it cannot import.
     """
+
+
+class TooShortForTurn(SourceRefusal):
+    """Job 0A9: a delivery whose freshly refreshed token cannot outlive the Run's provider-turn ceiling plus the broker
+    margin (`credential_broker.TooShort`). Says the ceiling (`turn`, None when no Run ceiling was given), the token's
+    `lifetime` and the `needed` seconds; nothing was delivered. Its exits are the delivering attempt's to attach (it
+    knows the Run: `account_identities._Bound`), since a Run keeps its ceiling and only a new Run can take another."""
+
+    def __init__(self, named, refusal, ceiling):
+        self.turn, self.lifetime, self.needed = ceiling.seconds(), refusal.lifetime, refusal.needed
+        # The longest ceiling this token outlives by the one formula; None when no ceiling fits.
+        self.longest_turn = longest_turn(self.lifetime)
+        ceiling = (f"this Run's provider-turn ceiling is {self.turn} seconds" if self.turn is not None
+                   else "no Run ceiling was given")
+        super().__init__(
+            f"the brokered credential for {named} cannot outlive the provider turn: {ceiling}, so the delivery needs a "
+            f"token valid for {self.needed} seconds (with the broker's margin), but the provider's freshly refreshed "
+            f"token lives {self.lifetime} seconds; nothing was delivered and nothing was launched")
 
 
 class LoginInUse(SourceRefusal):
@@ -827,13 +900,25 @@ class UserCredentialSources:
         self.refresher = credential_broker.HttpRefresher() if refresher is None else refresher
 
     def __call__(self, provider, reference):
-        return self.resolve(provider, reference)
+        return self.resolve(provider, reference, ceiling=None)
 
     def resolve_file(self, provider, reference):
         """Explicit subscription-file selection; token behavior is unchanged."""
-        return self.resolve(provider, reference, subscription_file=True)
+        return self.resolve(provider, reference, ceiling=None, subscription_file=True)
 
-    def resolve(self, provider, reference, *, subscription_file=False, canonical=None):
+    def for_run(self, ceiling):
+        """Job 0A9: this reader, delivering for a Run whose provider-turn ceiling is `ceiling` (`RunCeiling`)."""
+        reader = self
+
+        class ForRun:
+            def __call__(self, provider, reference):
+                return reader.resolve(provider, reference, ceiling=ceiling)
+
+            def resolve_file(self, provider, reference):
+                return reader.resolve(provider, reference, ceiling=ceiling, subscription_file=True)
+        return ForRun()
+
+    def resolve(self, provider, reference, *, ceiling, subscription_file=False, canonical=None):
         """The bearer for EXACTLY this provider and this reference.
 
         THE TWO OPERANDS ARE THE SELECTION. They arrive from
@@ -943,7 +1028,7 @@ class UserCredentialSources:
             try:
                 from baton_v12.worker_manager.credentials import DELIVERING_INTO
                 delivered = credential_broker.access_only(
-                    chosen[0]["path"], format=chosen[0]["format"], min_validity_seconds=MIN_WORKER_VALIDITY_SECONDS,
+                    chosen[0]["path"], format=chosen[0]["format"], min_validity_seconds=delivery_validity_seconds(ceiling),
                     refresher=self.refresher, token_endpoint=chosen[0]["token_endpoint"], client_id=chosen[0]["client_id"],
                     root=chosen[0].get("broker_root"), proved=proved, holder=DELIVERING_INTO.get())
                 return delivered.decode("utf-8") if claude_text else delivered
@@ -951,6 +1036,8 @@ class UserCredentialSources:
                 # Owner ruling 2026-12-24: a wait, never an ending; the caller holds the attempt and names each holder.
                 raise LoginInUse(f"the brokered credential for {named} waits: {refusal}", account=refusal.account,
                                  holders=refusal.holders, root=credential_broker.root_of_source(chosen[0]["path"])) from None
+            except credential_broker.TooShort as refusal:
+                raise TooShortForTurn(named, refusal, ceiling) from None
             except credential_broker.BrokerRefusal as refusal:
                 raise SourceRefusal(f"the brokered credential for {named} is unavailable: {refusal}") from None
             except OSError as failure:
@@ -959,7 +1046,7 @@ class UserCredentialSources:
         raw = _proved_read(chosen[0]["path"], limit=MAX_SUBSCRIPTION_BYTES if subscription_file else self.max_bearer,
                            what=f"the credential source for {named}", proved=proved)
         if chosen[0].get("format") == WORKER_OAUTH_FORMAT:
-            return _worker_oauth(raw, subscription_file=subscription_file)
+            return _worker_oauth(raw, subscription_file=subscription_file, ceiling=ceiling)
         if subscription_file:
             if not raw:
                 _refuse("subscription-login file is incomplete")
@@ -1003,7 +1090,7 @@ def descriptor_proof(admitted, *, kind, what, named, actual=None):
     return proved
 
 
-def _worker_oauth(raw, *, subscription_file):
+def _worker_oauth(raw, *, subscription_file, ceiling):
     """Validate a dedicated, non-refreshable Claude login; deliver it unchanged.
 
     This is the native Claude credential-file shape, prepared by the operator,
@@ -1026,8 +1113,9 @@ def _worker_oauth(raw, *, subscription_file):
             or any(not (one.isalnum() or one in "-_") for one in token)):
         _refuse("dedicated Claude credential requires a setup-token OAuth access token")
     expiry = oauth["expiresAt"]
-    if type(expiry) is not int or expiry <= (time.time() + MIN_WORKER_VALIDITY_SECONDS) * 1000:
-        _refuse("dedicated Claude credential must remain valid for more than 7200 seconds; provision a new dedicated token")
+    needed = delivery_validity_seconds(ceiling)
+    if type(expiry) is not int or expiry <= (time.time() + needed) * 1000:
+        _refuse(f"dedicated Claude credential must remain valid for more than {needed} seconds; provision a new dedicated token")
     if oauth["scopes"] != ["user:inference"]:
         _refuse("dedicated Claude credential requires only the user:inference scope")
     return raw if subscription_file else text

@@ -16,7 +16,8 @@ pins and writes one record, `worker-images.json` (`baton.v12.worker-images/1`):
 `pool add-worker` (Job 04S) reads these four fields as defaults for
 `--image-reference`, `--image-digest`, `--cli-build` and `--verifier-layout`.
 A release writes the record its own build produced into `distro/` beside the
-executable; an installation writes the one ITS build produced into the state
+executable, with `context_files` (0AD: CONTEXT.json's file pins, which
+`installed_worker.runtime_pins` compares each worker image with); an installation writes the one ITS build produced into the state
 directory it names. Image IDs are local build results: rebuilt images on another
 machine have other IDs, so a pool uses the installation's record.
 

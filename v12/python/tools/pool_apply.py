@@ -992,6 +992,65 @@ def set_candidate_cap(selector, size, *, stream):
     return 0
 
 
+# -- 0A9: the instance's default provider-turn ceiling ------------------------
+#
+# Job 0A9 (Drift, 2026-12-24): ONE instance setting, `provider_turn_seconds` in the pool settings, set by `pool
+# set-provider-turn`. `job create` and `job schedule` without --provider-turn-seconds (and without a control profile,
+# which pins its own) take it, and the Run records it as its own provider-turn setting; Runs created earlier keep
+# theirs. Read by the command at creation only, so it is safe while the stack is serving.
+PROVIDER_TURN = "provider_turn_seconds"
+
+
+def provider_turn_of(destination):
+    """The instance's default provider-turn ceiling in seconds, or None (a Run then takes the build's default)."""
+    return settings_of(destination).get(PROVIDER_TURN)
+
+
+def provider_turn_in_force(destination):
+    """The provider-turn ceiling a Run created now without --provider-turn-seconds (or a control profile) takes: the
+    instance default, else this build's (`execution_limits.boundary_default`)."""
+    from baton_v12.job_manager import execution_limits
+    held = provider_turn_of(destination)
+    return execution_limits.boundary_default("provider_turn") if held is None else held
+
+
+def _turn_words(instance, seconds):
+    return ["pool", "set-provider-turn", "--instance", instance.selector, str(seconds)]
+
+
+def _turn_said(instance, seconds):
+    from baton_v12.job_manager import execution_limits
+    if seconds is None:
+        return ("provider-turn not set: a Run created without --provider-turn-seconds takes this build's default ("
+                + str(execution_limits.boundary_default("provider_turn")) + " seconds)")
+    return ("provider-turn " + str(seconds) + " seconds for every Run created from now on without "
+            "--provider-turn-seconds (or a control profile); the Run records it, Runs created earlier keep theirs; "
+            "each delivered credential must outlive it (" + str(instance.config / SETTINGS) + ")")
+
+
+def show_provider_turn(selector, *, stream):
+    """`pool set-provider-turn --instance I` with no SECONDS: the current setting, read-only."""
+    instance = Instance(selector)
+    print(_turn_said(instance, provider_turn_of(instance.destination)), file=stream)
+    return 0
+
+
+def set_provider_turn(selector, seconds, *, stream):
+    from baton_v12.job_manager import execution_limits
+    instance = Instance(selector)
+    low, high = execution_limits.MIN_SECONDS, execution_limits.MAX_SECONDS
+    if not low <= seconds <= high:
+        raise _refusal("SECONDS is the provider-turn ceiling, from " + str(low) + " up to " + str(high) + "; this is "
+                       + str(seconds) + ".",
+                       ("fix", _turn_words(instance, min(max(seconds, low), high)), "set a ceiling in range"))
+    if provider_turn_of(instance.destination) == seconds:
+        print("provider-turn " + str(seconds) + " seconds is already this instance's; unchanged", file=stream)
+        return 0
+    instance.keep_settings(dict(instance.settings(), **{PROVIDER_TURN: seconds}))
+    print(_turn_said(instance, seconds), file=stream)
+    return 0
+
+
 # -- 084 (O6, O11): the instance's tier map -----------------------------------
 #
 # Owner rulings 2026-12-21: per provider, each tier maps to one model@level and the identity the provider reports for
@@ -1280,8 +1339,9 @@ def _login_lines(instance, workers):
     return lines
 
 
-def check_instance(selector, *, stream):
-    """Read-only: `pool check`'s pool-change faults of the installed document, then readiness to schedule."""
+def check_instance(selector, *, stream, read_image=None):
+    """Read-only: `pool check`'s pool-change faults of the installed document, then readiness to schedule.
+    `read_image` reads one worker image's Baton files (`installed_worker.installed` from the engine by default)."""
     from tools import account_command
 
     instance = Instance(selector)
@@ -1327,6 +1387,9 @@ def check_instance(selector, *, stream):
     from tools import worker_image_upgrade
     faults.extend(worker_image_upgrade.unapplied(instance.selector, instance.destination,
                                                  instance.places["deployment"]))
+    # 0AD: a worker whose image carries other worker code than this runtime's is NOT READY, naming its steps.
+    faults.extend(worker_image_upgrade.stale_images(instance.selector, instance.places["distro"],
+                                                    instance.places["deployment"], read=read_image))
     from tools import pool
     for worker in workers:
         print(pool.worker_line(worker, _identity_text(worker, instance, faults)), file=stream)

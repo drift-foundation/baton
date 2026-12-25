@@ -415,8 +415,9 @@ Run:
 4. admission: ADMITTED, including a queued phase on a committed capacity
    reservation before its offer receipt (not a released or recovery-required
    allocation).
-5. HOST, design approval, budget, a frozen review or exited agent (BLOCKED), a
-   capacity wait (WAITING), AWAITING ASSIGNMENT; then QUEUED.
+5. HOST, design approval, budget, a frozen review or an exited agent with a
+   recorded refusal (BLOCKED), an exited agent with none (HANDOFF), a capacity
+   wait (WAITING), AWAITING ASSIGNMENT; then QUEUED.
 6. UNKNOWN, always with a reason by phase: a running word without running
    evidence, or `reported <state>; admission evidence missing` for a phase in
    an execution state without an admission fact.
@@ -483,8 +484,15 @@ of the owed act when one is published. `not-started`, `start-requested`,
 `uncertain` and a missing observation are neither progress nor an exit: the
 row reads **not confirmed running** and the reason `agent not confirmed
 running; runtime <axis>` (W306793). At the Job level, PROGRESS is shown only
-while some current attempt is confirmed running; with none, an observed exit
-holds the Job BLOCKED with its sentence below the headline, an unconfirmed
+while some current attempt is confirmed running. With none, an observed exit
+and no recorded refusal is **HANDOFF** while Baton records the phase's end,
+however long: a HANDOFF that stays is itself the alarm, and no timer changes
+the word. Its sentence is `<phase name>: agent exited N min ago; recording its
+hand-in`, N measured from the exit as first observed (the live allocation's
+`exited_since`, kept across the runtime's destruction) to the snapshot's
+`observed_at`; when that instant is not known, `N min ago` is left out. A
+recorded refusal is BLOCKED naming it. The sentence is shown below the headline
+and leads the row's sub-row; an unconfirmed
 runtime reads UNKNOWN with that phase's sentence, and exit zero alone never
 marks a Job DONE. **Failed** denotes an exceptional ending; **stopping (state)** denotes
 a stop request or order with cessation unconfirmed; **stopped** requires recorded
@@ -522,7 +530,7 @@ Job cancellation completed reads CANCELLED.
 When every phase of an ordinary Job is complete, the headline depends on the
 review verdict (W385263, M386422):
 - **ALL PHASES COMPLETE** is shown when completion is all that is established.
-- **READY FOR INTEGRATION** is shown when the review stage's published
+- **INTEGRATE** (formerly READY FOR INTEGRATION) is shown when the review stage's published
   `review_verdict` is the accepted verdict bound to this Job's own review
   attempt. Its candidate must also be the line's retained, importable
   (integration-eligible) checkpoint. An accepted verdict whose candidate is not
